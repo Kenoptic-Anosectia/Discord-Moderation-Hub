@@ -49,11 +49,12 @@ pub fn bar(value: u64, max: u64, width: usize) -> String {
 /// `today` near i64::MIN or i64::MAX must not overflow or panic (use checked/saturating arithmetic).
 pub fn bucket_daily(days: &[(i64, u64)], today: i64, span: u32) -> Vec<u64> {
     let span = span.clamp(MIN_SPAN_DAYS, MAX_SPAN_DAYS);
-    let today_day = day_of(today);
-    let start_day = today_day.saturating_sub(i64::from(span) - 1);
+    // `today` is already a day number. Window start saturates so today near
+    // i64::MIN cannot underflow or panic. Distance from that start is the index.
+    let start_day = today.saturating_sub(i64::from(span) - 1);
     let mut buckets = vec![0u64; span as usize];
     for &(dn, cnt) in days {
-        if dn < start_day || dn > today_day {
+        if dn < start_day || dn > today {
             continue;
         }
         let Some(delta) = dn.checked_sub(start_day) else {
@@ -326,7 +327,7 @@ mod tests {
     #[test]
     fn bucket_span_one() {
         let today_day = 10;
-        let r = bucket_daily(&[(today_day, 5)], 86_400 * 10, 1);
+        let r = bucket_daily(&[(today_day, 5)], today_day, 1);
         assert_eq!(r, vec![5]);
     }
 
@@ -336,7 +337,7 @@ mod tests {
         let oldest = today_day - 89;
         let r = bucket_daily(
             &[(oldest, 2), (oldest - 1, 9), (today_day, 3)],
-            86_400 * today_day,
+            today_day,
             90,
         );
         assert_eq!(r.len(), 90);
@@ -359,9 +360,8 @@ mod tests {
     #[test]
     fn bucket_duplicates_summed() {
         let today_day = 10;
-        let today_ts = 86_400 * today_day;
         let days = vec![(today_day, 3), (today_day, 4)];
-        let r = bucket_daily(&days, today_ts, 1);
+        let r = bucket_daily(&days, today_day, 1);
         assert_eq!(r, vec![7]);
     }
 
@@ -369,7 +369,7 @@ mod tests {
     fn bucket_out_of_window_ignored() {
         // today = day 100, span = 10 => window [91, 100], oldest first.
         let days = vec![(0, 999), (90, 8), (91, 3), (100, 4), (101, 7)];
-        let r = bucket_daily(&days, 86_400 * 100, 10);
+        let r = bucket_daily(&days, 100, 10);
         let mut expected = vec![0u64; 10];
         expected[0] = 3;
         expected[9] = 4;
@@ -378,27 +378,68 @@ mod tests {
 
     #[test]
     fn bucket_today_i64_min() {
-        let day = -106_751_991_167_301i64;
-        let r = bucket_daily(&[(day, 4), (day + 1, 9)], i64::MIN, 1);
+        // today is the day number, not a timestamp. span 1: only that day counts.
+        let today = i64::MIN;
+        let r = bucket_daily(&[(today, 4), (today + 1, 9)], today, 1);
         assert_eq!(r, vec![4]);
     }
 
     #[test]
+    fn bucket_today_i64_min_span_90() {
+        // span 90 ending at i64::MIN: start saturates at i64::MIN (no underflow, no panic).
+        // The only representable day is today, at index 0 (distance from the saturated start).
+        // today+1 is outside the end and does not count.
+        let today = i64::MIN;
+        let r = bucket_daily(&[(today, 4), (today + 1, 9)], today, 90);
+        let mut expected = vec![0u64; 90];
+        expected[0] = 4;
+        assert_eq!(r, expected);
+    }
+
+    #[test]
     fn bucket_today_i64_max() {
-        let day = 106_751_991_167_300i64;
-        let r = bucket_daily(&[(day, 3), (day - 1, 8)], i64::MAX, 1);
+        let today = i64::MAX;
+        let r = bucket_daily(&[(today, 3), (today - 1, 8)], today, 1);
         assert_eq!(r, vec![3]);
     }
 
     #[test]
+    fn bucket_today_i64_max_span_90() {
+        // span 90 ending at i64::MAX: [MAX-89, MAX]. Both edges count.
+        // One day before the start does not. No day exists after i64::MAX.
+        let today = i64::MAX;
+        let oldest = today - 89;
+        let r = bucket_daily(&[(oldest - 1, 9), (oldest, 2), (today, 5)], today, 90);
+        let mut expected = vec![0u64; 90];
+        expected[0] = 2;
+        expected[89] = 5;
+        assert_eq!(r, expected);
+    }
+
+    #[test]
+    fn bucket_exact_edges_count_outside_does_not() {
+        // A pair at exactly today and exactly today-(span-1) counts.
+        // One day outside either end does not.
+        let today = 40i64;
+        let span = 7u32;
+        let oldest = today - (i64::from(span) - 1);
+        let days = vec![(oldest - 1, 100), (oldest, 3), (today, 8), (today + 1, 100)];
+        let r = bucket_daily(&days, today, span);
+        let mut expected = vec![0u64; span as usize];
+        expected[0] = 3;
+        expected[span as usize - 1] = 8;
+        assert_eq!(r, expected);
+    }
+
+    #[test]
     fn bucket_negative_today_floor_day() {
-        // -1 is day -1. Truncating division would call it day 0 and drop the count.
+        // today is a day number. Negative days are not re-floored here; day_of is separate.
         assert_eq!(bucket_daily(&[(-1, 7), (0, 9)], -1, 1), vec![7]);
-        // -86_400 is still day -1.
-        assert_eq!(bucket_daily(&[(-1, 6), (-2, 1)], -86_400, 1), vec![6]);
-        // -86_401 is day -2. span 2 => days [-3, -2].
+        // Same case as timestamp -86_400, whose day number is -1: day -2 is outside.
+        assert_eq!(bucket_daily(&[(-1, 6), (-2, 1)], -1, 1), vec![6]);
+        // Same case as timestamp -86_401, whose day number is -2. span 2 => days [-3, -2].
         assert_eq!(
-            bucket_daily(&[(-3, 3), (-2, 4), (-1, 9)], -86_401, 2),
+            bucket_daily(&[(-3, 3), (-2, 4), (-1, 9)], -2, 2),
             vec![3, 4]
         );
     }
@@ -406,18 +447,16 @@ mod tests {
     #[test]
     fn bucket_multiple_days_with_gaps() {
         // today = day 5, span = 3 => days [3, 4, 5], oldest first.
-        let today_ts = 86_400 * 5;
         let days = vec![(3, 10), (5, 20)];
-        let r = bucket_daily(&days, today_ts, 3);
+        let r = bucket_daily(&days, 5, 3);
         assert_eq!(r, vec![10, 0, 20]);
     }
 
     #[test]
     fn bucket_saturating_add() {
         let today_day = 5;
-        let today_ts = 86_400 * today_day;
         let days = vec![(today_day, u64::MAX), (today_day, 1)];
-        let r = bucket_daily(&days, today_ts, 1);
+        let r = bucket_daily(&days, today_day, 1);
         assert_eq!(r, vec![u64::MAX]);
     }
 
@@ -583,9 +622,8 @@ mod tests {
     #[test]
     fn mutation_bucket_window_boundary() {
         // Window off by one, or newest-first, fails this oldest-first [8, 9, 10].
-        let today_ts = 86_400 * 10;
         let days = vec![(7, 1), (8, 42), (10, 9), (11, 5)];
-        let r = bucket_daily(&days, today_ts, 3);
+        let r = bucket_daily(&days, 10, 3);
         assert_eq!(r, vec![42, 0, 9]);
     }
 }
