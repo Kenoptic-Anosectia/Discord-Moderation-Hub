@@ -911,6 +911,28 @@ mod tests {
     }
 
     #[test]
+    fn a_parsed_min_equal_to_max_is_accepted_with_both_values_intact() {
+        // The card allows min <= max, so a config that pins the award to one amount must
+        // parse. Only a min ABOVE the max is refused.
+        let s = AwardSettings::parse(|key| match key {
+            KEY_XP_MESSAGE_MIN => Some("20".to_string()),
+            KEY_XP_MESSAGE_MAX => Some("20".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(s.min, 20);
+        assert_eq!(s.max, 20);
+        // The same amount is awarded for every roll.
+        let c = LevelCurve::default();
+        for roll in [0, 1, 7, u64::MAX] {
+            assert_eq!(
+                award_message(&XpState::default(), 1_000, roll, &s, &c).gained,
+                20
+            );
+        }
+    }
+
+    #[test]
     fn min_equals_max_always_awards_the_same_amount() {
         let s = AwardSettings {
             min: 7,
@@ -1287,6 +1309,30 @@ mod tests {
         assert_eq!(p.grant, vec![ROLE_B]);
         let p = plan(5, 1, &[(1, 0), (3, ROLE_B)], true, &[]);
         assert_eq!(p.revoke, vec![ROLE_B]);
+    }
+
+    #[test]
+    fn the_role_id_zero_is_ignored_without_stacking() {
+        // Without stacking only the single highest reward role in reach is held. Role id
+        // zero is not a role, so it is ignored even when it sits at the highest level: the
+        // next highest real role wins and role id zero appears in no list at all.
+        let p = plan(0, 5, &[(3, ROLE_B), (5, 0)], false, &[]);
+        assert_eq!(p.grant, vec![ROLE_B]);
+        assert!(p.revoke.is_empty());
+        assert!(p.skipped_protected.is_empty());
+        assert!(!p.grant.contains(&0));
+        assert!(!p.revoke.contains(&0));
+        assert!(!p.skipped_protected.contains(&0));
+        // The same table with the zero role first: the order of the table does not make
+        // role id zero win either.
+        let p = plan(0, 5, &[(5, 0), (3, ROLE_B)], false, &[]);
+        assert_eq!(p.grant, vec![ROLE_B]);
+        assert!(!p.grant.contains(&0));
+        // A drop that would revoke role id zero revokes nothing for it either.
+        let p = plan(5, 1, &[(3, ROLE_B), (5, 0)], false, &[]);
+        assert_eq!(p.revoke, vec![ROLE_B]);
+        assert!(!p.revoke.contains(&0));
+        assert!(p.grant.is_empty());
     }
 
     #[test]
