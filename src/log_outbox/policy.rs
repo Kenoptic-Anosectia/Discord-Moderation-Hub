@@ -6,11 +6,11 @@
 //!
 //! Functions in this module decide:
 //! - [`may_enqueue`] — whether a given scope may be enqueued at all.
-//! - [`log_channel_usable`] — whether a channel id is a real (non-zero) id.
+//! - [`log_channel_usable`] — whether a channel id is non-zero.
 //! - [`truncate_text`] — char-boundary-safe truncation with a marker.
 //! - [`backoff_secs`] — exponential backoff in seconds.
 //! - [`classify`] — whether a failure is transient (retry) or terminal.
-//! - [`is_expired`] — whether a row has exceeded its maximum age.
+//! - [`is_expired`] — whether a row has reached its maximum age.
 //! - [`over_row_cap`] — whether the row count is at or above the cap.
 //!
 //! All constants and error codes are public so the wiring card and the retry queue card
@@ -85,7 +85,7 @@ pub fn log_channel_usable(channel_id: u64) -> bool {
 /// - Otherwise the longest prefix that ends on a char boundary and leaves room for
 ///   [`TRUNCATION_MARKER`] is kept, then the marker is appended.
 /// - The result is never longer than `max_bytes`.
-/// - If `max_bytes < TRUNCATION_MARKER.len()` the result is `""`.
+/// - If truncation is needed and the marker does not fit, the result is `""`.
 pub fn truncate_text(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
@@ -94,19 +94,11 @@ pub fn truncate_text(text: &str, max_bytes: usize) -> String {
     if max_bytes < marker.len() {
         return String::new();
     }
-    // Find the longest prefix of `text` whose byte length is <= max_bytes - marker.len().
-    let available = max_bytes - marker.len();
-    let truncated = match text.is_char_boundary(available) {
-        true => &text[..available],
-        false => {
-            // Walk back to the previous char boundary.
-            let mut i = available;
-            while i > 0 && !text.is_char_boundary(i) {
-                i -= 1;
-            }
-            &text[..i]
-        }
-    };
+    let mut end = max_bytes - marker.len();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = &text[..end];
     format!("{truncated}{marker}")
 }
 
@@ -116,15 +108,15 @@ pub fn truncate_text(text: &str, max_bytes: usize) -> String {
 /// - Returns the cap for any `attempts` value that would overflow or exceed it.
 /// - Never panics or overflows for any `u32` input.
 pub fn backoff_secs(attempts: u32) -> i64 {
-    let mut result = BASE_BACKOFF_SECS as u64;
-    // Multiply by 2, `attempts` times, saturating at MAX_BACKOFF_SECS.
+    let mut result = BASE_BACKOFF_SECS;
+    // Stop as soon as the delay reaches the cap, regardless of the attempt count.
     for _ in 0..attempts {
         result = result.saturating_mul(2);
-        if result >= MAX_BACKOFF_SECS as u64 {
+        if result >= MAX_BACKOFF_SECS {
             return MAX_BACKOFF_SECS;
         }
     }
-    result as i64
+    result
 }
 
 /// Types of send failures the retry queue may encounter.
@@ -159,10 +151,7 @@ pub enum Disposition {
 pub fn classify(failure: SendFailure, attempts: u32) -> Disposition {
     match failure {
         SendFailure::RateLimited { retry_after_secs } => match retry_after_secs {
-            Some(s) => {
-                let clamped = s.max(MIN_RETRY_AFTER_SECS).min(MAX_RETRY_AFTER_SECS);
-                Disposition::RetryIn(clamped)
-            }
+            Some(s) => Disposition::RetryIn(s.clamp(MIN_RETRY_AFTER_SECS, MAX_RETRY_AFTER_SECS)),
             None => Disposition::RetryIn(backoff_secs(attempts)),
         },
         SendFailure::Transient => Disposition::RetryIn(backoff_secs(attempts)),
@@ -182,8 +171,8 @@ pub fn is_expired(created_at: i64, now: i64, max_age_days: u32) -> bool {
     } else {
         max_age_days
     };
-    let max_age_secs = (days as i64).saturating_mul(86_400);
-    // Use saturating arithmetic: if created_at > now, the difference is 0 (not expired).
+    let max_age_secs = i64::from(days).saturating_mul(86_400);
+    // A future creation time gives a negative elapsed time, below any age limit.
     let elapsed = now.saturating_sub(created_at);
     elapsed >= max_age_secs
 }
@@ -264,15 +253,14 @@ mod tests {
     #[test]
     fn truncate_text_multi_byte_emoji_not_cut_in_half() {
         // 🌍 is 4 bytes. Text "a🌍b" = 6 bytes.
-        // max_bytes = 20: available = 20 - 13 = 7. "a🌍b" is 6 bytes, fits → "a🌍b"
+        // The short input already fits these budgets.
         assert_eq!(truncate_text("a🌍b", 20), "a🌍b");
-        // max_bytes = 13 (exactly marker.len()): text (6) <= 13, fits → "a🌍b"
+
         assert_eq!(truncate_text("a🌍b", TRUNCATION_MARKER.len()), "a🌍b");
-        // max_bytes = 14 (marker.len() + 1): text (6) <= 14, fits → "a🌍b"
+
         assert_eq!(truncate_text("a🌍b", TRUNCATION_MARKER.len() + 1), "a🌍b");
-        // Now test actual truncation with long emoji text:
-        // "a🌍b🌍c🌍d🌍e🌍f🌍g🌍h🌍i🌍j🌍" = 2 + 4*10 = 42 bytes
-        let long = "a🌍b🌍c🌍d🌍e🌍f🌍g🌍h🌍i🌍j🌍"; // 42 bytes
+        // Force truncation with a longer input.
+        let long = "a🌍b🌍c🌍d🌍e🌍f🌍g🌍h🌍i🌍j🌍";
         let result = truncate_text(long, 20);
         assert!(result.len() <= 20);
         assert!(result.ends_with(TRUNCATION_MARKER));
@@ -287,11 +275,10 @@ mod tests {
 
     #[test]
     fn truncate_text_multi_byte_cut_at_boundary() {
-        // "ab" = 2 bytes, emoji = 4 bytes, total = 6.
-        // max_bytes = 3: text needs truncation, available = 3 - 13 = -10 < 0 → ""
+        // The first budget cannot fit the marker; the second fits the entire input.
         let text = "ab🌍";
         assert_eq!(truncate_text(text, 3), "");
-        // max_bytes = 14 (marker.len() + 1): text "ab🌍" = 6 bytes <= 14, fits → "ab🌍"
+
         assert_eq!(truncate_text(text, TRUNCATION_MARKER.len() + 1), "ab🌍");
     }
 
@@ -301,25 +288,24 @@ mod tests {
         // max_bytes = 3: return whole.
         let text = "e\u{0301}";
         assert_eq!(truncate_text(text, 3), text);
-        // max_bytes = 2: text needs truncation, available = 2 - 13 = -11 < 0 → ""
+
         assert_eq!(truncate_text(text, 2), "");
-        // max_bytes = 14 (marker.len() + 1): text (3) <= 14, fits → whole text
+
         assert_eq!(truncate_text(text, TRUNCATION_MARKER.len() + 1), text);
         // Test actual truncation with longer combining text:
         // "e\u{0301}e\u{0301}e\u{0301}e\u{0301}e\u{0301}" = 15 bytes
         let long = "e\u{0301}e\u{0301}e\u{0301}e\u{0301}e\u{0301}";
-        // max_bytes = 10: available = 10 - 13 = -3 < 0 → ""
+
         assert_eq!(truncate_text(long, 10), "");
-        // max_bytes = 14 (marker.len()): available = 0, prefix = "", result = marker only
+
         let result = truncate_text(long, TRUNCATION_MARKER.len());
         assert_eq!(result.len(), TRUNCATION_MARKER.len());
         assert_eq!(result, TRUNCATION_MARKER);
-        // max_bytes = 13 (marker.len() - 1): text needs truncation but no room for marker → ""
+
         assert_eq!(truncate_text(long, TRUNCATION_MARKER.len() - 1), "");
         // An even smaller budget cannot fit the marker either.
         assert_eq!(truncate_text(long, TRUNCATION_MARKER.len() - 2), "");
-        // max_bytes = 14: available = 1. "e" is 1 byte, char boundary at 1.
-        // → "e" + marker = 14 bytes.
+        // There is room for two prefix bytes, but the combining mark needs both of its bytes.
         let result = truncate_text(long, 14);
         assert!(result.len() <= 14);
         assert!(result.ends_with(TRUNCATION_MARKER));
@@ -332,16 +318,15 @@ mod tests {
 
     #[test]
     fn truncate_text_long_multi_byte_text_is_truncated_at_char_boundary() {
-        // "🌍🌍🌍" = 12 bytes. max_bytes = 10: available = 10 - 13 = -3 < 0 → ""
         let text = "\u{1F30D}\u{1F30D}\u{1F30D}"; // 3 emojis = 12 bytes
         assert_eq!(truncate_text(text, 10), "");
-        // max_bytes = 17 (marker.len() + 5): text (12) <= 17, fits → whole text
+
         assert_eq!(truncate_text(text, 17), text);
-        // max_bytes = 11: text needs truncation, available = 11 - 13 = -2 < 0 → ""
+
         assert_eq!(truncate_text(text, 11), "");
-        // max_bytes = 18: text (12) <= 18, fits → whole text
+
         assert_eq!(truncate_text(text, 18), text);
-        // max_bytes = 19: text (12) <= 19, fits → whole text
+
         assert_eq!(truncate_text(text, 19), text);
         // Use longer text to force truncation rather than the unchanged fast path.
         let long = "🌍🌍🌍🌍";
@@ -486,7 +471,7 @@ mod tests {
 
     #[test]
     fn backoff_secs_no_overflow_for_any_u32() {
-        // Test a few large values that don't hit the cap loop early
+        // Large attempt counts still produce the cap.
         assert_eq!(backoff_secs(100), 600);
         assert_eq!(backoff_secs(1000), 600);
     }
@@ -697,7 +682,7 @@ mod tests {
     #[test]
     fn is_expired_max_age_days_zero_treated_as_min() {
         let created_at = 1_000_000i64;
-        let now = 1_000_000 + 1 * 86_400; // exactly 1 day (MIN)
+        let now = 1_000_000 + 86_400; // exactly 1 day (MIN)
         assert!(is_expired(created_at, now, 0));
     }
 

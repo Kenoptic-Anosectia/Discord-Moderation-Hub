@@ -4,9 +4,7 @@
 //! caller passes a lookup closure (`Fn(&str) -> Option<String>`), the same shape the
 //! other feature config modules use.
 //!
-//! Every value is parsed through the K06 helpers in `crate::settings`
-//! ([`crate::settings::parse_mode`]). Integer bounds are enforced by a private helper.
-//! Nothing here parses a number or a mode by hand outside that helper.
+//! Mode uses [`crate::settings::parse_mode`]. A private helper parses strict decimal integers.
 //!
 //! Fail-closed rule: a key whose value is refused puts that key in
 //! [`LogOutboxSettings::invalid_keys`] and the feature is switched OFF. An error names the
@@ -62,62 +60,24 @@ impl LogOutboxSettings {
     }
 }
 
-/// Read one key through the lookup closure, treating an empty value as unset.
-///
-/// The K06 helpers trim their input, so an empty string would parse as "unset" for
-/// the mode but as a parse error for an id. Treating it as unset here keeps one rule
-/// for every key: an empty value means "not configured".
-fn read(lookup: &(impl Fn(&str) -> Option<String> + ?Sized), key: &str) -> Option<String> {
-    lookup(key).filter(|raw| !raw.trim().is_empty())
-}
-
-/// Parse a bounded u32 integer from a raw string.
-///
-/// Rules:
-/// - `None` (key absent) → `Ok(default)`.
-/// - Empty string → `Ok(default)` (treated as unset).
-/// - Only plain ASCII digits allowed (no sign, no spaces, no `+`, no leading zeros
-///   beyond a single `0`, no exponent notation, no Unicode digits).
-/// - Must fit in `u32` and lie in `min..=max`.
-/// - On refusal the key name is added to `invalid` and `default` is returned.
+/// Parse an optional decimal integer without trimming. Errors name only the key.
 fn parse_bounded_u32(
     key: &'static str,
-    raw: Option<String>,
+    raw: Option<&str>,
     min: u32,
     max: u32,
-    default: u32,
-    invalid: &mut Vec<&'static str>,
-) -> u32 {
-    let Some(raw) = raw else {
-        return default;
+) -> Result<Option<u32>, &'static str> {
+    let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return default;
+    if !raw.bytes().all(|b| b.is_ascii_digit()) || (raw.len() > 1 && raw.starts_with('0')) {
+        return Err(key);
     }
-    // Only ASCII digits allowed.
-    if !trimmed.chars().all(|c| c.is_ascii_digit()) {
-        invalid.push(key);
-        return default;
+    let value = raw.parse::<u32>().map_err(|_| key)?;
+    if !(min..=max).contains(&value) {
+        return Err(key);
     }
-    // Reject leading zeros beyond a single "0" (e.g. "00", "007").
-    if trimmed.len() > 1 && trimmed.starts_with('0') {
-        invalid.push(key);
-        return default;
-    }
-    // Parse as u32 (also catches overflow for strings longer than 10 digits).
-    let val: u32 = match trimmed.parse() {
-        Ok(v) => v,
-        Err(_) => {
-            invalid.push(key);
-            return default;
-        }
-    };
-    if val < min || val > max {
-        invalid.push(key);
-        return default;
-    }
-    val
+    Ok(Some(value))
 }
 
 /// Parse every `LOG_OUTBOX_*` key.
@@ -127,46 +87,46 @@ fn parse_bounded_u32(
 /// Safe-failure rules:
 /// - `LOG_OUTBOX_MODE` unset or unrecognised: the feature is off. A typo is reported in
 ///   `invalid_keys` so the wiring card can name the key in its startup line.
-/// - A missing number key takes the default.
-/// - A value that is present but refused (bad format, out of range, blank) puts
-///   its key in `invalid_keys` and the feature is off.
+/// - A missing or empty number takes the default. Whitespace is not empty.
+/// - A refused number takes the default, adds its key to `invalid_keys`, and forces Off.
 pub fn parse(lookup: &dyn Fn(&str) -> Option<String>) -> LogOutboxSettings {
     let mut invalid: Vec<&'static str> = Vec::new();
 
-    // Mode first: an off feature must not complain about ids it will never use.
-    let mode_raw = read(lookup, KEY_MODE);
-    let mode = parse_mode(KEY_MODE, mode_raw.as_deref()).unwrap_or(Mode::Off);
-    if mode_raw.is_some() && mode == Mode::Off {
-        let trimmed = mode_raw
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .to_lowercase();
-        if trimmed != "off" {
+    let mode_raw = lookup(KEY_MODE);
+    let mode_raw = mode_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty());
+    // The shared parser returns Off for both a typo and an explicit off.
+    let mode = match parse_mode(KEY_MODE, mode_raw) {
+        Ok(Mode::Off) if mode_raw.is_some_and(|raw| !raw.eq_ignore_ascii_case("off")) => {
             invalid.push(KEY_MODE);
+            Mode::Off
         }
-    }
+        Ok(mode) => mode,
+        Err(_) => {
+            invalid.push(KEY_MODE);
+            Mode::Off
+        }
+    };
 
-    let max_rows = parse_bounded_u32(
-        KEY_MAX_ROWS,
-        read(lookup, KEY_MAX_ROWS),
-        MIN_MAX_ROWS,
-        MAX_MAX_ROWS,
-        DEFAULT_MAX_ROWS,
-        &mut invalid,
-    );
-
-    let max_age_days = parse_bounded_u32(
+    let mut number =
+        |key, min, max, default| match parse_bounded_u32(key, lookup(key).as_deref(), min, max) {
+            Ok(value) => value.unwrap_or(default),
+            Err(key) => {
+                invalid.push(key);
+                default
+            }
+        };
+    let max_rows = number(KEY_MAX_ROWS, MIN_MAX_ROWS, MAX_MAX_ROWS, DEFAULT_MAX_ROWS);
+    let max_age_days = number(
         KEY_MAX_AGE_DAYS,
-        read(lookup, KEY_MAX_AGE_DAYS),
         MIN_MAX_AGE_DAYS,
         MAX_MAX_AGE_DAYS,
         DEFAULT_MAX_AGE_DAYS,
-        &mut invalid,
     );
 
     invalid.sort_unstable();
-    invalid.dedup();
 
     LogOutboxSettings {
         mode,
