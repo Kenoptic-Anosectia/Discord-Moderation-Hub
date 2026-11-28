@@ -652,21 +652,79 @@ mod tests {
             Action::Unban,
             Action::Note,
         ] {
-            let mut new = case(GUILD, TARGET, action);
-            new.duration_secs = Some(60);
-            let id = repo.open_case(&new).unwrap();
+            let id = repo.open_case(&case(GUILD, TARGET, action)).unwrap();
             let got = repo.get(GUILD, id).unwrap().unwrap();
             assert_eq!(got.expires_at, None, "{action:?}");
-            assert_eq!(got.duration_secs, Some(60), "{action:?}: stored as given");
+            assert_eq!(got.duration_secs, None, "{action:?}");
         }
         let id = repo
-            .open_case(&case(GUILD, TARGET, Action::Timeout))
+            .open_case(&timeout(GUILD, TARGET, 1_700_000_000, 60))
             .unwrap();
+        let got = repo.get(GUILD, id).unwrap().unwrap();
+        assert_eq!(got.expires_at, Some(1_700_000_060));
+        assert_eq!(got.duration_secs, Some(60));
+    }
+
+    #[test]
+    fn a_timeout_without_a_usable_duration_is_refused_and_writes_nothing() {
+        let mut repo = mem();
+        let max = crate::moderation::policy::MAX_TIMEOUT_SECS;
+        for bad in [None, Some(0), Some(max + 1), Some(u64::MAX)] {
+            let mut new = case(GUILD, TARGET, Action::Timeout);
+            new.duration_secs = bad;
+            assert_eq!(
+                repo.open_case(&new).unwrap_err(),
+                RepoError::InvalidDuration,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(count(&repo), 0);
+        // No id was burnt by the refusals.
+        let id = repo.open_case(&timeout(GUILD, TARGET, 5, max)).unwrap();
+        assert_eq!(id, 1);
         assert_eq!(
-            repo.get(GUILD, id).unwrap().unwrap().expires_at,
-            None,
-            "no duration, no expiry"
+            repo.get(GUILD, id).unwrap().unwrap().duration_secs,
+            Some(max)
         );
+    }
+
+    #[test]
+    fn the_smallest_timeout_is_accepted() {
+        let mut repo = mem();
+        let id = repo.open_case(&timeout(GUILD, TARGET, 5, 1)).unwrap();
+        assert_eq!(repo.get(GUILD, id).unwrap().unwrap().expires_at, Some(6));
+    }
+
+    #[test]
+    fn an_action_that_takes_no_duration_is_refused_with_one_and_writes_nothing() {
+        let mut repo = mem();
+        for action in [
+            Action::Warn,
+            Action::Kick,
+            Action::Ban,
+            Action::Unban,
+            Action::Note,
+        ] {
+            for secs in [0u64, 1, 5, 60, u64::MAX] {
+                let mut new = case(GUILD, TARGET, action);
+                new.duration_secs = Some(secs);
+                assert_eq!(
+                    repo.open_case(&new).unwrap_err(),
+                    RepoError::InvalidDuration,
+                    "{action:?} {secs}"
+                );
+            }
+        }
+        assert_eq!(count(&repo), 0);
+    }
+
+    #[test]
+    fn an_open_timeout_always_has_an_expiry_so_it_can_expire() {
+        let mut repo = mem();
+        let id = repo.open_case(&timeout(GUILD, TARGET, 0, 7)).unwrap();
+        assert_eq!(repo.get(GUILD, id).unwrap().unwrap().expires_at, Some(7));
+        assert_eq!(repo.expire_due(GUILD, 7).unwrap(), 1);
+        assert_eq!(status_of(&repo, GUILD, id), Status::Expired);
     }
 
     #[test]
@@ -680,7 +738,12 @@ mod tests {
             Some(i64::MAX)
         );
         let id = repo
-            .open_case(&timeout(GUILD, TARGET, 10, i64::MAX as u64))
+            .open_case(&timeout(
+                GUILD,
+                TARGET,
+                i64::MAX - 1,
+                crate::moderation::policy::MAX_TIMEOUT_SECS,
+            ))
             .unwrap();
         assert_eq!(
             repo.get(GUILD, id).unwrap().unwrap().expires_at,
@@ -919,18 +982,32 @@ mod tests {
     #[test]
     fn only_open_timeouts_expire() {
         let mut repo = mem();
-        let mut warn = case(GUILD, TARGET, Action::Warn);
-        warn.duration_secs = Some(1);
-        let warn = repo.open_case(&warn).unwrap();
-        let no_duration = repo
-            .open_case(&case(GUILD, TARGET, Action::Timeout))
-            .unwrap();
+        let warn = repo.open_case(&case(GUILD, TARGET, Action::Warn)).unwrap();
+        // A non-timeout row that somehow carries an expiry (written behind the repository's
+        // back) must still never be expired: expiry is for timeouts only.
+        raw(
+            &repo,
+            &format!("UPDATE mod_cases SET duration_secs = 1, expires_at = 1 WHERE id = {warn}"),
+        );
         let closed = repo.open_case(&timeout(GUILD, TARGET, 0, 1)).unwrap();
         assert!(repo.close_case(GUILD, closed, 0).unwrap());
         assert_eq!(repo.expire_due(GUILD, i64::MAX).unwrap(), 0);
         assert_eq!(status_of(&repo, GUILD, warn), Status::Open);
-        assert_eq!(status_of(&repo, GUILD, no_duration), Status::Open);
         assert_eq!(status_of(&repo, GUILD, closed), Status::Closed);
+    }
+
+    #[test]
+    fn a_timeout_whose_expiry_is_not_an_integer_is_reported_and_never_expired() {
+        let (mut repo, id) = corrupt("expires_at = 5.5");
+        assert_eq!(repo.expire_due(GUILD, i64::MAX).unwrap(), 0);
+        assert_eq!(repo.get(GUILD, id).unwrap_err(), RepoError::CorruptRow);
+        let status: String = repo
+            .conn
+            .query_row("SELECT status FROM mod_cases WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(status, "open");
     }
 
     #[test]
@@ -1238,8 +1315,22 @@ mod tests {
                         let target = [TARGET, OTHER_TARGET][rng.next(2) as usize];
                         let mut new = case(guild, target, action);
                         new.created_at = clock;
-                        if rng.next(3) != 0 {
-                            new.duration_secs = Some(rng.next(200));
+                        if action == Action::Timeout {
+                            new.duration_secs = Some(1 + rng.next(200));
+                        }
+                        if rng.next(5) == 0 {
+                            // An invalid duration for this action is refused and burns nothing.
+                            let mut bad = new.clone();
+                            bad.duration_secs = if action == Action::Timeout {
+                                [None, Some(0)][rng.next(2) as usize]
+                            } else {
+                                Some(1 + rng.next(200))
+                            };
+                            assert_eq!(
+                                repo.open_case(&bad).unwrap_err(),
+                                RepoError::InvalidDuration,
+                                "{ctx}"
+                            );
                         }
                         let id = repo.open_case(&new).unwrap();
                         assert_eq!(id, next_id, "{ctx}");

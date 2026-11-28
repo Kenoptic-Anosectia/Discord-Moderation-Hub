@@ -739,10 +739,139 @@ mod tests {
         }
     }
 
+    // Invisible characters: one explicit list plus whole ranges, so the CLASS is covered.
+    const INVISIBLE: [char; 24] = [
+        '\u{00ad}',  // soft hyphen (Cf)
+        '\u{034f}',  // combining grapheme joiner
+        '\u{061c}',  // arabic letter mark (Bidi_Control)
+        '\u{115f}',  // hangul choseong filler
+        '\u{1160}',  // hangul jungseong filler
+        '\u{17b4}',  // khmer inherent vowel (ignorable)
+        '\u{180e}',  // mongolian vowel separator (Cf)
+        '\u{200b}',  // zero width space
+        '\u{200c}',  // zero width non-joiner
+        '\u{200d}',  // zero width joiner
+        '\u{2060}',  // word joiner
+        '\u{2061}',  // function application
+        '\u{2064}',  // invisible plus
+        '\u{206a}',  // inhibit symmetric swapping
+        '\u{206f}',  // nominal digit shapes
+        '\u{3164}',  // hangul filler
+        '\u{fe00}',  // variation selector 1
+        '\u{fe0f}',  // variation selector 16
+        '\u{feff}',  // byte order mark / zero width no-break space
+        '\u{ffa0}',  // halfwidth hangul filler
+        '\u{fff9}',  // interlinear annotation anchor
+        '\u{fffb}',  // interlinear annotation terminator
+        '\u{e0068}', // tag small h
+        '\u{e0100}', // variation selector 17
+    ];
+
+    #[test]
+    fn a_kick_or_ban_reason_of_only_invisible_characters_is_refused() {
+        for a in [Action::Kick, Action::Ban] {
+            for c in INVISIBLE {
+                for text in [c.to_string(), format!(" {c}{c} "), format!("{c}\n{c}")] {
+                    let mut r = ok_req(a);
+                    r.reason = &text;
+                    assert_eq!(
+                        check(&r),
+                        Err(Refusal::ReasonInvalid),
+                        "{a:?} U+{:04X}",
+                        c as u32
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invisible_characters_are_refused_inside_a_visible_reason_for_every_action() {
+        for a in Action::ALL {
+            for c in INVISIBLE {
+                let text = format!("spam{c}ming");
+                let mut r = ok_req(a);
+                r.duration_secs = if a == Action::Timeout { Some(60) } else { None };
+                r.reason = &text;
+                assert_eq!(
+                    check(&r),
+                    Err(Refusal::ReasonInvalid),
+                    "{a:?} U+{:04X}",
+                    c as u32
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn whole_invisible_blocks_are_refused() {
+        // Tag characters (hidden ASCII), variation selectors, the format/annotation blocks.
+        let ranges = [
+            (0x2060u32, 0x206fu32),
+            (0xfe00, 0xfe0f),
+            (0xfff0, 0xfffb),
+            (0xe0000, 0xe0fff),
+            (0x200b, 0x200f),
+            (0x202a, 0x202e),
+        ];
+        for (lo, hi) in ranges {
+            for cp in lo..=hi {
+                let c = char::from_u32(cp).unwrap();
+                let text = format!("spam{c}");
+                let mut r = ok_req(Action::Note);
+                r.reason = &text;
+                assert_eq!(check(&r), Err(Refusal::ReasonInvalid), "U+{cp:04X}");
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_text_in_tag_characters_cannot_ride_inside_a_visible_reason() {
+        // "spam" followed by the tag-character spelling of "hi".
+        let hidden = "spam\u{e0068}\u{e0069}";
+        for a in [Action::Warn, Action::Note, Action::Kick, Action::Ban] {
+            let mut r = ok_req(a);
+            r.reason = hidden;
+            assert_eq!(check(&r), Err(Refusal::ReasonInvalid), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn the_arabic_letter_mark_is_a_text_direction_mark_and_refused() {
+        let mut r = ok_req(Action::Ban);
+        r.reason = "a\u{061c}b";
+        assert_eq!(check(&r), Err(Refusal::ReasonInvalid));
+        r.action = Action::Warn;
+        assert_eq!(check(&r), Err(Refusal::ReasonInvalid));
+    }
+
+    #[test]
+    fn blank_looking_symbols_do_not_count_as_a_kick_or_ban_reason() {
+        for a in [Action::Kick, Action::Ban] {
+            for text in [
+                "\u{2800}",
+                " \u{2800}\u{2800}\n",
+                "\u{2800}\u{00a0}\u{2003}",
+            ] {
+                let mut r = ok_req(a);
+                r.reason = text;
+                assert_eq!(check(&r), Err(Refusal::ReasonInvalid), "{a:?} {text:?}");
+            }
+            // One visible character next to a blank is enough.
+            let mut r = ok_req(a);
+            r.reason = "\u{2800}x";
+            assert_eq!(check(&r), Ok(()), "{a:?}");
+        }
+        // Other actions may still be empty, so a blank-looking reason is allowed there.
+        let mut r = ok_req(Action::Note);
+        r.reason = "\u{2800}";
+        assert_eq!(check(&r), Ok(()));
+    }
+
     #[test]
     fn ordinary_unicode_text_is_allowed() {
         let mut r = ok_req(Action::Kick);
-        r.reason = "Спам 🙂 ünï — 日本語\u{200d}";
+        r.reason = "Спам 🙂 ünï — 日本語 ñ é ❤";
         assert_eq!(check(&r), Ok(()));
     }
 
