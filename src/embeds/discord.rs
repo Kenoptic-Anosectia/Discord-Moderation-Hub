@@ -5,17 +5,37 @@
 //! reader that never builds a path from an unchecked key, the flood-controlled alert sink, the
 //! runtime that owns one set of collaborators, the feature hook that opens the store once the
 //! core database is up, and the thin poise shell. Nothing here has run against Discord.
+//!
+//! The Discord calls themselves (send, edit, delete and the message probe, all with an empty
+//! allowed-mentions object) are `command::SerenityDiscord`; this file does not repeat them.
 
 use super::command::{
-    AlertSink, DirTemplateSource, EmbedDiscord, Reply, SerenityDiscord, SourceError, TemplateSource,
+    self, AlertSink, Code, DirTemplateSource, EmbedDiscord, Invoker, ListReport, ListRequest,
+    PostRequest, SerenityDiscord, SourceError, SyncRequest, TemplateSource, TokioStore,
+    MAX_REPLY_CHARS,
 };
 use super::config::EmbedConfig;
-use crate::features::{EmbedPlan, Feature};
-use crate::welcome::discord::{AlertPost, FloodControlledAlerter, UnixClock};
+use super::posts;
+use crate::features::{EmbedPlan, Feature, FeaturePlan};
+use crate::jobs::runner::BoxFuture;
+use crate::welcome::discord::{
+    AlertPost, FloodControlledAlerter, SerenityAlertPost, SystemUnixClock, UnixClock,
+};
+use crate::welcome::runtime::StaffAlerter;
+use crate::{Context, Error};
 use poise::serenity_prelude as s;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-/// Reads templates only for a plainly valid key (RED stub: no guard yet).
+// ---------------------------------------------------------------------------
+// The template reader
+// ---------------------------------------------------------------------------
+
+/// Reads a template only for a plainly valid key.
+///
+/// The key goes through `posts::validate_key` first: one canonical spelling that cannot hold a
+/// separator, a drive letter, a dot, an extension, a device name or any control character. Only
+/// then is the inner reader (which joins the key to the directory) called. No path component
+/// ever comes from a user.
 pub struct GuardedTemplates {
     inner: Arc<dyn TemplateSource>,
 }
@@ -29,20 +49,36 @@ impl GuardedTemplates {
 #[s::async_trait]
 impl TemplateSource for GuardedTemplates {
     async fn read(&self, key: &str) -> Result<String, SourceError> {
+        if posts::validate_key(key).is_err() {
+            return Err(SourceError::Unreadable);
+        }
         self.inner.read(key).await
     }
 }
 
-/// Puts the embeds name on an alert (RED stub: text passes through).
+// ---------------------------------------------------------------------------
+// The alert sink
+// ---------------------------------------------------------------------------
+
+/// The text the W3a alerter puts in front of a code. `EmbedAlertPost` swaps it for the name of
+/// this feature; a test pins the pair so a change in W3a is noticed.
+const WELCOME_ALERT_PREFIX: &str = "welcome alert: ";
+
+/// Puts the name of this feature on an alert text built by the W3a [`FloodControlledAlerter`].
+/// The text stays lower-case words only.
 pub struct EmbedAlertPost<P>(pub P);
 
 impl<P: AlertPost> AlertPost for EmbedAlertPost<P> {
     fn post(&self, channel_id: u64, text: &str) {
-        self.0.post(channel_id, text);
+        let words = text
+            .strip_prefix(WELCOME_ALERT_PREFIX)
+            .unwrap_or("unspecified");
+        self.0.post(channel_id, &format!("embeds alert: {words}"));
     }
 }
 
-/// The alert sink: one alert per code per 300 s (RED stub: sends nothing).
+/// The alert sink of `/embed`: the W3a flood control (one alert per code per 300 s) in front of
+/// a post to the staff alert channel. With no channel nothing is posted.
 pub struct FloodAlerts<C, P> {
     channel: Option<u64>,
     inner: Mutex<FloodControlledAlerter<C, EmbedAlertPost<P>>>,
@@ -58,19 +94,31 @@ impl<C: UnixClock, P: AlertPost> FloodAlerts<C, P> {
 }
 
 #[s::async_trait]
-impl<C: UnixClock, P: AlertPost> AlertSink for FloodAlerts<C, P> {
-    async fn alert(&self, _code: &'static str) {
-        let _ = (&self.channel, &self.inner);
+impl<C: UnixClock + 'static, P: AlertPost + 'static> AlertSink for FloodAlerts<C, P> {
+    async fn alert(&self, code: &'static str) {
+        let Some(channel) = self.channel.filter(|id| *id != 0) else {
+            return;
+        };
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .alert(channel, code);
     }
 }
+
+// ---------------------------------------------------------------------------
+// The runtime
+// ---------------------------------------------------------------------------
 
 /// The caller, in plain values the shell reads from the interaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
     pub user: u64,
+    /// The guild the command was used in.
     pub guild: u64,
-    /// The owner of the guild the command was used in.
+    /// The owner of THAT guild (0 when it could not be read: nobody is then the owner).
     pub guild_owner: u64,
+    /// The roles the caller holds (empty when they could not be read).
     pub role_ids: Vec<u64>,
 }
 
@@ -89,6 +137,67 @@ pub enum Call {
     List,
 }
 
+/// An ephemeral answer. Like `command::Reply` it has no way to be public.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    text: String,
+}
+
+impl Answer {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+    pub fn ephemeral(&self) -> bool {
+        true
+    }
+}
+
+impl From<command::Reply> for Answer {
+    fn from(reply: command::Reply) -> Self {
+        Answer {
+            text: reply.text().to_string(),
+        }
+    }
+}
+
+/// The answer when the feature is not running (off, dropped at start-up, or its store is not
+/// open yet).
+pub fn not_running() -> Answer {
+    command::report_reply(&command::Report {
+        shadow: false,
+        items: vec![command::ItemReport {
+            key: None,
+            outcome: command::Outcome::new(Code::Disabled),
+        }],
+    })
+    .into()
+}
+
+/// The reply of `list`: the keys of the calling guild's posts and nothing else. `command`'s own
+/// list reply also prints the channel and message ids; this one must carry no id, so the shell
+/// renders the keys itself. A refusal keeps `command`'s text (a code, no id).
+fn list_answer(list: &ListReport) -> Answer {
+    if list.outcome.code != Code::Listed {
+        return command::list_reply(list).into();
+    }
+    // Room kept for "\n+99999 more".
+    const RESERVE: usize = 16;
+    let mut text = format!("embed list: {} posts", list.posts.len());
+    let mut used = text.chars().count();
+    for (index, post) in list.posts.iter().enumerate() {
+        let line = format!("`{}`", post.record.key);
+        let cost = 1 + line.chars().count();
+        if used + cost + RESERVE > MAX_REPLY_CHARS {
+            text.push_str(&format!("\n+{} more", list.posts.len() - index));
+            break;
+        }
+        text.push('\n');
+        text.push_str(&line);
+        used += cost;
+    }
+    Answer { text }
+}
+
 /// The collaborators that reach outside the process.
 pub struct Backends {
     pub discord: Arc<dyn EmbedDiscord>,
@@ -96,60 +205,150 @@ pub struct Backends {
     pub alerts: Arc<dyn AlertSink>,
 }
 
-/// Everything `/embed` runs on. One per process.
+/// Everything `/embed` runs on. One per process: ONE `KeyLocks` is shared by every call.
 pub struct EmbedRuntime {
     config: EmbedConfig,
+    home_guild: u64,
+    staff_role_id: Option<u64>,
+    discord: Arc<dyn EmbedDiscord>,
+    templates: GuardedTemplates,
+    alerts: Arc<dyn AlertSink>,
+    locks: command::KeyLocks,
+    store: OnceLock<TokioStore>,
 }
 
 impl EmbedRuntime {
-    /// A runtime for a plan and its collaborators. The store is not open yet.
-    pub fn from_plan(plan: &EmbedPlan, _backends: Backends) -> Self {
+    /// A runtime for a plan and its collaborators. The store is not open yet: until
+    /// [`EmbedRuntime::open`] succeeds every call is answered `disabled`.
+    pub fn from_plan(plan: &EmbedPlan, backends: Backends) -> Self {
         EmbedRuntime {
             config: plan.config.clone(),
+            home_guild: plan.home_guild,
+            staff_role_id: plan.staff_role_id,
+            discord: backends.discord,
+            templates: GuardedTemplates::new(backends.templates),
+            alerts: backends.alerts,
+            locks: command::KeyLocks::new(),
+            store: OnceLock::new(),
         }
     }
 
-    /// Opens the store on the shared core database and creates its table (RED stub).
-    pub async fn open(&self, _db: &tokio_rusqlite::Connection) -> Result<(), &'static str> {
-        let _ = &self.config;
-        Ok(())
+    /// Opens the store on the shared core database: creates the `managed_posts` table and keeps
+    /// the connection. Once only; a second call is refused before it touches the database. An
+    /// error is a stable code.
+    pub async fn open(&self, db: &tokio_rusqlite::Connection) -> Result<(), &'static str> {
+        if self.store.get().is_some() {
+            return Err("already_open");
+        }
+        let store = TokioStore::new(db.clone());
+        store.migrate().await.map_err(|error| error.code())?;
+        self.store.set(store).map_err(|_| "already_open")
     }
 
-    /// Runs one call (RED stub: always "disabled").
-    pub async fn dispatch(&self, _caller: &Caller, _call: &Call, _now: i64) -> Reply {
-        not_running()
+    fn invoker(&self, caller: &Caller) -> Invoker {
+        Invoker {
+            user: caller.user,
+            guild_owner: caller.guild_owner,
+            is_staff: self
+                .staff_role_id
+                .is_some_and(|role| role != 0 && caller.role_ids.contains(&role)),
+        }
+    }
+
+    /// Runs one call. Every rule (mode, owner or staff, home guild, key, lock, shadow) is
+    /// `command`'s; this only builds its `Env` and requests and turns its report into an
+    /// ephemeral answer.
+    pub async fn dispatch(&self, caller: &Caller, call: &Call, now: i64) -> Answer {
+        let Some(store) = self.store.get() else {
+            return not_running();
+        };
+        let env = command::Env {
+            config: &self.config,
+            discord: &*self.discord,
+            store,
+            templates: &self.templates,
+            alerts: &*self.alerts,
+            locks: &self.locks,
+            home_guild: Some(self.home_guild),
+        };
+        let invoker = self.invoker(caller);
+        match call {
+            Call::Post {
+                key,
+                channel,
+                recreate,
+            } => command::report_reply(
+                &command::post(
+                    &env,
+                    &PostRequest {
+                        invoker,
+                        key,
+                        guild: caller.guild,
+                        channel: *channel,
+                        allow_recreate: *recreate,
+                        now,
+                    },
+                )
+                .await,
+            )
+            .into(),
+            Call::Sync { key, recreate } => command::report_reply(
+                &command::sync(
+                    &env,
+                    &SyncRequest {
+                        invoker,
+                        key: key.as_deref(),
+                        guild: caller.guild,
+                        allow_recreate: *recreate,
+                        now,
+                    },
+                )
+                .await,
+            )
+            .into(),
+            Call::List => list_answer(
+                &command::list(
+                    &env,
+                    &ListRequest {
+                        invoker,
+                        guild: caller.guild,
+                    },
+                )
+                .await,
+            ),
+        }
     }
 }
 
-/// The reply when the feature is not running.
-pub fn not_running() -> Reply {
-    use super::command::{report_reply, Code, ItemReport, Outcome, Report};
-    report_reply(&Report {
-        shadow: false,
-        items: vec![ItemReport {
-            key: None,
-            outcome: Outcome::new(Code::Disabled),
-        }],
-    })
+/// The production runtime for a plan that has embeds; `None` otherwise. Discord is
+/// `command::SerenityDiscord`, templates are read from `EMBED_TEMPLATE_DIR`, alerts go through
+/// the flood control to `STAFF_ALERT_CHANNEL_ID`.
+pub fn embed_runtime(plan: &FeaturePlan, http: Arc<s::Http>) -> Option<Arc<EmbedRuntime>> {
+    let embeds = plan.embeds.as_ref()?;
+    let dir = embeds.config.template_dir.clone()?;
+    Some(Arc::new(EmbedRuntime::from_plan(
+        embeds,
+        Backends {
+            discord: Arc::new(SerenityDiscord { http: http.clone() }),
+            templates: Arc::new(DirTemplateSource::new(dir)),
+            alerts: Arc::new(FloodAlerts::new(
+                embeds.staff_alert_channel,
+                SystemUnixClock,
+                SerenityAlertPost { http },
+            )),
+        },
+    )))
 }
 
-/// The production runtime for a plan that has embeds; `None` otherwise (RED stub).
-pub fn embed_runtime(
-    plan: &crate::features::FeaturePlan,
-    http: Arc<s::Http>,
-) -> Option<Arc<EmbedRuntime>> {
-    let _ = (
-        plan,
-        http,
-        DirTemplateSource::new(std::path::PathBuf::new()),
-    );
-    let _ = SerenityDiscord {
-        http: Arc::new(s::Http::new("x")),
-    };
-    None
-}
+// ---------------------------------------------------------------------------
+// The feature as the registry sees it
+// ---------------------------------------------------------------------------
 
-/// The feature as the registry sees it.
+/// The name the feature registers under (`Features::is_active`, start-up lines).
+pub const FEATURE_NAME: &str = "embeds";
+
+/// The registry entry of the managed embed posts. It needs the core database, registers no job
+/// kind and handles no event: `/embed` is a command.
 pub struct EmbedHook {
     runtime: Arc<EmbedRuntime>,
 }
@@ -160,25 +359,137 @@ impl EmbedHook {
     }
 }
 
-impl<X: Send + Sync + 'static, D: Send + Sync + 'static> Feature<X, D> for EmbedHook {
+impl<X, D> Feature<X, D> for EmbedHook {
     fn name(&self) -> &'static str {
-        let _ = &self.runtime;
-        "embeds"
+        FEATURE_NAME
     }
+
     fn enabled(&self) -> bool {
         true
     }
+
     fn needs_core_db(&self) -> bool {
         true
     }
+
+    /// Creates the table and opens the store, once. An error drops the feature.
+    fn core_db_ready<'a>(
+        &'a self,
+        db: &'a tokio_rusqlite::Connection,
+    ) -> BoxFuture<'a, Result<(), &'static str>> {
+        Box::pin(async move { self.runtime.open(db).await })
+    }
 }
 
-/// The poise shell (RED stub: `/embed` is not defined yet).
-pub fn embed() -> poise::Command<crate::Data, crate::Error> {
-    unimplemented!()
+// ---------------------------------------------------------------------------
+// The poise shell
+// ---------------------------------------------------------------------------
+
+/// The clock read of the shell: epoch milliseconds, passed into the command logic.
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
-/// Fakes shared by the tests of this file and of `features.rs`.
+/// Turns the interaction into a [`Caller`] and a call, runs it and replies ephemerally. The
+/// guild owner is the owner of the guild the command was used in. Anything that cannot be
+/// read is 0 or empty, which denies.
+async fn run(ctx: Context<'_>, call: Call) -> Result<(), Error> {
+    ctx.defer_ephemeral().await?;
+    let answer = match (ctx.data().wired.embeds.clone(), ctx.guild_id()) {
+        (Some(runtime), Some(guild)) => {
+            let cached_owner = ctx.guild().map(|guild| guild.owner_id.get());
+            let guild_owner = match cached_owner {
+                Some(owner) => owner,
+                None => ctx
+                    .partial_guild()
+                    .await
+                    .map_or(0, |guild| guild.owner_id.get()),
+            };
+            let role_ids: Vec<u64> = ctx
+                .author_member()
+                .await
+                .map(|member| member.roles.iter().map(|role| role.get()).collect())
+                .unwrap_or_default();
+            let caller = Caller {
+                user: ctx.author().id.get(),
+                guild: guild.get(),
+                guild_owner,
+                role_ids,
+            };
+            runtime.dispatch(&caller, &call, now_millis()).await
+        }
+        _ => not_running(),
+    };
+    ctx.send(
+        poise::CreateReply::default()
+            .content(answer.text().to_string())
+            .ephemeral(answer.ephemeral()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Managed embed posts (owner, or staff when widened).
+#[poise::command(
+    slash_command,
+    guild_only,
+    subcommands("post", "sync", "list"),
+    subcommand_required
+)]
+pub async fn embed(_ctx: Context<'_>) -> Result<(), Error> {
+    Ok(())
+}
+
+/// Posts the template of a key into a channel, or edits the post that already exists.
+#[poise::command(slash_command, guild_only)]
+pub async fn post(
+    ctx: Context<'_>,
+    #[description = "The template key"] key: String,
+    #[description = "The channel to post in"]
+    #[channel_types("Text", "News")]
+    channel: s::ChannelId,
+    #[description = "Post again if the recorded message was deleted (default no)"] recreate: Option<
+        bool,
+    >,
+) -> Result<(), Error> {
+    run(
+        ctx,
+        Call::Post {
+            key,
+            channel: channel.get(),
+            recreate: recreate.unwrap_or(false),
+        },
+    )
+    .await
+}
+
+/// Re-renders recorded posts by editing their messages (one key, or all when no key is given).
+#[poise::command(slash_command, guild_only)]
+pub async fn sync(
+    ctx: Context<'_>,
+    #[description = "The template key (all recorded keys when empty)"] key: Option<String>,
+    #[description = "Post again if the recorded message was deleted (default no)"] recreate: Option<
+        bool,
+    >,
+) -> Result<(), Error> {
+    run(
+        ctx,
+        Call::Sync {
+            key,
+            recreate: recreate.unwrap_or(false),
+        },
+    )
+    .await
+}
+
+/// Lists the keys of the recorded posts.
+#[poise::command(slash_command, guild_only)]
+pub async fn list(ctx: Context<'_>) -> Result<(), Error> {
+    run(ctx, Call::List).await
+}
+
 #[cfg(test)]
 pub(crate) mod fakes {
     use super::*;
@@ -543,7 +854,7 @@ mod tests {
         let text = run(&r, &owner(), &Call::List).await;
         assert!(text.contains("0 posts"), "{text}");
         for index in 0..120 {
-            let key = format!("key-{index:03}");
+            let key = format!("key-{index:03}-{}", "x".repeat(40));
             r.templates.set(&key, &tpl("t"));
             run(&r, &owner(), &post_call(&key)).await;
         }
@@ -695,7 +1006,7 @@ mod tests {
         assert!(text.contains("would_edit"), "{text}");
         let text = run(&r, &owner(), &sync_call(None)).await;
         assert!(
-            text.contains("[shadow]") && text.contains("would_edit=1"),
+            text.contains("[shadow]") && text.contains("would_edit key=rules"),
             "{text}"
         );
         assert_eq!(r.discord.writes(), 0, "no send, edit or delete");
@@ -1015,7 +1326,7 @@ mod tests {
         sink.alert("discord_failed").await;
         assert_eq!(
             *posts.0.lock().unwrap(),
-            vec![(ALERT_CH, "embeds alert: discord failed".to_string())]
+            vec![(ALERT_CH, "embeds alert: discord_failed".to_string())]
         );
     }
 
@@ -1113,7 +1424,7 @@ mod tests {
     #[tokio::test]
     async fn a_store_that_cannot_be_prepared_is_a_stable_code_and_the_runtime_stays_closed() {
         let db = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
-        db.call(|c| c.execute_batch("CREATE VIEW managed_posts AS SELECT 1 AS x;"))
+        db.call(|c| c.execute_batch("PRAGMA query_only = ON;"))
             .await
             .unwrap();
         let (rt, ..) = unopened(&plan(Mode::Live, Publishers::OwnerOnly, HOME));

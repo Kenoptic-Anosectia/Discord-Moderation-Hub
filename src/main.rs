@@ -4082,9 +4082,12 @@ fn with_optional_commands(
 /// Adds `/embed` when the plan has the managed embed posts. With embeds off the list is
 /// returned as it came in.
 fn with_embed_command(
-    commands: Vec<poise::Command<Data, Error>>,
-    _embeds: bool,
+    mut commands: Vec<poise::Command<Data, Error>>,
+    embeds: bool,
 ) -> Vec<poise::Command<Data, Error>> {
+    if embeds {
+        commands.push(embeds::discord::embed());
+    }
     commands
 }
 

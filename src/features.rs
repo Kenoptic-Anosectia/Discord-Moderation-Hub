@@ -20,7 +20,7 @@ use crate::config::{
     LOG_EXCLUDED_CHANNEL_IDS_KEY, PROTECTED_ROLE_IDS_KEY,
 };
 use crate::embeds::config::{self as embed_config, EmbedConfig};
-use crate::embeds::discord::{embed_runtime, EmbedRuntime};
+use crate::embeds::discord::{self as embed_discord, embed_runtime, EmbedHook, EmbedRuntime};
 use crate::flash::config::{self as flash_config, FlashConfigErrorKind, FlashSettings};
 use crate::flash::runtime::{FlashDeps, FlashFeature, SerenityFlashPorts};
 use crate::jobs::queue::{self, ReconcileOutcome, Report};
@@ -606,7 +606,7 @@ pub struct EmbedPlan {
 impl FeaturePlan {
     /// True when the `/embed` command is part of the command list.
     pub fn embeds_command(&self) -> bool {
-        false
+        self.embeds.is_some()
     }
 
     /// Flash channel ids the logger must never record (empty unless flash is planned).
@@ -823,12 +823,63 @@ pub fn plan_features(lookup: &dyn Fn(&str) -> Option<String>, config: &Config) -
 
 /// Plans the managed embed posts (`docs/verification/WIRING-C2.md`).
 fn plan_embeds(
-    _plan: &mut FeaturePlan,
-    _lookup: &dyn Fn(&str) -> Option<String>,
-    _config: &Config,
-    _home: Option<u64>,
+    plan: &mut FeaturePlan,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    config: &Config,
+    home: Option<u64>,
 ) {
-    let _ = embed_config::MODE_KEY;
+    if !mode_requested(lookup, embed_config::MODE_KEY) {
+        return;
+    }
+    let Some(home_guild) = home else {
+        plan.lines.push(stays_off(
+            "embeds",
+            "home guild missing (home_guild_missing)",
+        ));
+        return;
+    };
+    match embed_config::parse(|key| lookup(key)) {
+        Err(error) => {
+            let keys: Vec<String> = error
+                .keys
+                .iter()
+                .map(|key| format!("{key}: invalid_setting"))
+                .collect();
+            plan.lines.push(stays_off(
+                "embeds",
+                &format!("setting refused ({})", keys.join(", ")),
+            ));
+        }
+        Ok(parsed) => {
+            let publishers = match parsed.publishers {
+                embed_config::Publishers::OwnerOnly => "owner",
+                embed_config::Publishers::Staff => "staff",
+            };
+            // Staff may publish only with a staff role to recognise them by.
+            let staff_role = if parsed.publishers == embed_config::Publishers::Staff
+                && config.staff_role_id.is_none()
+            {
+                "; staff_role_unset (only the owner can publish)"
+            } else {
+                ""
+            };
+            plan.lines.push(format!(
+                "Feature embeds on: mode={}; publishers={publishers}; staff alerts={}{staff_role}.",
+                mode_word(parsed.mode),
+                if config.staff_alert_channel_id.is_some() {
+                    "set"
+                } else {
+                    "unset"
+                }
+            ));
+            plan.embeds = Some(EmbedPlan {
+                config: parsed,
+                home_guild,
+                staff_role_id: config.staff_role_id,
+                staff_alert_channel: config.staff_alert_channel_id,
+            });
+        }
+    }
 }
 
 /// Plans the welcome feature (`docs/verification/WIRING-C1.md`). A mode that is off is silent. A
@@ -1201,6 +1252,9 @@ pub fn build_features<X: Sync + 'static, D: Sync + 'static>(
             services.reaction.clone(),
         )));
     }
+    if let (Some(_), Some(runtime)) = (&plan.embeds, &services.embeds) {
+        built.push(Box::new(EmbedHook::new(runtime.clone())));
+    }
     built
 }
 
@@ -1319,7 +1373,7 @@ pub fn wire(plan: &FeaturePlan, is_active: &dyn Fn(&str) -> bool) -> Wiring {
         // leave the legacy arms in charge.
         reaction_roles_owned: plan.reaction_roles_owned() && is_active(reactions::FEATURE_NAME),
         safeword_active: plan.safeword_command() && is_active(SAFEWORD_FEATURE_NAME),
-        embeds_active: false,
+        embeds_active: plan.embeds_command() && is_active(embed_discord::FEATURE_NAME),
         flash_log_excluded: plan.log_excluded_channels(),
     }
 }
@@ -1400,6 +1454,37 @@ fn drop_database_features<X, D>(active: &mut Vec<Box<dyn Feature<X, D>>>) {
     active.retain(|feature| !feature.needs_core_db());
 }
 
+/// Hands the opened core database to each feature that needs it (`Feature::core_db_ready`), in
+/// order and once. A feature that refuses is dropped with a line that names the feature and the
+/// stable code. True when any feature was dropped.
+async fn prepare_database_features<X, D>(
+    active: &mut Vec<Box<dyn Feature<X, D>>>,
+    db: &tokio_rusqlite::Connection,
+    lines: &mut Vec<String>,
+) -> bool {
+    let mut dropped = false;
+    let mut index = 0;
+    while index < active.len() {
+        if !active[index].needs_core_db() {
+            index += 1;
+            continue;
+        }
+        let outcome = active[index].core_db_ready(db).await;
+        match outcome {
+            Ok(()) => index += 1,
+            Err(code) => {
+                let feature = active.remove(index);
+                lines.push(format!(
+                    "Feature {} stays off: database setup failed ({code}).",
+                    feature.name()
+                ));
+                dropped = true;
+            }
+        }
+    }
+    dropped
+}
+
 impl<X: Sync + 'static, D: Sync + 'static> Features<X, D> {
     /// Builds the registry: keeps the enabled features, opens the core
     /// database only when one of them needs it, and starts the job runner only
@@ -1436,6 +1521,14 @@ impl<X: Sync + 'static, D: Sync + 'static> Features<X, D> {
                     }
                     Ok(conn) => {
                         let conn: tokio_rusqlite::Connection = conn.into();
+                        // A feature that cannot prepare its tables is dropped; its job kinds go
+                        // with it, so the registry is built again.
+                        let registry =
+                            if prepare_database_features(&mut active, &conn, &mut lines).await {
+                                build_registry(&mut active, &mut lines)
+                            } else {
+                                registry
+                            };
                         if registry.is_empty() {
                             core_db = Some(conn);
                         } else {
@@ -6008,8 +6101,8 @@ mod w3b_tests {
         assert!(s.features.lines().is_empty(), "{:?}", s.features.lines());
         assert_eq!(
             user_tables(&s.db),
-            vec!["managed_posts"],
-            "no jobs table, no runner"
+            vec!["managed_posts", "schema_versions"],
+            "its table and the core schema table only: no jobs table, no runner"
         );
         let reply = s.runtime.dispatch(&owner(GUILD), &post("rules"), 1).await;
         assert!(reply.text().contains("posted"), "{}", reply.text());
