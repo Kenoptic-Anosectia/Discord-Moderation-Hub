@@ -6,8 +6,9 @@
 //! [`MessageEvent`].
 //!
 //! `message_event` reads only the author id, the guild id, the channel id and two flags
-//! (bot, webhook). It never reads `content`, an embed or an attachment: the runtime is told
-//! that a message happened, nothing about what it said.
+//! (bot, webhook). It does not touch `content`, an embed or an attachment, and the event type
+//! has no field for them: the runtime is told that a message happened, nothing about what it
+//! said.
 //!
 //! NOT here: the real [`super::runtime::RoleService`] (the wiring card composes the role
 //! executor with it), the channel and parent lookups that build the privacy `ChannelFacts`
