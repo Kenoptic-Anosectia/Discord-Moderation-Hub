@@ -392,6 +392,11 @@ fn now_millis() -> i64 {
         .map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
+/// The ephemeral reply of an answer: its text, visible to the caller only.
+fn answer_reply(_answer: &Answer) -> poise::CreateReply {
+    poise::CreateReply::default()
+}
+
 /// Turns the interaction into a [`Caller`] and a call, runs it and replies ephemerally. The
 /// guild owner is the owner of the guild the command was used in. Anything that cannot be
 /// read is 0 or empty, which denies.
@@ -1602,5 +1607,107 @@ mod tests {
             discord.delete(CHAN, 9_001).await,
             Err(DiscordError::Forbidden)
         );
+    }
+
+    // ---- the production composition and the shell reply (qa-3 round 1) ---------------------
+
+    fn production_plan(dir: PathBuf, alert: Option<u64>) -> FeaturePlan {
+        let mut embeds = plan(Mode::Live, Publishers::OwnerOnly, HOME);
+        embeds.config.template_dir = Some(dir);
+        embeds.staff_alert_channel = alert;
+        FeaturePlan {
+            flash: None,
+            safeword: None,
+            reaction_roles: None,
+            welcome: None,
+            embeds: Some(embeds),
+            staff_alert_channel: alert,
+            home_guild: Some(HOME),
+            lines: Vec::new(),
+        }
+    }
+
+    fn loopback_http(base: &str) -> Arc<s::Http> {
+        Arc::new(
+            s::HttpBuilder::new("synthetic-token")
+                .proxy(base)
+                .ratelimiter_disabled(true)
+                .build(),
+        )
+    }
+
+    /// The production runtime over a loopback server whose first answer (the send) is a 403.
+    async fn failing_production_call(
+        name: &str,
+        alert: Option<u64>,
+        second: (u16, String),
+    ) -> (String, Seen) {
+        let dir = scratch(name);
+        std::fs::write(dir.join("rules.json"), tpl("t")).unwrap();
+        let missing_access = r#"{"code":50001,"message":"Missing Access"}"#.to_string();
+        let (base, seen) = mock(vec![(403, missing_access), second]).await;
+        let runtime = embed_runtime(&production_plan(dir, alert), loopback_http(&base))
+            .expect("a plan with embeds builds the production runtime");
+        let db = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        runtime.open(&db).await.unwrap();
+        let answer = runtime.dispatch(&owner(), &post_call("rules"), NOW).await;
+        (answer.text().to_string(), seen)
+    }
+
+    #[tokio::test]
+    async fn the_production_runtime_posts_a_failed_call_to_the_configured_alert_channel() {
+        let (text, seen) =
+            failing_production_call("prod-alert", Some(ALERT_CH), (200, message_json(9_100))).await;
+        assert!(text.contains("discord_forbidden"), "{text}");
+        // The alert is posted by a spawned task: wait for it.
+        for _ in 0..100 {
+            if seen.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "one send, one alert: {seen:?}");
+        let first_line = seen[1].lines().next().unwrap_or("");
+        assert_eq!(
+            first_line,
+            format!("POST /api/v10/channels/{ALERT_CH}/messages HTTP/1.1")
+        );
+        let body = body_of(&seen[1]);
+        assert_eq!(body["content"], "embeds alert: discord_forbidden");
+        assert_eq!(body["allowed_mentions"]["parse"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn the_production_runtime_without_an_alert_channel_posts_no_alert() {
+        let (text, seen) =
+            failing_production_call("prod-no-alert", None, (200, message_json(9_100))).await;
+        assert!(text.contains("discord_forbidden"), "{text}");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(seen.lock().unwrap().len(), 1, "only the failed send");
+    }
+
+    /// What Discord would be told: the follow-up body of the reply.
+    fn reply_body(reply: poise::CreateReply) -> serde_json::Value {
+        serde_json::to_value(
+            reply.to_slash_followup_response(s::CreateInteractionResponseFollowup::new()),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_shell_reply_is_ephemeral_and_carries_the_answer_text_only() {
+        let r = live().await;
+        r.templates.set("rules", &tpl("v1"));
+        for answer in [
+            r.rt.dispatch(&owner(), &post_call("rules"), NOW).await,
+            r.rt.dispatch(&owner(), &Call::List, NOW).await,
+            not_running(),
+        ] {
+            let body = reply_body(answer_reply(&answer));
+            assert_eq!(body["content"], answer.text(), "{body}");
+            let flags = body["flags"].as_u64().unwrap_or(0);
+            assert_eq!(flags & 64, 64, "ephemeral flag missing: {body}");
+        }
     }
 }
