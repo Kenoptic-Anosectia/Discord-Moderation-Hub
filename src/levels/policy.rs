@@ -1,0 +1,1042 @@
+//! Pure XP and level policy for the levels feature.
+//!
+//! This is the Discord-free decision core of the optional levels feature: it turns a
+//! configured curve into level thresholds, awards XP for a message under a cooldown, and
+//! plans which reward roles a member should hold after a level change.
+//!
+//! Everything here is a pure function of plain data. There is no serenity type, no I/O, no
+//! clock read and no randomness: `now` (unix seconds), the randomness and every id are
+//! passed in by the caller.
+//!
+//! Errors and reasons are stable enum codes. They never carry message text, names or user
+//! ids, so nothing private can leak through an error path.
+//!
+//! Wiring card W5 removes the module-level `allow(dead_code)` in `super::mod`.
+
+use std::fmt;
+
+/// Environment key holding the smallest XP award for one message.
+///
+/// Default: [`DEFAULT_XP_MESSAGE_MIN`]. Read by the wiring card, not by this module.
+pub const KEY_XP_MESSAGE_MIN: &str = "XP_MESSAGE_MIN";
+/// Environment key holding the largest XP award for one message.
+///
+/// Default: [`DEFAULT_XP_MESSAGE_MAX`]. Read by the wiring card, not by this module.
+pub const KEY_XP_MESSAGE_MAX: &str = "XP_MESSAGE_MAX";
+/// Environment key holding the cooldown between two XP awards, in seconds.
+///
+/// Default: [`DEFAULT_XP_COOLDOWN_SECS`]. Read by the wiring card, not by this module.
+pub const KEY_XP_COOLDOWN_SECS: &str = "XP_COOLDOWN_SECS";
+/// Environment key holding the level curve.
+///
+/// Default: [`DEFAULT_CURVE`]. Read by the wiring card, not by this module.
+pub const KEY_LEVEL_CURVE: &str = "LEVEL_CURVE";
+
+/// Default smallest XP award for one message.
+pub const DEFAULT_XP_MESSAGE_MIN: u32 = 15;
+/// Default largest XP award for one message.
+pub const DEFAULT_XP_MESSAGE_MAX: u32 = 25;
+/// Default cooldown between two XP awards, in seconds.
+pub const DEFAULT_XP_COOLDOWN_SECS: u32 = 60;
+/// Default level curve, in the `quadratic:A,B,C` shape MEE6 uses.
+pub const DEFAULT_CURVE: &str = "quadratic:5,50,100";
+
+/// Largest coefficient a curve may name.
+pub const MAX_COEFFICIENT: u64 = 1_000_000;
+/// Largest XP award for one message.
+pub const MAX_XP_MESSAGE: u32 = 1_000;
+/// Largest accepted cooldown between two XP awards, in seconds.
+pub const MAX_COOLDOWN_SECS: u32 = 86_400;
+/// The highest level the curve ever reaches.
+pub const MAX_LEVEL: u32 = 1_000;
+
+/// Stable reason codes for a refused curve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CurveErrorKind {
+    /// The spelling was not `quadratic:A,B,C` with plain decimal digits.
+    Malformed,
+    /// One coefficient was outside `0..=MAX_COEFFICIENT`.
+    CoefficientOutOfRange,
+    /// All three coefficients were zero, so no level could ever be reached.
+    ZeroCurve,
+}
+
+/// A refused curve. The value is never echoed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CurveError {
+    kind: CurveErrorKind,
+}
+
+impl CurveError {
+    fn new(kind: CurveErrorKind) -> Self {
+        Self { kind }
+    }
+
+    /// The stable reason code.
+    pub fn kind(&self) -> CurveErrorKind {
+        self.kind
+    }
+
+    /// A stable machine code; never contains the refused value.
+    pub fn code(&self) -> &'static str {
+        match self.kind {
+            CurveErrorKind::Malformed => "malformed",
+            CurveErrorKind::CoefficientOutOfRange => "coefficient_out_of_range",
+            CurveErrorKind::ZeroCurve => "zero_curve",
+        }
+    }
+}
+
+impl fmt::Display for CurveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "level curve refused: {}", self.code())
+    }
+}
+
+impl std::error::Error for CurveError {}
+
+/// The XP curve: the XP needed to go from level `l` to `l+1` is `a*l^2 + b*l + c`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LevelCurve {
+    /// The quadratic coefficient.
+    pub a: u64,
+    /// The linear coefficient.
+    pub b: u64,
+    /// The constant coefficient.
+    pub c: u64,
+}
+
+impl Default for LevelCurve {
+    fn default() -> Self {
+        LevelCurve {
+            a: 5,
+            b: 50,
+            c: 100,
+        }
+    }
+}
+
+/// The XP a member holds and when it was last awarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XpState {
+    /// The member's total XP.
+    pub xp: u64,
+    /// Unix seconds of the last XP award, if any.
+    pub last_award_at: Option<i64>,
+}
+
+impl Default for XpState {
+    fn default() -> Self {
+        XpState {
+            xp: 0,
+            last_award_at: None,
+        }
+    }
+}
+
+/// The outcome of one message award.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Award {
+    /// The member's XP after the award.
+    pub new_xp: u64,
+    /// The XP actually added. Zero when no award happened.
+    pub gained: u32,
+    /// The level before and after the award, when the level changed.
+    pub leveled_up: Option<(u32, u32)>,
+    /// Unix seconds of this award. `None` when the member has never been awarded XP.
+    pub last_award_at: Option<i64>,
+}
+
+/// The XP award settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AwardSettings {
+    /// The smallest XP award for one message.
+    pub min: u32,
+    /// The largest XP award for one message.
+    pub max: u32,
+    /// The cooldown between two awards, in seconds.
+    pub cooldown_secs: u32,
+}
+
+impl Default for AwardSettings {
+    fn default() -> Self {
+        AwardSettings {
+            min: DEFAULT_XP_MESSAGE_MIN,
+            max: DEFAULT_XP_MESSAGE_MAX,
+            cooldown_secs: DEFAULT_XP_COOLDOWN_SECS,
+        }
+    }
+}
+
+/// A refused award setting. Names the key, never the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AwardSettingsError {
+    key: &'static str,
+}
+
+impl AwardSettingsError {
+    fn new(key: &'static str) -> Self {
+        Self { key }
+    }
+
+    /// The configuration key that was refused.
+    pub fn key(&self) -> &'static str {
+        self.key
+    }
+}
+
+impl fmt::Display for AwardSettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "levels config {} refused: invalid value", self.key)
+    }
+}
+
+impl std::error::Error for AwardSettingsError {}
+
+/// The reward plan for one level change.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RewardPlan {
+    /// Role ids the member should hold after the change.
+    pub grant: Vec<u64>,
+    /// Role ids the member should no longer hold after the change.
+    pub revoke: Vec<u64>,
+    /// Reward role ids that were skipped because they are protected.
+    pub skipped_protected: Vec<u64>,
+}
+
+/// The request for a reward plan.
+#[derive(Clone, Copy)]
+pub struct RewardRequest<'a> {
+    /// The level the member had before the change.
+    pub old_level: u32,
+    /// The level the member has after the change.
+    pub new_level: u32,
+    /// The reward table: `(level, role id)`.
+    pub rewards: &'a [(u32, u64)],
+    /// True when every reward role up to the new level is held.
+    pub stack: bool,
+    /// True when the role must never be granted or revoked automatically.
+    pub is_protected: &'a dyn Fn(u64) -> bool,
+}
+
+impl LevelCurve {
+    /// Parse a curve from its `quadratic:A,B,C` spelling.
+    pub fn parse(raw: &str) -> Result<LevelCurve, CurveError> {
+        let _ = raw;
+        Ok(LevelCurve::default())
+    }
+
+    /// The XP needed to go from `level` to `level + 1`.
+    pub fn xp_to_next(&self, level: u32) -> u64 {
+        let _ = level;
+        0
+    }
+
+    /// The total XP needed to have reached `level`.
+    pub fn total_xp_for_level(&self, level: u32) -> u64 {
+        let _ = level;
+        0
+    }
+
+    /// The level a total XP amount reaches.
+    pub fn level_for_xp(&self, total_xp: u64) -> u32 {
+        let _ = total_xp;
+        0
+    }
+}
+
+/// Award the XP for one message.
+pub fn award_message(
+    state: &XpState,
+    now: i64,
+    roll: u64,
+    settings: &AwardSettings,
+    curve: &LevelCurve,
+) -> Award {
+    let _ = (now, roll, settings, curve);
+    Award {
+        new_xp: state.xp,
+        gained: 0,
+        leveled_up: None,
+        last_award_at: state.last_award_at,
+    }
+}
+
+/// Remove XP from a total, saturating at zero.
+pub fn apply_removal(xp: u64, remove: u64) -> u64 {
+    let _ = remove;
+    xp
+}
+
+/// Plan the reward roles a member should hold after a level change.
+pub fn reward_plan(req: &RewardRequest<'_>) -> RewardPlan {
+    let _ = req;
+    RewardPlan::default()
+}
+
+impl AwardSettings {
+    /// Parse the award settings through a lookup closure.
+    pub fn parse(
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<AwardSettings, AwardSettingsError> {
+        let _ = lookup;
+        Ok(AwardSettings::default())
+    }
+}
+
+/// Parse the level curve through a lookup closure.
+pub fn parse_curve(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<LevelCurve, CurveSettingsError> {
+    let _ = lookup;
+    Ok(LevelCurve::default())
+}
+
+/// A refused level curve setting. Names the key, never the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CurveSettingsError {
+    key: &'static str,
+}
+
+impl CurveSettingsError {
+    fn new(key: &'static str) -> Self {
+        Self { key }
+    }
+
+    /// The configuration key that was refused.
+    pub fn key(&self) -> &'static str {
+        self.key
+    }
+}
+
+impl fmt::Display for CurveSettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "levels config {} refused: invalid value", self.key)
+    }
+}
+
+impl std::error::Error for CurveSettingsError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- curve parsing -----------------------------------------------------------------
+
+    #[test]
+    fn default_curve_is_the_documented_one() {
+        let c = LevelCurve::default();
+        assert_eq!(c.a, 5);
+        assert_eq!(c.b, 50);
+        assert_eq!(c.c, 100);
+        assert_eq!(
+            LevelCurve::default(),
+            LevelCurve::parse(DEFAULT_CURVE).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_valid_curve_is_parsed() {
+        let c = LevelCurve::parse("quadratic:5,50,100").unwrap();
+        assert_eq!(
+            c,
+            LevelCurve {
+                a: 5,
+                b: 50,
+                c: 100
+            }
+        );
+        let c = LevelCurve::parse("quadratic:0,0,1").unwrap();
+        assert_eq!(c, LevelCurve { a: 0, b: 0, c: 1 });
+        let c = LevelCurve::parse("quadratic:1,0,0").unwrap();
+        assert_eq!(c, LevelCurve { a: 1, b: 0, c: 0 });
+        let c = LevelCurve::parse("quadratic:0,1,0").unwrap();
+        assert_eq!(c, LevelCurve { a: 0, b: 1, c: 0 });
+    }
+
+    #[test]
+    fn the_largest_allowed_coefficients_are_accepted() {
+        let c = LevelCurve::parse("quadratic:1000000,1000000,1000000").unwrap();
+        assert_eq!(c.a, 1_000_000);
+        assert_eq!(c.b, 1_000_000);
+        assert_eq!(c.c, 1_000_000);
+    }
+
+    #[test]
+    fn a_coefficient_above_the_cap_is_refused() {
+        let e = LevelCurve::parse("quadratic:1000001,50,100").unwrap_err();
+        assert_eq!(e.kind(), CurveErrorKind::CoefficientOutOfRange);
+    }
+
+    #[test]
+    fn every_other_spelling_is_refused_whole() {
+        for bad in [
+            "",
+            "quadratic",
+            "quadratic:",
+            "quadratic:5,50",
+            "quadratic:5,50,100,1",
+            "quadratic:5,50,",
+            "quadratic:,50,100",
+            "quadratic:5,50,100 ",
+            "quadratic: 5,50,100",
+            "quadratic:5, 50,100",
+            "quadratic:-5,50,100",
+            "quadratic:+5,50,100",
+            "quadratic:5,-50,100",
+            "quadratic:5,50,+100",
+            "quadratic:5.0,50,100",
+            "quadratic:5,50,1e2",
+            "quadratic:0x5,50,100",
+            "quadratic:5_0,50,100",
+            "linear:5,50,100",
+            "5,50,100",
+            "QUADRATIC:5,50,100",
+            "Quadratic:5,50,100",
+            "quadratic:\u{ff15},50,100",
+            "quadratic:5,50,1\u{0}00",
+            "quadratic:5,50,100\n",
+            "quadratic:5,50,100\t",
+            "quadratic:5;50;100",
+        ] {
+            let e = LevelCurve::parse(bad).unwrap_err();
+            assert!(
+                matches!(
+                    e.kind(),
+                    CurveErrorKind::Malformed | CurveErrorKind::CoefficientOutOfRange
+                ),
+                "value {bad:?} gave {:?}",
+                e.kind()
+            );
+        }
+    }
+
+    #[test]
+    fn an_all_zero_curve_is_refused() {
+        for bad in ["quadratic:0,0,0", "quadratic:0,0,0 "] {
+            let e = LevelCurve::parse(bad).unwrap_err();
+            assert_eq!(e.kind(), CurveErrorKind::ZeroCurve, "value {bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_curve_error_never_echoes_the_value() {
+        let secret = "quadratic:SECRET,50,100";
+        let e = LevelCurve::parse(secret).unwrap_err();
+        let shown = format!("{e} {e:?}");
+        assert!(!shown.contains("SECRET"), "{shown}");
+    }
+
+    #[test]
+    fn the_curve_error_names_a_stable_code() {
+        let e = LevelCurve::parse("nope").unwrap_err();
+        assert_eq!(e.code(), "malformed");
+        assert_eq!(
+            LevelCurve::parse("quadratic:0,0,0").unwrap_err().code(),
+            "zero_curve"
+        );
+        assert_eq!(
+            LevelCurve::parse("quadratic:2000000,1,1")
+                .unwrap_err()
+                .code(),
+            "coefficient_out_of_range"
+        );
+    }
+
+    // ---- curve arithmetic ---------------------------------------------------------------
+
+    #[test]
+    fn xp_to_next_matches_the_hand_computed_formula() {
+        let c = LevelCurve::default();
+        // 5*l^2 + 50*l + 100
+        assert_eq!(c.xp_to_next(0), 100);
+        assert_eq!(c.xp_to_next(1), 5 + 50 + 100);
+        assert_eq!(c.xp_to_next(2), 5 * 4 + 50 * 2 + 100);
+        assert_eq!(c.xp_to_next(3), 5 * 9 + 50 * 3 + 100);
+        assert_eq!(c.xp_to_next(10), 5 * 100 + 50 * 10 + 100);
+    }
+
+    #[test]
+    fn total_xp_for_level_is_the_hand_computed_sum() {
+        let c = LevelCurve::default();
+        assert_eq!(c.total_xp_for_level(0), 0);
+        assert_eq!(c.total_xp_for_level(1), 100);
+        assert_eq!(c.total_xp_for_level(2), 100 + 155);
+        assert_eq!(c.total_xp_for_level(3), 100 + 155 + 220);
+        assert_eq!(c.total_xp_for_level(4), 100 + 155 + 220 + 295);
+        assert_eq!(c.total_xp_for_level(5), 100 + 155 + 220 + 295 + 380);
+    }
+
+    #[test]
+    fn total_xp_for_level_is_monotonic_and_the_cap_is_respected() {
+        let c = LevelCurve::default();
+        let mut previous = 0;
+        for level in 0..=MAX_LEVEL {
+            let total = c.total_xp_for_level(level);
+            assert!(total >= previous, "level {level}");
+            previous = total;
+        }
+        // Beyond the cap the total is the cap's total: the curve stops there.
+        assert_eq!(
+            c.total_xp_for_level(MAX_LEVEL + 1),
+            c.total_xp_for_level(MAX_LEVEL)
+        );
+        assert_eq!(
+            c.total_xp_for_level(u32::MAX),
+            c.total_xp_for_level(MAX_LEVEL)
+        );
+    }
+
+    #[test]
+    fn level_for_xp_is_the_level_whose_threshold_was_reached() {
+        let c = LevelCurve::default();
+        assert_eq!(c.level_for_xp(0), 0);
+        assert_eq!(c.level_for_xp(99), 0);
+        assert_eq!(c.level_for_xp(100), 1);
+        assert_eq!(c.level_for_xp(254), 1);
+        assert_eq!(c.level_for_xp(255), 2);
+        assert_eq!(c.level_for_xp(474), 2);
+        assert_eq!(c.level_for_xp(475), 3);
+    }
+
+    #[test]
+    fn level_for_xp_never_exceeds_the_cap() {
+        let c = LevelCurve::default();
+        assert_eq!(c.level_for_xp(u64::MAX), MAX_LEVEL);
+        assert_eq!(c.level_for_xp(c.total_xp_for_level(MAX_LEVEL)), MAX_LEVEL);
+        assert_eq!(
+            c.level_for_xp(c.total_xp_for_level(MAX_LEVEL) + 1),
+            MAX_LEVEL
+        );
+    }
+
+    #[test]
+    fn level_for_xp_is_consistent_with_total_xp_for_level_over_a_prime_sweep() {
+        let c = LevelCurve::default();
+        let mut xp = 0u64;
+        let prime = 2_654_435u64;
+        while xp <= 3_000_000 {
+            let level = c.level_for_xp(xp);
+            assert!(c.total_xp_for_level(level) <= xp, "xp {xp} level {level}");
+            if level < MAX_LEVEL {
+                assert!(
+                    c.total_xp_for_level(level + 1) > xp,
+                    "xp {xp} level {level}"
+                );
+            }
+            xp += prime;
+        }
+    }
+
+    #[test]
+    fn a_huge_xp_total_does_not_panic() {
+        let c = LevelCurve::default();
+        assert_eq!(c.level_for_xp(u64::MAX), MAX_LEVEL);
+        assert_eq!(
+            c.total_xp_for_level(u32::MAX),
+            c.total_xp_for_level(MAX_LEVEL)
+        );
+        let big = LevelCurve::parse("quadratic:1000000,1000000,1000000").unwrap();
+        assert_eq!(big.level_for_xp(u64::MAX), MAX_LEVEL);
+        assert_eq!(
+            big.total_xp_for_level(u32::MAX),
+            big.total_xp_for_level(MAX_LEVEL)
+        );
+    }
+
+    // ---- award settings ----------------------------------------------------------------
+
+    #[test]
+    fn award_settings_defaults_are_the_documented_values() {
+        let s = AwardSettings::default();
+        assert_eq!(s.min, 15);
+        assert_eq!(s.max, 25);
+        assert_eq!(s.cooldown_secs, 60);
+    }
+
+    #[test]
+    fn award_settings_parse_reads_the_keys_through_the_lookup() {
+        let s = AwardSettings::parse(|key| match key {
+            KEY_XP_MESSAGE_MIN => Some("20".to_string()),
+            KEY_XP_MESSAGE_MAX => Some("30".to_string()),
+            KEY_XP_COOLDOWN_SECS => Some("120".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(s.min, 20);
+        assert_eq!(s.max, 30);
+        assert_eq!(s.cooldown_secs, 120);
+    }
+
+    #[test]
+    fn unset_award_keys_take_the_defaults() {
+        let s = AwardSettings::parse(|_| None).unwrap();
+        assert_eq!(s, AwardSettings::default());
+    }
+
+    #[test]
+    fn a_refused_award_key_is_named_and_never_echoes_the_value() {
+        let e = AwardSettings::parse(|key| {
+            (key == KEY_XP_MESSAGE_MIN).then(|| "SECRET-VALUE".to_string())
+        })
+        .unwrap_err();
+        assert_eq!(e.key(), KEY_XP_MESSAGE_MIN);
+        assert!(!format!("{e} {e:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn the_award_bounds_are_enforced() {
+        let bad_min_above_max = AwardSettings::parse(|key| match key {
+            KEY_XP_MESSAGE_MIN => Some("30".to_string()),
+            KEY_XP_MESSAGE_MAX => Some("20".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert_eq!(bad_min_above_max.key(), KEY_XP_MESSAGE_MIN);
+
+        let bad_max =
+            AwardSettings::parse(|key| (key == KEY_XP_MESSAGE_MAX).then(|| "1001".to_string()))
+                .unwrap_err();
+        assert_eq!(bad_max.key(), KEY_XP_MESSAGE_MAX);
+
+        let bad_cooldown =
+            AwardSettings::parse(|key| (key == KEY_XP_COOLDOWN_SECS).then(|| "86401".to_string()))
+                .unwrap_err();
+        assert_eq!(bad_cooldown.key(), KEY_XP_COOLDOWN_SECS);
+    }
+
+    #[test]
+    fn the_award_bounds_accept_their_limits() {
+        let s = AwardSettings::parse(|key| match key {
+            KEY_XP_MESSAGE_MIN => Some("0".to_string()),
+            KEY_XP_MESSAGE_MAX => Some("1000".to_string()),
+            KEY_XP_COOLDOWN_SECS => Some("86400".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(s.min, 0);
+        assert_eq!(s.max, 1000);
+        assert_eq!(s.cooldown_secs, 86_400);
+    }
+
+    #[test]
+    fn a_non_numeric_award_value_is_refused() {
+        for bad in [
+            "",
+            " ",
+            "-1",
+            "+1",
+            "1.0",
+            "abc",
+            "1_0",
+            "\u{ff11}",
+            "99999999999999999999",
+        ] {
+            let e =
+                AwardSettings::parse(|key| (key == KEY_XP_MESSAGE_MIN).then(|| bad.to_string()))
+                    .unwrap_err();
+            assert_eq!(e.key(), KEY_XP_MESSAGE_MIN, "value {bad:?}");
+        }
+    }
+
+    // ---- award ---------------------------------------------------------------------------
+
+    #[test]
+    fn a_message_awards_the_injected_roll_between_min_and_max() {
+        let s = AwardSettings::default();
+        let c = LevelCurve::default();
+        let award = award_message(&XpState::default(), 1_000, 0, &s, &c);
+        assert_eq!(award.gained, 15);
+        assert_eq!(award.new_xp, 15);
+        assert_eq!(award.leveled_up, None);
+    }
+
+    #[test]
+    fn the_roll_selects_the_amount_across_the_whole_range() {
+        let s = AwardSettings::default();
+        let c = LevelCurve::default();
+        // max - min + 1 == 11, so roll % 11 picks 0..=10 and the amount is 15..=25.
+        for roll in 0..11u64 {
+            let award = award_message(&XpState::default(), 1_000, roll, &s, &c);
+            assert_eq!(award.gained, 15 + roll as u32, "roll {roll}");
+        }
+        assert_eq!(
+            award_message(&XpState::default(), 1_000, 11, &s, &c).gained,
+            15
+        );
+    }
+
+    #[test]
+    fn min_equals_max_always_awards_the_same_amount() {
+        let s = AwardSettings {
+            min: 7,
+            max: 7,
+            cooldown_secs: 60,
+        };
+        let c = LevelCurve::default();
+        for roll in [0, 1, 2, u64::MAX] {
+            assert_eq!(
+                award_message(&XpState::default(), 1_000, roll, &s, &c).gained,
+                7
+            );
+        }
+    }
+
+    #[test]
+    fn the_award_is_skipped_inside_the_cooldown() {
+        let s = AwardSettings::default();
+        let c = LevelCurve::default();
+        let state = XpState {
+            xp: 40,
+            last_award_at: Some(1_000),
+        };
+        let award = award_message(&state, 1_000 + 59, 0, &s, &c);
+        assert_eq!(award.gained, 0);
+        assert_eq!(award.new_xp, 40);
+        assert_eq!(award.leveled_up, None);
+    }
+
+    #[test]
+    fn the_award_happens_at_exactly_the_cooldown_limit() {
+        let s = AwardSettings::default();
+        let c = LevelCurve::default();
+        let state = XpState {
+            xp: 40,
+            last_award_at: Some(1_000),
+        };
+        let award = award_message(&state, 1_000 + 60, 0, &s, &c);
+        assert_eq!(award.gained, 15);
+        assert_eq!(award.new_xp, 55);
+    }
+
+    #[test]
+    fn a_first_message_has_no_cooldown() {
+        let s = AwardSettings::default();
+        let c = LevelCurve::default();
+        let state = XpState {
+            xp: 0,
+            last_award_at: None,
+        };
+        let award = award_message(&state, 1_000, 0, &s, &c);
+        assert_eq!(award.gained, 15);
+    }
+
+    #[test]
+    fn clock_skew_awards_nothing_and_keeps_the_timestamp() {
+        let s = AwardSettings::default();
+        let c = LevelCurve::default();
+        let state = XpState {
+            xp: 40,
+            last_award_at: Some(5_000),
+        };
+        let award = award_message(&state, 1_000, 0, &s, &c);
+        assert_eq!(award.gained, 0);
+        assert_eq!(award.new_xp, 40);
+        assert_eq!(award.leveled_up, None);
+        assert_eq!(award.last_award_at, Some(5_000));
+    }
+
+    #[test]
+    fn a_zero_cooldown_awards_on_the_same_second() {
+        let s = AwardSettings {
+            min: 15,
+            max: 25,
+            cooldown_secs: 0,
+        };
+        let c = LevelCurve::default();
+        let state = XpState {
+            xp: 40,
+            last_award_at: Some(1_000),
+        };
+        let award = award_message(&state, 1_000, 0, &s, &c);
+        assert_eq!(award.gained, 15);
+        assert_eq!(award.new_xp, 55);
+    }
+
+    #[test]
+    fn the_award_saturates_at_the_maximum_xp() {
+        let s = AwardSettings::default();
+        let c = LevelCurve::default();
+        let state = XpState {
+            xp: u64::MAX,
+            last_award_at: None,
+        };
+        let award = award_message(&state, 1_000, 0, &s, &c);
+        assert_eq!(award.new_xp, u64::MAX);
+        assert_eq!(award.gained, 15);
+    }
+
+    #[test]
+    fn a_level_up_reports_the_old_and_the_new_level() {
+        let c = LevelCurve::default();
+        let s = AwardSettings::default();
+        let state = XpState {
+            xp: c.total_xp_for_level(1) - 1,
+            last_award_at: None,
+        };
+        let award = award_message(&state, 1_000, 0, &s, &c);
+        assert_eq!(award.leveled_up, Some((1, 2)));
+        assert_eq!(award.new_xp, c.total_xp_for_level(1));
+    }
+
+    #[test]
+    fn a_level_up_across_several_levels_at_once_reports_the_endpoints() {
+        let c = LevelCurve::default();
+        let s = AwardSettings {
+            min: 1000,
+            max: 1000,
+            cooldown_secs: 60,
+        };
+        let state = XpState {
+            xp: c.total_xp_for_level(1),
+            last_award_at: None,
+        };
+        let award = award_message(&state, 1_000, 0, &s, &c);
+        assert_eq!(award.leveled_up, Some((1, 3)));
+    }
+
+    #[test]
+    fn the_award_never_leaves_the_configured_range() {
+        let s = AwardSettings {
+            min: 15,
+            max: 25,
+            cooldown_secs: 60,
+        };
+        let c = LevelCurve::default();
+        let mut seed = 0x5EED_1234_ABCD_0001u64;
+        for _ in 0..2_000 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let roll = seed >> 33;
+            let award = award_message(&XpState::default(), 1_000, roll, &s, &c);
+            assert!(award.gained >= s.min);
+            assert!(award.gained <= s.max);
+        }
+    }
+
+    #[test]
+    fn the_roll_is_used_modulo_the_range_width_even_for_u64_max() {
+        let s = AwardSettings {
+            min: 15,
+            max: 25,
+            cooldown_secs: 60,
+        };
+        let c = LevelCurve::default();
+        let want = 15 + (u64::MAX % 11) as u32;
+        assert_eq!(
+            award_message(&XpState::default(), 1_000, u64::MAX, &s, &c).gained,
+            want
+        );
+    }
+
+    // ---- removal -------------------------------------------------------------------------
+
+    #[test]
+    fn removal_subtracts_and_saturates_at_zero() {
+        assert_eq!(apply_removal(100, 40), 60);
+        assert_eq!(apply_removal(100, 100), 0);
+        assert_eq!(apply_removal(100, 140), 0);
+        assert_eq!(apply_removal(0, 1), 0);
+        assert_eq!(apply_removal(u64::MAX, 0), u64::MAX);
+    }
+
+    #[test]
+    fn removal_can_lower_the_level() {
+        let c = LevelCurve::default();
+        let xp = c.total_xp_for_level(3);
+        assert_eq!(c.level_for_xp(xp), 3);
+        let after = apply_removal(xp, c.total_xp_for_level(3) - c.total_xp_for_level(1) + 1);
+        assert_eq!(c.level_for_xp(after), 1);
+    }
+
+    // ---- reward plan --------------------------------------------------------------------
+
+    const ROLE_A: u64 = 5_000_001;
+    const ROLE_B: u64 = 5_000_002;
+    const ROLE_C: u64 = 5_000_003;
+    const ROLE_PROTECTED: u64 = 5_000_004;
+
+    fn plan(
+        old_level: u32,
+        new_level: u32,
+        rewards: &[(u32, u64)],
+        stack: bool,
+        protected: &[u64],
+    ) -> RewardPlan {
+        let is_protected = |role: u64| protected.contains(&role);
+        let req = RewardRequest {
+            old_level,
+            new_level,
+            rewards,
+            stack,
+            is_protected: &is_protected,
+        };
+        reward_plan(&req)
+    }
+
+    #[test]
+    fn an_unchanged_level_gives_an_empty_plan() {
+        let p = plan(3, 3, &[(1, ROLE_A)], true, &[]);
+        assert!(p.grant.is_empty());
+        assert!(p.revoke.is_empty());
+        assert!(p.skipped_protected.is_empty());
+    }
+
+    #[test]
+    fn a_level_up_stacking_grants_every_reward_up_to_the_new_level() {
+        let p = plan(0, 5, &[(1, ROLE_A), (3, ROLE_B), (9, ROLE_C)], true, &[]);
+        assert_eq!(p.grant, vec![ROLE_A, ROLE_B]);
+        assert!(p.revoke.is_empty());
+        assert!(p.skipped_protected.is_empty());
+    }
+
+    #[test]
+    fn a_level_up_without_stacking_grants_only_the_highest_reward() {
+        let p = plan(0, 5, &[(1, ROLE_A), (3, ROLE_B), (9, ROLE_C)], false, &[]);
+        assert_eq!(p.grant, vec![ROLE_B]);
+        assert!(p.revoke.is_empty());
+    }
+
+    #[test]
+    fn a_level_up_without_stacking_below_the_first_reward_grants_nothing() {
+        let p = plan(0, 1, &[(3, ROLE_B)], false, &[]);
+        assert!(p.grant.is_empty());
+    }
+
+    #[test]
+    fn a_level_drop_revokes_the_roles_the_new_level_no_longer_wants() {
+        let p = plan(5, 2, &[(1, ROLE_A), (3, ROLE_B)], true, &[]);
+        assert!(p.grant.is_empty());
+        assert_eq!(p.revoke, vec![ROLE_B]);
+    }
+
+    #[test]
+    fn a_level_drop_without_stacking_revokes_the_highest_old_role() {
+        let p = plan(5, 2, &[(1, ROLE_A), (3, ROLE_B)], false, &[]);
+        assert!(p.grant.is_empty());
+        assert_eq!(p.revoke, vec![ROLE_B]);
+    }
+
+    #[test]
+    fn a_level_up_keeps_the_roles_the_new_level_still_wants() {
+        let p = plan(2, 5, &[(1, ROLE_A), (3, ROLE_B)], true, &[]);
+        assert_eq!(p.grant, vec![ROLE_B]);
+        assert!(p.revoke.is_empty());
+    }
+
+    #[test]
+    fn a_protected_role_is_skipped_and_only_listed() {
+        let p = plan(
+            0,
+            5,
+            &[(1, ROLE_PROTECTED), (3, ROLE_B)],
+            true,
+            &[ROLE_PROTECTED],
+        );
+        assert_eq!(p.grant, vec![ROLE_B]);
+        assert_eq!(p.skipped_protected, vec![ROLE_PROTECTED]);
+        assert!(p.revoke.is_empty());
+    }
+
+    #[test]
+    fn a_protected_role_is_never_revoked_either() {
+        let p = plan(
+            5,
+            2,
+            &[(1, ROLE_PROTECTED), (3, ROLE_B)],
+            true,
+            &[ROLE_PROTECTED],
+        );
+        assert!(p.revoke.is_empty());
+        assert_eq!(p.skipped_protected, vec![ROLE_PROTECTED]);
+    }
+
+    #[test]
+    fn duplicate_reward_entries_are_deduplicated() {
+        let p = plan(
+            0,
+            5,
+            &[(1, ROLE_A), (1, ROLE_A), (3, ROLE_B), (3, ROLE_B)],
+            true,
+            &[],
+        );
+        assert_eq!(p.grant, vec![ROLE_A, ROLE_B]);
+    }
+
+    #[test]
+    fn the_role_id_zero_is_ignored() {
+        let p = plan(0, 5, &[(1, 0), (3, ROLE_B)], true, &[]);
+        assert_eq!(p.grant, vec![ROLE_B]);
+        let p = plan(5, 1, &[(1, 0), (3, ROLE_B)], true, &[]);
+        assert_eq!(p.revoke, vec![ROLE_B]);
+    }
+
+    #[test]
+    fn the_plan_lists_are_sorted_and_disjoint() {
+        let p = plan(
+            0,
+            5,
+            &[(1, ROLE_C), (1, ROLE_A), (3, ROLE_B), (3, ROLE_A)],
+            true,
+            &[],
+        );
+        assert_eq!(p.grant, vec![ROLE_A, ROLE_B, ROLE_C]);
+        let mut all = p.grant.clone();
+        all.extend(p.revoke.iter().copied());
+        all.extend(p.skipped_protected.iter().copied());
+        let mut sorted = all.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(all, sorted, "no role may appear twice");
+    }
+
+    #[test]
+    fn the_reward_plan_is_empty_for_the_same_level_even_with_rewards() {
+        let p = plan(7, 7, &[(1, ROLE_A), (2, ROLE_B)], false, &[ROLE_A]);
+        assert!(p.grant.is_empty());
+        assert!(p.revoke.is_empty());
+        assert!(p.skipped_protected.is_empty());
+    }
+
+    #[test]
+    fn a_reward_above_the_old_level_is_not_revoked_on_a_level_up() {
+        let p = plan(2, 3, &[(5, ROLE_C), (1, ROLE_A)], true, &[]);
+        assert_eq!(p.grant, vec![ROLE_A]);
+        assert!(p.revoke.is_empty());
+    }
+
+    #[test]
+    fn the_reward_plan_never_panics_on_extreme_levels() {
+        let p = plan(u32::MAX, 0, &[(0, ROLE_A), (u32::MAX, ROLE_B)], true, &[]);
+        assert_eq!(p.grant, vec![ROLE_A]);
+        assert_eq!(p.revoke, vec![ROLE_B]);
+    }
+
+    // ---- seeded consistency sweep -------------------------------------------------------
+
+    fn lcg(seed: &mut u64) -> u64 {
+        *seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *seed >> 33
+    }
+
+    #[test]
+    fn a_seeded_sweep_keeps_the_curve_and_the_award_consistent() {
+        let c = LevelCurve::default();
+        let s = AwardSettings::default();
+        let mut seed = 0xC0FF_EE00_1234_5678u64;
+        for _ in 0..2_000 {
+            let level = (lcg(&mut seed) % (MAX_LEVEL as u64 + 1)) as u32;
+            assert_eq!(
+                c.level_for_xp(c.total_xp_for_level(level)),
+                level,
+                "level {level}"
+            );
+            let roll = lcg(&mut seed);
+            let award = award_message(&XpState::default(), 1_000, roll, &s, &c);
+            assert!(award.gained >= s.min && award.gained <= s.max);
+        }
+    }
+}

@@ -7,6 +7,7 @@ mod embeds;
 mod features;
 mod flash;
 mod jobs;
+mod levels;
 mod preflight;
 mod privacy_scope;
 mod role_admin;
