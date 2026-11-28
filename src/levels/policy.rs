@@ -351,7 +351,9 @@ pub fn apply_removal(xp: u64, remove: u64) -> u64 {
 /// role set a member holds at a level:
 ///
 /// * with `stack` set, every reward role whose level is at or below that level;
-/// * without it, only the single highest reward role at or below that level.
+/// * without it, only the single highest reward role at or below that level. When two
+///   reward roles share that level, the first one in the table wins, so the outcome
+///   depends on the order the rewards are written in.
 ///
 /// The plan is the change between the old level and the new level:
 /// [`RewardPlan::grant`] holds the roles the new level wants that the old level did not,
@@ -405,8 +407,8 @@ pub fn reward_plan(req: &RewardRequest<'_>) -> RewardPlan {
 ///
 /// With `stack`, every reward role whose level is at or below `level`. Without it, only
 /// the single highest reward role at or below `level`; when two reward roles share that
-/// level, the first one in the table wins, so the result never depends on the order the
-/// rewards were written in. Role id zero is ignored.
+/// level, the FIRST one in the table wins, so the outcome depends on the order the
+/// rewards are written in. Role id zero is ignored.
 fn desired_roles(rewards: &[(u32, u64)], level: u32, stack: bool) -> Vec<u64> {
     if stack {
         let mut roles: Vec<u64> = rewards
@@ -979,6 +981,29 @@ mod tests {
     }
 
     #[test]
+    fn clock_skew_awards_nothing_when_the_difference_overflows_i64() {
+        // `now - last_award_at` does not fit in an i64 here: now is i64::MIN and the last
+        // award was at i64::MAX. The elapsed time must be computed without wrapping, or
+        // the wrapped value would look like a huge elapsed time and the award would go
+        // through - and the timestamp would move backwards to i64::MIN.
+        let s = AwardSettings {
+            min: 15,
+            max: 25,
+            cooldown_secs: 1,
+        };
+        let c = LevelCurve::default();
+        let state = XpState {
+            xp: 40,
+            last_award_at: Some(i64::MAX),
+        };
+        let award = award_message(&state, i64::MIN, 0, &s, &c);
+        assert_eq!(award.gained, 0);
+        assert_eq!(award.new_xp, 40);
+        assert_eq!(award.leveled_up, None);
+        assert_eq!(award.last_award_at, Some(i64::MAX));
+    }
+
+    #[test]
     fn a_zero_cooldown_awards_on_the_same_second() {
         let s = AwardSettings {
             min: 15,
@@ -1151,6 +1176,29 @@ mod tests {
     fn a_level_up_without_stacking_below_the_first_reward_grants_nothing() {
         let p = plan(0, 1, &[(3, ROLE_B)], false, &[]);
         assert!(p.grant.is_empty());
+    }
+
+    #[test]
+    fn two_rewards_at_the_same_level_are_broken_by_table_order() {
+        // Without stacking only one reward role is held. When two reward roles share the
+        // highest level that is in reach, the FIRST one in the table wins - so the outcome
+        // DOES depend on the order the rewards are written in.
+        let p = plan(0, 5, &[(3, ROLE_A), (3, ROLE_B)], false, &[]);
+        assert_eq!(p.grant, vec![ROLE_A]);
+        assert!(p.revoke.is_empty());
+        // The same two rewards written the other way round give the other role.
+        let p = plan(0, 5, &[(3, ROLE_B), (3, ROLE_A)], false, &[]);
+        assert_eq!(p.grant, vec![ROLE_B]);
+        assert!(p.revoke.is_empty());
+    }
+
+    #[test]
+    fn the_first_of_two_rewards_at_the_same_level_wins_over_a_lower_one() {
+        // The tie is only about roles at the SAME level: the highest level in reach still
+        // wins over a lower one, and within that level the first entry in the table wins.
+        let p = plan(0, 5, &[(1, ROLE_C), (3, ROLE_A), (3, ROLE_B)], false, &[]);
+        assert_eq!(p.grant, vec![ROLE_A]);
+        assert!(p.revoke.is_empty());
     }
 
     #[test]
