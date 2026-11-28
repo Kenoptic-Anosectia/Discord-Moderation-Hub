@@ -11,8 +11,8 @@
 //! feature runs OFF ([`LevelsSettings::effective_mode`]). The list holds key NAMES only, so a
 //! value can never leak through it.
 
-use super::policy::{AwardSettings, LevelCurve};
-use crate::settings::Mode;
+use super::policy::{parse_curve, AwardSettings, LevelCurve, MAX_LEVEL};
+use crate::settings::{parse_id_list, parse_mode, Mode};
 
 /// Environment key holding the feature mode (`off`, `shadow`, `live`).
 pub const KEY_MODE: &str = "LEVELS_MODE";
@@ -67,13 +67,133 @@ impl LevelsSettings {
     }
 }
 
+/// Read one key through the lookup closure, treating a blank value as unset.
+fn read(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
+    lookup(key).filter(|raw| !raw.trim().is_empty())
+}
+
+/// Parse the stack flag: `true`/`on` or `false`/`off`, any case. Anything else is refused.
+fn parse_stack(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "on" => Some(true),
+        "false" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Plain ASCII decimal digits only: no sign, no space, no separator, no Unicode digit.
+fn plain_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+/// Parse the reward table `level=roleid,level=roleid,...`, keeping the written order.
+///
+/// The whole table is refused on any bad entry: a half-read table would silently drop a
+/// reward. Levels are `1..=MAX_LEVEL`, role ids are non-zero, no role may appear twice, and a
+/// level may appear twice only when rewards stack (without stacking the policy would have to
+/// pick one of two roles at the same level by table order).
+fn parse_rewards(raw: &str, stack: bool) -> Option<Vec<(u32, u64)>> {
+    let mut table: Vec<(u32, u64)> = Vec::new();
+    for entry in raw.split(',') {
+        let (level, role) = entry.split_once('=')?;
+        let level = plain_u64(level.trim())?;
+        let role = plain_u64(role.trim())?;
+        if level == 0 || level > u64::from(MAX_LEVEL) || role == 0 {
+            return None;
+        }
+        let level = level as u32;
+        if table.iter().any(|(_, r)| *r == role) {
+            return None;
+        }
+        if !stack && table.iter().any(|(l, _)| *l == level) {
+            return None;
+        }
+        table.push((level, role));
+        if table.len() > MAX_REWARDS {
+            return None;
+        }
+    }
+    Some(table)
+}
+
 /// Parse every levels key. `lookup` is the only source of values.
+///
+/// Safe-failure rules:
+/// - `LEVELS_MODE` unset: off. A present value that is not `off`, `shadow` or `live` is a typo:
+///   the key is refused and the feature is off.
+/// - A present value that is refused (rewards, stack flag, channel id, or any LV1 key) puts its
+///   key in `invalid_keys` and the feature is off. A refused reward table is never partly kept.
+/// - A blank value of one of this module's own keys counts as unset. (The LV1 keys keep their
+///   own rule: a blank value there is refused.)
+/// - The home guild is an argument, not a key. An unset or zero guild is not an error here;
+///   the runtime fails closed on it.
 pub fn levels_settings(
     lookup: impl Fn(&str) -> Option<String>,
     guild_id: Option<u64>,
 ) -> LevelsSettings {
-    let _ = (&lookup, guild_id);
-    unimplemented!("scaffold")
+    let mut invalid: Vec<&'static str> = Vec::new();
+
+    let mode_raw = read(&lookup, KEY_MODE);
+    let mode = parse_mode(KEY_MODE, mode_raw.as_deref()).unwrap_or(Mode::Off);
+    if let Some(raw) = &mode_raw {
+        // `parse_mode` maps every unknown word to `Off`; only the literal "off" is not a typo.
+        if mode == Mode::Off && !raw.trim().eq_ignore_ascii_case("off") {
+            invalid.push(KEY_MODE);
+        }
+    }
+
+    let stack = match read(&lookup, KEY_REWARD_STACK) {
+        None => true,
+        Some(raw) => parse_stack(&raw).unwrap_or_else(|| {
+            invalid.push(KEY_REWARD_STACK);
+            true
+        }),
+    };
+
+    let rewards = match read(&lookup, KEY_REWARDS) {
+        None => Vec::new(),
+        Some(raw) => parse_rewards(&raw, stack).unwrap_or_else(|| {
+            invalid.push(KEY_REWARDS);
+            Vec::new()
+        }),
+    };
+
+    let level_up_channel_id = match read(&lookup, KEY_LEVEL_UP_CHANNEL) {
+        None => None,
+        Some(raw) => match parse_id_list(KEY_LEVEL_UP_CHANNEL, Some(&raw)) {
+            Ok(ids) if ids.len() == 1 => Some(ids[0]),
+            _ => {
+                invalid.push(KEY_LEVEL_UP_CHANNEL);
+                None
+            }
+        },
+    };
+
+    let award = AwardSettings::parse(&lookup).unwrap_or_else(|e| {
+        invalid.push(e.key());
+        AwardSettings::default()
+    });
+    let curve = parse_curve(&lookup).unwrap_or_else(|e| {
+        invalid.push(e.key());
+        LevelCurve::default()
+    });
+
+    invalid.sort_unstable();
+    invalid.dedup();
+
+    LevelsSettings {
+        mode,
+        rewards,
+        stack,
+        level_up_channel_id,
+        award,
+        curve,
+        guild_id,
+        invalid_keys: invalid,
+    }
 }
 
 #[cfg(test)]
@@ -157,50 +277,59 @@ mod tests {
         let s = with(&[(KEY_MODE, SECRET)]);
         assert_eq!(s.invalid_keys, vec![KEY_MODE]);
         assert_eq!(s.effective_mode(), Mode::Off);
-        assert!(!format!("{s:?}").contains(SECRET), "the value must not be echoed");
+        assert!(
+            !format!("{s:?}").contains(SECRET),
+            "the value must not be echoed"
+        );
     }
 
     #[test]
     fn every_hostile_reward_spelling_is_refused_as_a_whole_naming_only_the_key() {
         let hostile = [
-            "5",                    // no equals
-            "=111",                 // no level
-            "5=",                   // no role
-            "5=111,",               // trailing comma
-            ",5=111",               // leading comma
-            "5=111,,6=222",         // empty entry
-            "5=111=2",              // two equals
-            "0=111",                // level zero
-            "1001=111",             // above MAX_LEVEL
-            "5=0",                  // role id zero
-            "-5=111",               // sign
-            "+5=111",               // sign
-            "5=-111",               // sign
-            "5.0=111",              // not an integer
-            "5=1e3",                // exponent
-            "5=111;6=222",          // wrong separator
-            "5:111",                // wrong separator
-            "\u{663}=111",          // Arabic-Indic digit
-            "5=\u{661}\u{662}",     // Arabic-Indic digit
+            "5",                         // no equals
+            "=111",                      // no level
+            "5=",                        // no role
+            "5=111,",                    // trailing comma
+            ",5=111",                    // leading comma
+            "5=111,,6=222",              // empty entry
+            "5=111=2",                   // two equals
+            "0=111",                     // level zero
+            "1001=111",                  // above MAX_LEVEL
+            "5=0",                       // role id zero
+            "-5=111",                    // sign
+            "+5=111",                    // sign
+            "5=-111",                    // sign
+            "5.0=111",                   // not an integer
+            "5=1e3",                     // exponent
+            "5=111;6=222",               // wrong separator
+            "5:111",                     // wrong separator
+            "\u{663}=111",               // Arabic-Indic digit
+            "5=\u{661}\u{662}",          // Arabic-Indic digit
             "5=99999999999999999999999", // overflows u64
-            "99999999999=111",      // overflows u32
-            "5=111,5=222,6=111",    // the same role twice
-            "abc",                  // words
+            "99999999999=111",           // overflows u32
+            "5=111,5=222,6=111",         // the same role twice
+            "abc",                       // words
         ];
         for raw in hostile {
             let s = with(&[(KEY_MODE, "live"), (KEY_REWARDS, raw)]);
             assert_eq!(s.invalid_keys, vec![KEY_REWARDS], "{raw:?} must be refused");
             assert_eq!(s.effective_mode(), Mode::Off, "{raw:?}");
-            assert!(s.rewards.is_empty(), "a refused table is never partly kept: {raw:?}");
+            assert!(
+                s.rewards.is_empty(),
+                "a refused table is never partly kept: {raw:?}"
+            );
         }
     }
 
     #[test]
     fn a_reward_table_with_too_many_entries_is_refused() {
-        let ok: Vec<String> = (1..=MAX_REWARDS as u32).map(|l| format!("{l}={}", l + 100)).collect();
+        let ok: Vec<String> = (1..=MAX_REWARDS as u32)
+            .map(|l| format!("{l}={}", l + 100))
+            .collect();
         assert!(with(&[(KEY_REWARDS, &ok.join(","))]).is_usable());
-        let too_many: Vec<String> =
-            (1..=MAX_REWARDS as u32 + 1).map(|l| format!("{l}={}", l + 100)).collect();
+        let too_many: Vec<String> = (1..=MAX_REWARDS as u32 + 1)
+            .map(|l| format!("{l}={}", l + 100))
+            .collect();
         assert_eq!(
             with(&[(KEY_REWARDS, &too_many.join(","))]).invalid_keys,
             vec![KEY_REWARDS]
@@ -225,7 +354,12 @@ mod tests {
 
     #[test]
     fn the_stack_flag_accepts_four_spellings_and_refuses_the_rest() {
-        for (raw, want) in [("true", true), ("ON", true), ("false", false), (" off ", false)] {
+        for (raw, want) in [
+            ("true", true),
+            ("ON", true),
+            ("false", false),
+            (" off ", false),
+        ] {
             let s = with(&[(KEY_REWARD_STACK, raw)]);
             assert!(s.is_usable(), "{raw}");
             assert_eq!(s.stack, want, "{raw}");
@@ -280,7 +414,12 @@ mod tests {
             (KEY_REWARD_STACK, "z"),
             (KEY_LEVEL_CURVE, "w"),
         ]);
-        let mut want = vec![KEY_REWARDS, KEY_LEVEL_UP_CHANNEL, KEY_REWARD_STACK, KEY_LEVEL_CURVE];
+        let mut want = vec![
+            KEY_REWARDS,
+            KEY_LEVEL_UP_CHANNEL,
+            KEY_REWARD_STACK,
+            KEY_LEVEL_CURVE,
+        ];
         want.sort_unstable();
         assert_eq!(s.invalid_keys, want);
     }
@@ -289,6 +428,9 @@ mod tests {
     fn an_unset_or_zero_guild_has_no_home_guild() {
         assert_eq!(levels_settings(env(&[]), None).home_guild(), None);
         assert_eq!(levels_settings(env(&[]), Some(0)).home_guild(), None);
-        assert_eq!(levels_settings(env(&[]), Some(GUILD)).home_guild(), Some(GUILD));
+        assert_eq!(
+            levels_settings(env(&[]), Some(GUILD)).home_guild(),
+            Some(GUILD)
+        );
     }
 }

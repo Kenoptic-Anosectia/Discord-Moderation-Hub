@@ -13,7 +13,7 @@
 //! Replies name members as `<@id>` mentions only on the leaderboard and never copy a name or a
 //! message. The leaderboard hides members who left and keeps their rows.
 
-use super::runtime::{RemoveRequest, Runtime, RuntimeError};
+use super::runtime::{RemoveRequest, Runtime, RuntimeError, MAX_RANKING_SCAN};
 use crate::settings::Mode;
 
 /// Members shown per leaderboard page.
@@ -106,22 +106,169 @@ impl std::fmt::Debug for XpRemoveRequest {
     }
 }
 
+/// The reply for a call the gate refused.
+fn gate_reply(error: RuntimeError) -> CommandReply {
+    let (code, text) = match error {
+        RuntimeError::WrongGuild => (
+            ReplyCode::WrongGuild,
+            "This command only works in the home server.",
+        ),
+        _ => (ReplyCode::Disabled, "Levels are not switched on."),
+    };
+    reply(code, text)
+}
+
+fn reply(code: ReplyCode, text: &str) -> CommandReply {
+    CommandReply {
+        text: text.to_string(),
+        ephemeral: true,
+        code,
+    }
+}
+
+fn failed_reply() -> CommandReply {
+    reply(ReplyCode::Failed, "Levels are unavailable right now.")
+}
+
+/// The gate for the two read commands: home guild, and only while `live`.
+fn read_gate(rt: &Runtime<'_>, guild: u64) -> Result<(), CommandReply> {
+    match rt.gate(guild) {
+        Ok(Mode::Live) => Ok(()),
+        Ok(_) => Err(gate_reply(RuntimeError::Disabled)),
+        Err(e) => Err(gate_reply(e)),
+    }
+}
+
 /// `/rank [member]`: the level, XP and position of the caller or of one member.
+///
+/// The position counts only members who are still in the guild. A member who left is hidden
+/// from other people's lookups (their row is kept). The level shown is the level the XP
+/// reaches, not the settled-reward column.
 pub async fn rank(rt: &Runtime<'_>, request: &RankRequest) -> CommandReply {
-    let _ = (rt, request, Mode::Live, RuntimeError::Disabled);
-    unimplemented!("scaffold")
+    if let Err(denied) = read_gate(rt, request.guild) {
+        return denied;
+    }
+    let own = request.target.is_none_or(|t| t == request.caller);
+    let subject = request.target.unwrap_or(request.caller);
+    let no_xp = if own {
+        reply(ReplyCode::NoXp, "You have no XP yet.")
+    } else {
+        reply(ReplyCode::NoXp, "That member has no XP yet.")
+    };
+    if subject == 0 {
+        return no_xp;
+    }
+    let row = match rt
+        .repo
+        .lock()
+        .map_err(|_| RuntimeError::StoreUnavailable)
+        .and_then(|repo| repo.get(request.guild, subject).map_err(RuntimeError::from))
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return no_xp,
+        Err(_) => return failed_reply(),
+    };
+    let ranking = match rt.ranking(request.guild, usize::MAX).await {
+        Ok(ranking) => ranking,
+        Err(_) => return failed_reply(),
+    };
+    let position = ranking.entries.iter().position(|e| e.user == subject);
+    if position.is_none() && !own && ranking.complete {
+        // The scan reached the end of the table and the member is not in it: they left.
+        return no_xp;
+    }
+    let who = if own { "You are" } else { "That member is" };
+    let level = rt.level_of(row.xp);
+    let text = match position {
+        Some(index) => format!(
+            "{who} level {level} with {} XP, rank #{}.",
+            row.xp,
+            index + 1
+        ),
+        None if ranking.complete => format!("{who} level {level} with {} XP.", row.xp),
+        None => format!(
+            "{who} level {level} with {} XP, outside the top {MAX_RANKING_SCAN}.",
+            row.xp
+        ),
+    };
+    reply(ReplyCode::Ok, &text)
 }
 
 /// `/leaderboard [page]`: ten members a page, best first, members who left hidden.
 pub async fn leaderboard(rt: &Runtime<'_>, request: &LeaderboardRequest) -> CommandReply {
-    let _ = (rt, request, RemoveRequest { guild: 0, user: 0, amount: 0 });
-    unimplemented!("scaffold")
+    if let Err(denied) = read_gate(rt, request.guild) {
+        return denied;
+    }
+    let page = request.page.unwrap_or(1) as usize;
+    if page == 0 {
+        return reply(ReplyCode::PageOutOfRange, "That page does not exist.");
+    }
+    // One member more than the page needs, to know whether a next page exists.
+    let need = page.saturating_mul(LEADERBOARD_PAGE_SIZE).saturating_add(1);
+    let ranking = match rt.ranking(request.guild, need).await {
+        Ok(ranking) => ranking,
+        Err(_) => return failed_reply(),
+    };
+    let start = (page - 1).saturating_mul(LEADERBOARD_PAGE_SIZE);
+    if ranking.entries.is_empty() && page == 1 {
+        return reply(ReplyCode::Ok, "Nobody has XP yet.");
+    }
+    if start >= ranking.entries.len() {
+        return reply(ReplyCode::PageOutOfRange, "That page does not exist.");
+    }
+    let end = start
+        .saturating_add(LEADERBOARD_PAGE_SIZE)
+        .min(ranking.entries.len());
+    let mut text = format!("Leaderboard, page {page}");
+    for (offset, entry) in ranking.entries[start..end].iter().enumerate() {
+        text.push_str(&format!(
+            "\n#{} <@{}> - level {} - {} XP",
+            start + offset + 1,
+            entry.user,
+            rt.level_of(entry.xp),
+            entry.xp
+        ));
+    }
+    if ranking.entries.len() > end {
+        text.push_str(&format!("\nMore on page {}.", page + 1));
+    }
+    reply(ReplyCode::Ok, &text)
 }
 
 /// The staff-only XP removal: lowers the XP and re-plans the rewards (a level drop revokes).
+///
+/// The staff flag is the caller's decision; a caller who is not staff changes nothing. It works
+/// in `live` and in `shadow` (in shadow no role is written).
 pub async fn xp_remove(rt: &Runtime<'_>, request: &XpRemoveRequest) -> CommandReply {
-    let _ = (rt, request);
-    unimplemented!("scaffold")
+    if let Err(e) = rt.gate(request.guild) {
+        return gate_reply(e);
+    }
+    if !request.caller_is_staff {
+        return reply(ReplyCode::NotStaff, "Only staff can remove XP.");
+    }
+    let removal = RemoveRequest {
+        guild: request.guild,
+        user: request.target,
+        amount: request.amount,
+    };
+    match rt.remove_xp(&removal).await {
+        Ok(done) => {
+            let mut text = format!(
+                "Removed {} XP. That member is now level {}.",
+                done.removed, done.new_level
+            );
+            if done.rewards.failed > 0 {
+                text.push_str(" Some reward roles could not be updated; staff were alerted.");
+            }
+            reply(ReplyCode::Ok, &text)
+        }
+        Err(RuntimeError::InvalidAmount) => {
+            reply(ReplyCode::InvalidAmount, "The amount must be at least 1.")
+        }
+        Err(RuntimeError::NoSuchMember) => reply(ReplyCode::NoXp, "That member has no XP yet."),
+        Err(e @ (RuntimeError::WrongGuild | RuntimeError::Disabled)) => gate_reply(e),
+        Err(_) => failed_reply(),
+    }
 }
 
 #[cfg(test)]
@@ -139,13 +286,23 @@ mod tests {
     fn fill(env: &Env, users: &[(u64, u64)]) {
         let mut repo = env.repo.lock().unwrap();
         for (user, xp) in users {
-            let w = AwardWrite { guild: HOME, user: *user, expected: None, new_xp: *xp, new_last_award_at: 1 };
+            let w = AwardWrite {
+                guild: HOME,
+                user: *user,
+                expected: None,
+                new_xp: *xp,
+                new_last_award_at: 1,
+            };
             assert!(repo.upsert_award(&w).unwrap());
         }
     }
 
     fn rank_req(caller: u64, target: Option<u64>) -> RankRequest {
-        RankRequest { guild: HOME, caller, target }
+        RankRequest {
+            guild: HOME,
+            caller,
+            target,
+        }
     }
 
     fn board(page: Option<u32>) -> LeaderboardRequest {
@@ -153,7 +310,12 @@ mod tests {
     }
 
     fn remove(staff: bool, target: u64, amount: u64) -> XpRemoveRequest {
-        XpRemoveRequest { guild: HOME, caller_is_staff: staff, target, amount }
+        XpRemoveRequest {
+            guild: HOME,
+            caller_is_staff: staff,
+            target,
+            amount,
+        }
     }
 
     // ---- /rank ---------------------------------------------------------------------------
@@ -188,19 +350,31 @@ mod tests {
             w.gone.insert(U2);
         });
         let r = rank(&env.rt(), &rank_req(U1, None)).await;
-        assert_eq!(r.text, "You are level 12 with 125 XP, rank #2.", "U3 is ahead, the departed U2 is not");
+        assert_eq!(
+            r.text, "You are level 12 with 125 XP, rank #2.",
+            "U3 is ahead, the departed U2 is not"
+        );
         // A departed member is hidden from other people's lookups.
         let gone = rank(&env.rt(), &rank_req(U1, Some(U2))).await;
-        assert_eq!((gone.code, gone.text.as_str()), (ReplyCode::NoXp, "That member has no XP yet."));
+        assert_eq!(
+            (gone.code, gone.text.as_str()),
+            (ReplyCode::NoXp, "That member has no XP yet.")
+        );
     }
 
     #[tokio::test]
     async fn rank_without_xp_says_so_and_never_invents_a_row() {
         let env = Env::new(Mode::Live);
         let me = rank(&env.rt(), &rank_req(NOBODY, None)).await;
-        assert_eq!((me.code, me.text.as_str()), (ReplyCode::NoXp, "You have no XP yet."));
+        assert_eq!(
+            (me.code, me.text.as_str()),
+            (ReplyCode::NoXp, "You have no XP yet.")
+        );
         let other = rank(&env.rt(), &rank_req(U1, Some(NOBODY))).await;
-        assert_eq!((other.code, other.text.as_str()), (ReplyCode::NoXp, "That member has no XP yet."));
+        assert_eq!(
+            (other.code, other.text.as_str()),
+            (ReplyCode::NoXp, "That member has no XP yet.")
+        );
         let zero = rank(&env.rt(), &rank_req(U1, Some(0))).await;
         assert_eq!(zero.code, ReplyCode::NoXp);
         assert_eq!(env.row(NOBODY), None);
@@ -213,23 +387,46 @@ mod tests {
             let mut repo = env.repo.lock().unwrap();
             repo.connection().execute_batch("BEGIN").unwrap();
             for u in 1..=(MAX_RANKING_SCAN as u64 + 5) {
-                let w = AwardWrite { guild: HOME, user: u + 1_000, expected: None, new_xp: 10_000 - u, new_last_award_at: 1 };
+                let w = AwardWrite {
+                    guild: HOME,
+                    user: u + 1_000,
+                    expected: None,
+                    new_xp: 10_000 - u,
+                    new_last_award_at: 1,
+                };
                 assert!(repo.upsert_award(&w).unwrap());
             }
-            let w = AwardWrite { guild: HOME, user: 7, expected: None, new_xp: 5, new_last_award_at: 1 };
+            let w = AwardWrite {
+                guild: HOME,
+                user: 7,
+                expected: None,
+                new_xp: 5,
+                new_last_award_at: 1,
+            };
             assert!(repo.upsert_award(&w).unwrap());
             repo.connection().execute_batch("COMMIT").unwrap();
         }
         let r = rank(&env.rt(), &rank_req(7, None)).await;
         assert_eq!(r.code, ReplyCode::Ok);
-        assert_eq!(r.text, format!("You are level 0 with 5 XP, outside the top {MAX_RANKING_SCAN}."));
+        assert_eq!(
+            r.text,
+            format!("You are level 0 with 5 XP, outside the top {MAX_RANKING_SCAN}.")
+        );
     }
 
     #[tokio::test]
     async fn rank_refuses_another_guild_off_and_shadow_without_reading_anything() {
         let env = Env::new(Mode::Live);
         fill(&env, &[(U1, 125)]);
-        let wrong = rank(&env.rt(), &RankRequest { guild: OTHER_GUILD, caller: U1, target: None }).await;
+        let wrong = rank(
+            &env.rt(),
+            &RankRequest {
+                guild: OTHER_GUILD,
+                caller: U1,
+                target: None,
+            },
+        )
+        .await;
         assert_eq!(wrong.code, ReplyCode::WrongGuild);
         assert!(wrong.ephemeral);
         assert_eq!(env.world.calls(), 0);
@@ -243,7 +440,10 @@ mod tests {
         }
         let mut env = Env::new(Mode::Live);
         env.settings.guild_id = None;
-        assert_eq!(rank(&env.rt(), &rank_req(U1, None)).await.code, ReplyCode::WrongGuild);
+        assert_eq!(
+            rank(&env.rt(), &rank_req(U1, None)).await.code,
+            ReplyCode::WrongGuild
+        );
     }
 
     #[tokio::test]
@@ -253,7 +453,9 @@ mod tests {
             .lock()
             .unwrap()
             .connection()
-            .execute_batch(&format!("INSERT INTO xp_members VALUES ('{HOME}', '{U1}', 'bad', 0, NULL);"))
+            .execute_batch(&format!(
+                "INSERT INTO xp_members VALUES ('{HOME}', '{U1}', 'bad', 0, NULL);"
+            ))
             .unwrap();
         let r = rank(&env.rt(), &rank_req(U1, None)).await;
         assert_eq!(r.code, ReplyCode::Failed);
@@ -261,7 +463,10 @@ mod tests {
         let env = Env::new(Mode::Live);
         fill(&env, &[(U1, 5), (U2, 6)]);
         env.world.with(|w| w.fail_lookup = true);
-        assert_eq!(rank(&env.rt(), &rank_req(U1, Some(U2))).await.code, ReplyCode::Failed);
+        assert_eq!(
+            rank(&env.rt(), &rank_req(U1, Some(U2))).await.code,
+            ReplyCode::Failed
+        );
     }
 
     // ---- /leaderboard --------------------------------------------------------------------
@@ -295,20 +500,34 @@ mod tests {
         let p1 = leaderboard(&env.rt(), &board(Some(1))).await;
         let p2 = leaderboard(&env.rt(), &board(Some(2))).await;
         let p3 = leaderboard(&env.rt(), &board(Some(3))).await;
-        assert_eq!((mentions(&p1.text).len(), mentions(&p2.text).len(), mentions(&p3.text).len()), (10, 10, 5));
+        assert_eq!(
+            (
+                mentions(&p1.text).len(),
+                mentions(&p2.text).len(),
+                mentions(&p3.text).len()
+            ),
+            (10, 10, 5)
+        );
         assert_eq!(mentions(&p1.text)[0], 101);
         assert_eq!(mentions(&p2.text)[0], 111);
         assert_eq!(mentions(&p3.text), vec![121, 122, 123, 124, 125]);
         assert!(p1.text.contains("#1 ") && p2.text.contains("#11 ") && p3.text.contains("#21 "));
         assert!(p1.text.ends_with("More on page 2."), "{}", p1.text);
-        assert!(!p3.text.contains("More on"), "the last page has no next page");
+        assert!(
+            !p3.text.contains("More on"),
+            "the last page has no next page"
+        );
         for page in [Some(4), Some(0), Some(u32::MAX), Some(1_000_000)] {
             let r = leaderboard(&env.rt(), &board(page)).await;
             assert_eq!(r.code, ReplyCode::PageOutOfRange, "{page:?}");
             assert!(r.ephemeral);
             assert!(mentions(&r.text).is_empty());
         }
-        assert_eq!(leaderboard(&env.rt(), &board(None)).await.text, p1.text, "the default is page 1");
+        assert_eq!(
+            leaderboard(&env.rt(), &board(None)).await.text,
+            p1.text,
+            "the default is page 1"
+        );
     }
 
     #[tokio::test]
@@ -321,35 +540,64 @@ mod tests {
             w.gone.insert(105);
         });
         let p1 = leaderboard(&env.rt(), &board(Some(1))).await;
-        assert_eq!(mentions(&p1.text), vec![101, 102, 104, 106, 107, 108, 109, 110, 111, 112]);
-        assert!(p1.text.contains("#4 <@104>"), "ranks are consecutive over the members still here");
+        assert_eq!(
+            mentions(&p1.text),
+            vec![101, 102, 104, 106, 107, 108, 109, 110, 111, 112]
+        );
+        assert!(
+            p1.text.contains("#3 <@104>"),
+            "ranks are consecutive over the members still here"
+        );
         assert!(leaderboard(&env.rt(), &board(Some(2))).await.code == ReplyCode::PageOutOfRange);
-        assert_eq!(env.repo.lock().unwrap().get(HOME, 103).unwrap().unwrap().xp, 997, "the row is kept");
+        assert_eq!(
+            env.repo.lock().unwrap().get(HOME, 103).unwrap().unwrap().xp,
+            997,
+            "the row is kept"
+        );
     }
 
     #[tokio::test]
     async fn an_empty_leaderboard_is_a_plain_answer_on_page_one() {
         let env = Env::new(Mode::Live);
         let r = leaderboard(&env.rt(), &board(None)).await;
-        assert_eq!((r.code, r.text.as_str()), (ReplyCode::Ok, "Nobody has XP yet."));
-        assert_eq!(leaderboard(&env.rt(), &board(Some(2))).await.code, ReplyCode::PageOutOfRange);
+        assert_eq!(
+            (r.code, r.text.as_str()),
+            (ReplyCode::Ok, "Nobody has XP yet.")
+        );
+        assert_eq!(
+            leaderboard(&env.rt(), &board(Some(2))).await.code,
+            ReplyCode::PageOutOfRange
+        );
     }
 
     #[tokio::test]
     async fn the_leaderboard_obeys_the_guild_and_mode_gates_and_fails_soft() {
         let env = Env::new(Mode::Live);
         fill(&env, &[(U1, 5)]);
-        let wrong = leaderboard(&env.rt(), &LeaderboardRequest { guild: OTHER_GUILD, page: None }).await;
+        let wrong = leaderboard(
+            &env.rt(),
+            &LeaderboardRequest {
+                guild: OTHER_GUILD,
+                page: None,
+            },
+        )
+        .await;
         assert_eq!(wrong.code, ReplyCode::WrongGuild);
         assert_eq!(env.world.calls(), 0);
         for mode in [Mode::Off, Mode::Shadow] {
             let env = Env::new(mode);
             fill(&env, &[(U1, 5)]);
-            assert_eq!(leaderboard(&env.rt(), &board(None)).await.code, ReplyCode::Disabled);
+            assert_eq!(
+                leaderboard(&env.rt(), &board(None)).await.code,
+                ReplyCode::Disabled
+            );
             assert_eq!(env.world.calls(), 0);
         }
         env.world.with(|w| w.fail_lookup = true);
-        assert_eq!(leaderboard(&env.rt(), &board(None)).await.code, ReplyCode::Failed);
+        assert_eq!(
+            leaderboard(&env.rt(), &board(None)).await.code,
+            ReplyCode::Failed
+        );
     }
 
     #[tokio::test]
@@ -358,10 +606,19 @@ mod tests {
         fill(&env, &[(U1, 5)]);
         {
             let mut repo = env.repo.lock().unwrap();
-            let w = AwardWrite { guild: OTHER_GUILD, user: 777, expected: None, new_xp: 9_999, new_last_award_at: 1 };
+            let w = AwardWrite {
+                guild: OTHER_GUILD,
+                user: 777,
+                expected: None,
+                new_xp: 9_999,
+                new_last_award_at: 1,
+            };
             assert!(repo.upsert_award(&w).unwrap());
         }
-        assert_eq!(mentions(&leaderboard(&env.rt(), &board(None)).await.text), vec![U1]);
+        assert_eq!(
+            mentions(&leaderboard(&env.rt(), &board(None)).await.text),
+            vec![U1]
+        );
     }
 
     // ---- xp removal ----------------------------------------------------------------------
@@ -403,7 +660,12 @@ mod tests {
         env.world.with(|w| w.fail_roles = true);
         let r = xp_remove(&env.rt(), &remove(true, U1, 1_000)).await;
         assert_eq!(r.code, ReplyCode::Ok);
-        assert!(r.text.ends_with("Some reward roles could not be updated; staff were alerted."), "{}", r.text);
+        assert!(
+            r.text
+                .ends_with("Some reward roles could not be updated; staff were alerted."),
+            "{}",
+            r.text
+        );
         assert_eq!(env.alerts.all(), vec![ALERT_ROLE_REVOKE_FAILED]);
     }
 
@@ -411,15 +673,33 @@ mod tests {
     async fn a_removal_refuses_zero_unknown_members_other_guilds_and_off() {
         let env = Env::new(Mode::Live);
         fill(&env, &[(U1, 125)]);
-        assert_eq!(xp_remove(&env.rt(), &remove(true, U1, 0)).await.code, ReplyCode::InvalidAmount);
+        assert_eq!(
+            xp_remove(&env.rt(), &remove(true, U1, 0)).await.code,
+            ReplyCode::InvalidAmount
+        );
         let unknown = xp_remove(&env.rt(), &remove(true, NOBODY, 5)).await;
-        assert_eq!((unknown.code, unknown.text.as_str()), (ReplyCode::NoXp, "That member has no XP yet."));
-        let wrong = xp_remove(&env.rt(), &XpRemoveRequest { guild: OTHER_GUILD, caller_is_staff: true, target: U1, amount: 5 }).await;
+        assert_eq!(
+            (unknown.code, unknown.text.as_str()),
+            (ReplyCode::NoXp, "That member has no XP yet.")
+        );
+        let wrong = xp_remove(
+            &env.rt(),
+            &XpRemoveRequest {
+                guild: OTHER_GUILD,
+                caller_is_staff: true,
+                target: U1,
+                amount: 5,
+            },
+        )
+        .await;
         assert_eq!(wrong.code, ReplyCode::WrongGuild);
         assert_eq!(env.row(U1).unwrap().xp, 125);
         let off = Env::new(Mode::Off);
         fill(&off, &[(U1, 125)]);
-        assert_eq!(xp_remove(&off.rt(), &remove(true, U1, 5)).await.code, ReplyCode::Disabled);
+        assert_eq!(
+            xp_remove(&off.rt(), &remove(true, U1, 5)).await.code,
+            ReplyCode::Disabled
+        );
         assert_eq!(off.row(U1).unwrap().xp, 125);
     }
 
@@ -430,16 +710,30 @@ mod tests {
         let r = xp_remove(&env.rt(), &remove(true, U1, 25)).await;
         assert_eq!(r.code, ReplyCode::Ok);
         assert_eq!(env.row(U1).unwrap().xp, 100);
-        assert!(env.world.with(|w| w.grant_calls.is_empty() && w.revoke_calls.is_empty()));
+        assert!(env
+            .world
+            .with(|w| w.grant_calls.is_empty() && w.revoke_calls.is_empty()));
     }
 
     #[test]
     fn request_debug_output_hides_ids() {
         let text = format!(
             "{:?} {:?} {:?}",
-            RankRequest { guild: 888_888_888, caller: 777_777_777, target: Some(666_666_666) },
-            LeaderboardRequest { guild: 888_888_888, page: Some(2) },
-            XpRemoveRequest { guild: 888_888_888, caller_is_staff: true, target: 666_666_666, amount: 5 }
+            RankRequest {
+                guild: 888_888_888,
+                caller: 777_777_777,
+                target: Some(666_666_666)
+            },
+            LeaderboardRequest {
+                guild: 888_888_888,
+                page: Some(2)
+            },
+            XpRemoveRequest {
+                guild: 888_888_888,
+                caller_is_staff: true,
+                target: 666_666_666,
+                amount: 5
+            }
         );
         for id in ["888888888", "777777777", "666666666"] {
             assert!(!text.contains(id), "{text}");

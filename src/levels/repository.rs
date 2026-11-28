@@ -17,8 +17,10 @@
 //! Every query names its guild. A row that cannot be read back exactly is a stable
 //! [`RepoError::CorruptRow`], never a default and never a panic.
 
-use crate::storage::{Migration, StorageError};
-use rusqlite::Connection;
+use super::policy::MAX_LEVEL;
+use crate::storage::{self, Migration, StorageError};
+use rusqlite::types::Value;
+use rusqlite::{params, Connection, OptionalExtension};
 
 /// Feature name used with `storage::migrate`.
 pub const FEATURE: &str = "levels";
@@ -187,8 +189,59 @@ impl std::fmt::Debug for SettleWrite {
 
 /// Apply the levels migration to an opened connection. Returns the resulting version.
 pub fn migrate(conn: &mut Connection) -> Result<u32, StorageError> {
-    let _ = (conn, MIGRATIONS);
-    unimplemented!("scaffold")
+    storage::migrate(conn, FEATURE, MIGRATIONS)
+}
+
+/// Both ids must be real (non-zero) Discord ids.
+fn check_ids(guild: u64, user: u64) -> Result<(), RepoError> {
+    if guild == 0 || user == 0 {
+        Err(RepoError::InvalidInput)
+    } else {
+        Ok(())
+    }
+}
+
+/// A total as stored: above `i64::MAX` it is stored as `i64::MAX`.
+fn stored_xp(xp: u64) -> i64 {
+    i64::try_from(xp).unwrap_or(i64::MAX)
+}
+
+/// A stored integer column as a non-negative number, or a corrupt row.
+fn non_negative(value: Value) -> Result<u64, RepoError> {
+    match value {
+        Value::Integer(n) => u64::try_from(n).map_err(|_| RepoError::CorruptRow),
+        _ => Err(RepoError::CorruptRow),
+    }
+}
+
+fn read_level(value: Value) -> Result<u32, RepoError> {
+    let level = non_negative(value)?;
+    if level > u64::from(MAX_LEVEL) {
+        return Err(RepoError::CorruptRow);
+    }
+    Ok(level as u32)
+}
+
+fn read_last_award(value: Value) -> Result<Option<i64>, RepoError> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Integer(n) => Ok(Some(n)),
+        _ => Err(RepoError::CorruptRow),
+    }
+}
+
+/// A user key as stored: plain ASCII decimal digits that fit a `u64` and are not zero.
+fn read_user(value: Value) -> Result<u64, RepoError> {
+    let Value::Text(text) = value else {
+        return Err(RepoError::CorruptRow);
+    };
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(RepoError::CorruptRow);
+    }
+    match text.parse::<u64>() {
+        Ok(id) if id != 0 => Ok(id),
+        _ => Err(RepoError::CorruptRow),
+    }
 }
 
 /// XP store over one core-database connection.
@@ -200,58 +253,173 @@ pub struct Repository {
 impl Repository {
     /// Opens the core database (refusing `reserved` paths) and applies the migration.
     pub fn open(path: &str, reserved: &[std::path::PathBuf]) -> Result<Self, RepoError> {
-        let _ = (path, reserved);
-        unimplemented!("scaffold")
+        Self::new(storage::open(path, reserved)?)
     }
 
     /// Applies the migration to an already opened connection.
-    pub fn new(conn: Connection) -> Result<Self, RepoError> {
-        let _ = conn;
-        unimplemented!("scaffold")
+    pub fn new(mut conn: Connection) -> Result<Self, RepoError> {
+        migrate(&mut conn)?;
+        Ok(Self { conn })
     }
 
     /// Loads one member's row. `Ok(None)` means no row yet.
+    ///
+    /// A row that cannot be read back exactly is an error, never a default: a damaged row
+    /// must not look like "no XP".
     pub fn get(&self, guild: u64, user: u64) -> Result<Option<MemberRow>, RepoError> {
-        let _ = (guild, user, &self.conn);
-        unimplemented!("scaffold")
+        check_ids(guild, user)?;
+        let raw = self
+            .conn
+            .query_row(
+                "SELECT xp, level, last_award_at FROM xp_members WHERE guild = ?1 AND user = ?2",
+                params![guild.to_string(), user.to_string()],
+                |r| {
+                    Ok((
+                        r.get::<_, Value>(0)?,
+                        r.get::<_, Value>(1)?,
+                        r.get::<_, Value>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((xp, level, last_award_at)) = raw else {
+            return Ok(None);
+        };
+        Ok(Some(MemberRow {
+            xp: non_negative(xp)?,
+            level: read_level(level)?,
+            last_award_at: read_last_award(last_award_at)?,
+        }))
     }
 
     /// Writes one award as a compare-and-swap. `Ok(true)` means it landed; `Ok(false)` means
     /// another writer got there first and nothing was written.
+    ///
+    /// A first award (`expected: None`) inserts the row with settled level 0 and loses if a
+    /// row exists. An update needs the same XP AND the same last-award time the writer read.
+    /// The settled level is never touched by an award.
     pub fn upsert_award(&mut self, write: &AwardWrite) -> Result<bool, RepoError> {
-        let _ = write;
-        unimplemented!("scaffold")
+        check_ids(write.guild, write.user)?;
+        let guild = write.guild.to_string();
+        let user = write.user.to_string();
+        let changed = match write.expected {
+            None => self.conn.execute(
+                "INSERT INTO xp_members (guild, user, xp, level, last_award_at) \
+                 VALUES (?1, ?2, ?3, 0, ?4) ON CONFLICT (guild, user) DO NOTHING",
+                params![
+                    guild,
+                    user,
+                    stored_xp(write.new_xp),
+                    write.new_last_award_at
+                ],
+            )?,
+            Some(expected) => self.conn.execute(
+                "UPDATE xp_members SET xp = ?3, last_award_at = ?4 \
+                 WHERE guild = ?1 AND user = ?2 AND xp = ?5 AND last_award_at IS ?6",
+                params![
+                    guild,
+                    user,
+                    stored_xp(write.new_xp),
+                    write.new_last_award_at,
+                    stored_xp(expected.xp),
+                    expected.last_award_at
+                ],
+            )?,
+        };
+        Ok(changed == 1)
     }
 
     /// Lowers a member's XP as a compare-and-swap. A new total above the expected one is
     /// refused as `InvalidInput`. `Ok(false)` means the row changed under the writer.
     pub fn remove_xp(&mut self, write: &RemoveWrite) -> Result<bool, RepoError> {
-        let _ = write;
-        unimplemented!("scaffold")
+        check_ids(write.guild, write.user)?;
+        if write.new_xp > write.expected_xp {
+            return Err(RepoError::InvalidInput);
+        }
+        let changed = self.conn.execute(
+            "UPDATE xp_members SET xp = ?3 WHERE guild = ?1 AND user = ?2 AND xp = ?4",
+            params![
+                write.guild.to_string(),
+                write.user.to_string(),
+                stored_xp(write.new_xp),
+                stored_xp(write.expected_xp)
+            ],
+        )?;
+        Ok(changed == 1)
     }
 
     /// Records that the reward roles of `new_level` are settled, as a compare-and-swap.
     pub fn settle_level(&mut self, write: &SettleWrite) -> Result<bool, RepoError> {
-        let _ = write;
-        unimplemented!("scaffold")
+        check_ids(write.guild, write.user)?;
+        if write.new_level > MAX_LEVEL || write.expected_level > MAX_LEVEL {
+            return Err(RepoError::InvalidInput);
+        }
+        let changed = self.conn.execute(
+            "UPDATE xp_members SET level = ?3 WHERE guild = ?1 AND user = ?2 AND level = ?4",
+            params![
+                write.guild.to_string(),
+                write.user.to_string(),
+                write.new_level,
+                write.expected_level
+            ],
+        )?;
+        Ok(changed == 1)
     }
 
     /// One page of a guild's leaderboard: XP descending, then user ascending (numerically).
     /// `page` counts from 0; `page_size` is capped at [`MAX_PAGE_SIZE`].
+    ///
+    /// The user key is TEXT; ordering by its length first and then its text orders canonical
+    /// decimal ids numerically, so the order is stable and the same on every run.
     pub fn leaderboard(
         &self,
         guild: u64,
         page: u32,
         page_size: u32,
     ) -> Result<Vec<LeaderEntry>, RepoError> {
-        let _ = (guild, page, page_size);
-        unimplemented!("scaffold")
+        check_ids(guild, 1)?;
+        let size = page_size.min(MAX_PAGE_SIZE);
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let offset = i64::from(page) * i64::from(size);
+        let mut stmt = self.conn.prepare(
+            "SELECT user, xp, level, last_award_at FROM xp_members WHERE guild = ?1 \
+             ORDER BY xp DESC, length(user) ASC, user ASC LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_map(params![guild.to_string(), i64::from(size), offset], |r| {
+            Ok((
+                r.get::<_, Value>(0)?,
+                r.get::<_, Value>(1)?,
+                r.get::<_, Value>(2)?,
+                r.get::<_, Value>(3)?,
+            ))
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (user, xp, level, last_award_at) = row?;
+            // The whole row must read back exactly, even the column the board does not show.
+            read_last_award(last_award_at)?;
+            entries.push(LeaderEntry {
+                user: read_user(user)?,
+                xp: non_negative(xp)?,
+                level: read_level(level)?,
+            });
+        }
+        Ok(entries)
     }
 
     /// Erases one member's row (privacy erasure). `Ok(true)` when a row existed.
+    ///
+    /// A member who merely LEFT the guild is not erased: the runtime hides them from the
+    /// leaderboard and keeps the row, so a member who comes back keeps their XP.
     pub fn forget(&mut self, guild: u64, user: u64) -> Result<bool, RepoError> {
-        let _ = (guild, user);
-        unimplemented!("scaffold")
+        check_ids(guild, user)?;
+        let changed = self.conn.execute(
+            "DELETE FROM xp_members WHERE guild = ?1 AND user = ?2",
+            params![guild.to_string(), user.to_string()],
+        )?;
+        Ok(changed == 1)
     }
 
     /// The connection, for a test or a caller that must reach the shared database.
@@ -297,7 +465,9 @@ mod tests {
     }
 
     fn put(repo: &mut Repository, guild: u64, user: u64, xp: u64) {
-        assert!(repo.upsert_award(&first_award(guild, user, xp, 10)).unwrap());
+        assert!(repo
+            .upsert_award(&first_award(guild, user, xp, 10))
+            .unwrap());
     }
 
     #[test]
@@ -331,7 +501,11 @@ mod tests {
     fn the_migration_is_versioned_and_idempotent() {
         let mut conn = storage::open(":memory:", &[]).unwrap();
         assert_eq!(migrate(&mut conn).unwrap(), 1);
-        assert_eq!(migrate(&mut conn).unwrap(), 1, "a second run changes nothing");
+        assert_eq!(
+            migrate(&mut conn).unwrap(),
+            1,
+            "a second run changes nothing"
+        );
         let stored: i64 = conn
             .query_row(
                 "SELECT version FROM schema_versions WHERE feature = ?1",
@@ -365,7 +539,11 @@ mod tests {
             !repo.upsert_award(&first_award(G1, U1, 99, 1_001)).unwrap(),
             "a writer that saw no row must lose once a row exists"
         );
-        assert_eq!(repo.get(G1, U1).unwrap().unwrap().xp, 20, "nothing was overwritten");
+        assert_eq!(
+            repo.get(G1, U1).unwrap().unwrap().xp,
+            20,
+            "nothing was overwritten"
+        );
     }
 
     #[test]
@@ -373,25 +551,37 @@ mod tests {
         let mut repo = mem();
         put(&mut repo, G1, U1, 20);
         let stale_xp = AwardWrite {
-            expected: Some(Expected { xp: 19, last_award_at: Some(10) }),
+            expected: Some(Expected {
+                xp: 19,
+                last_award_at: Some(10),
+            }),
             new_xp: 40,
             new_last_award_at: 70,
             ..first_award(G1, U1, 0, 0)
         };
         assert!(!repo.upsert_award(&stale_xp).unwrap());
         let stale_time = AwardWrite {
-            expected: Some(Expected { xp: 20, last_award_at: Some(9) }),
+            expected: Some(Expected {
+                xp: 20,
+                last_award_at: Some(9),
+            }),
             ..stale_xp
         };
         assert!(!repo.upsert_award(&stale_time).unwrap());
         let no_time = AwardWrite {
-            expected: Some(Expected { xp: 20, last_award_at: None }),
+            expected: Some(Expected {
+                xp: 20,
+                last_award_at: None,
+            }),
             ..stale_xp
         };
         assert!(!repo.upsert_award(&no_time).unwrap());
         assert_eq!(repo.get(G1, U1).unwrap().unwrap().xp, 20);
         let right = AwardWrite {
-            expected: Some(Expected { xp: 20, last_award_at: Some(10) }),
+            expected: Some(Expected {
+                xp: 20,
+                last_award_at: Some(10),
+            }),
             ..stale_xp
         };
         assert!(repo.upsert_award(&right).unwrap());
@@ -404,10 +594,18 @@ mod tests {
         let mut repo = mem();
         put(&mut repo, G1, U1, 20);
         assert!(repo
-            .settle_level(&SettleWrite { guild: G1, user: U1, expected_level: 0, new_level: 3 })
+            .settle_level(&SettleWrite {
+                guild: G1,
+                user: U1,
+                expected_level: 0,
+                new_level: 3
+            })
             .unwrap());
         let w = AwardWrite {
-            expected: Some(Expected { xp: 20, last_award_at: Some(10) }),
+            expected: Some(Expected {
+                xp: 20,
+                last_award_at: Some(10),
+            }),
             new_xp: 500,
             new_last_award_at: 99,
             ..first_award(G1, U1, 0, 0)
@@ -427,30 +625,84 @@ mod tests {
         let (ra, rb) = (a.upsert_award(&wa).unwrap(), b.upsert_award(&wb).unwrap());
         assert_eq!([ra, rb].iter().filter(|x| **x).count(), 1);
         // Both writers read the same row, then race an update.
-        let expected = Some(Expected { xp: a.get(G1, U1).unwrap().unwrap().xp, last_award_at: Some(100) });
-        let ua = AwardWrite { expected, new_xp: 100, new_last_award_at: 200, ..wa };
-        let ub = AwardWrite { expected, new_xp: 200, new_last_award_at: 200, ..wa };
+        let expected = Some(Expected {
+            xp: a.get(G1, U1).unwrap().unwrap().xp,
+            last_award_at: Some(100),
+        });
+        let ua = AwardWrite {
+            expected,
+            new_xp: 100,
+            new_last_award_at: 200,
+            ..wa
+        };
+        let ub = AwardWrite {
+            expected,
+            new_xp: 200,
+            new_last_award_at: 200,
+            ..wa
+        };
         let (ra, rb) = (a.upsert_award(&ua).unwrap(), b.upsert_award(&ub).unwrap());
-        assert_eq!([ra, rb].iter().filter(|x| **x).count(), 1, "one of two racing awards wins");
+        assert_eq!(
+            [ra, rb].iter().filter(|x| **x).count(),
+            1,
+            "one of two racing awards wins"
+        );
         let xp = a.get(G1, U1).unwrap().unwrap().xp;
-        assert_eq!(xp, if ra { 100 } else { 200 }, "the winner's value, no mixture");
+        assert_eq!(
+            xp,
+            if ra { 100 } else { 200 },
+            "the winner's value, no mixture"
+        );
     }
 
     #[test]
     fn remove_xp_is_a_compare_and_swap_that_can_only_lower() {
         let mut repo = mem();
         put(&mut repo, G1, U1, 100);
-        let up = RemoveWrite { guild: G1, user: U1, expected_xp: 100, new_xp: 101 };
-        assert_eq!(repo.remove_xp(&up), Err(RepoError::InvalidInput), "cannot raise");
-        let stale = RemoveWrite { guild: G1, user: U1, expected_xp: 99, new_xp: 10 };
+        let up = RemoveWrite {
+            guild: G1,
+            user: U1,
+            expected_xp: 100,
+            new_xp: 101,
+        };
+        assert_eq!(
+            repo.remove_xp(&up),
+            Err(RepoError::InvalidInput),
+            "cannot raise"
+        );
+        let stale = RemoveWrite {
+            guild: G1,
+            user: U1,
+            expected_xp: 99,
+            new_xp: 10,
+        };
         assert!(!repo.remove_xp(&stale).unwrap());
-        let ok = RemoveWrite { guild: G1, user: U1, expected_xp: 100, new_xp: 40 };
+        let ok = RemoveWrite {
+            guild: G1,
+            user: U1,
+            expected_xp: 100,
+            new_xp: 40,
+        };
         assert!(repo.remove_xp(&ok).unwrap());
         assert_eq!(repo.get(G1, U1).unwrap().unwrap().xp, 40);
-        let to_zero = RemoveWrite { guild: G1, user: U1, expected_xp: 40, new_xp: 0 };
+        let to_zero = RemoveWrite {
+            guild: G1,
+            user: U1,
+            expected_xp: 40,
+            new_xp: 0,
+        };
         assert!(repo.remove_xp(&to_zero).unwrap());
-        assert_eq!(repo.get(G1, U1).unwrap().unwrap().xp, 0, "zero XP keeps the row");
-        let missing = RemoveWrite { guild: G1, user: U2, expected_xp: 5, new_xp: 1 };
+        assert_eq!(
+            repo.get(G1, U1).unwrap().unwrap().xp,
+            0,
+            "zero XP keeps the row"
+        );
+        let missing = RemoveWrite {
+            guild: G1,
+            user: U2,
+            expected_xp: 5,
+            new_xp: 1,
+        };
         assert!(!repo.remove_xp(&missing).unwrap());
     }
 
@@ -458,14 +710,34 @@ mod tests {
     fn settle_level_is_a_compare_and_swap_and_bounded() {
         let mut repo = mem();
         put(&mut repo, G1, U1, 100);
-        let stale = SettleWrite { guild: G1, user: U1, expected_level: 2, new_level: 3 };
+        let stale = SettleWrite {
+            guild: G1,
+            user: U1,
+            expected_level: 2,
+            new_level: 3,
+        };
         assert!(!repo.settle_level(&stale).unwrap());
-        let ok = SettleWrite { guild: G1, user: U1, expected_level: 0, new_level: 3 };
+        let ok = SettleWrite {
+            guild: G1,
+            user: U1,
+            expected_level: 0,
+            new_level: 3,
+        };
         assert!(repo.settle_level(&ok).unwrap());
         assert_eq!(repo.get(G1, U1).unwrap().unwrap().level, 3);
-        let too_high = SettleWrite { guild: G1, user: U1, expected_level: 3, new_level: 1_001 };
+        let too_high = SettleWrite {
+            guild: G1,
+            user: U1,
+            expected_level: 3,
+            new_level: 1_001,
+        };
         assert_eq!(repo.settle_level(&too_high), Err(RepoError::InvalidInput));
-        let missing = SettleWrite { guild: G1, user: U2, expected_level: 0, new_level: 1 };
+        let missing = SettleWrite {
+            guild: G1,
+            user: U2,
+            expected_level: 0,
+            new_level: 1,
+        };
         assert!(!repo.settle_level(&missing).unwrap());
     }
 
@@ -474,8 +746,14 @@ mod tests {
         let mut repo = mem();
         assert_eq!(repo.get(0, U1), Err(RepoError::InvalidInput));
         assert_eq!(repo.get(G1, 0), Err(RepoError::InvalidInput));
-        assert_eq!(repo.upsert_award(&first_award(0, U1, 1, 1)), Err(RepoError::InvalidInput));
-        assert_eq!(repo.upsert_award(&first_award(G1, 0, 1, 1)), Err(RepoError::InvalidInput));
+        assert_eq!(
+            repo.upsert_award(&first_award(0, U1, 1, 1)),
+            Err(RepoError::InvalidInput)
+        );
+        assert_eq!(
+            repo.upsert_award(&first_award(G1, 0, 1, 1)),
+            Err(RepoError::InvalidInput)
+        );
         assert_eq!(repo.leaderboard(0, 0, 10), Err(RepoError::InvalidInput));
         assert_eq!(repo.forget(G1, 0), Err(RepoError::InvalidInput));
     }
@@ -488,7 +766,12 @@ mod tests {
         put(&mut repo, G1, 100, 50);
         put(&mut repo, G1, 7, 90);
         put(&mut repo, G1, 8, 10);
-        let users: Vec<u64> = repo.leaderboard(G1, 0, 25).unwrap().iter().map(|e| e.user).collect();
+        let users: Vec<u64> = repo
+            .leaderboard(G1, 0, 25)
+            .unwrap()
+            .iter()
+            .map(|e| e.user)
+            .collect();
         assert_eq!(users, vec![7, 9, 10, 100, 8]);
     }
 
@@ -516,7 +799,11 @@ mod tests {
         }
         assert_eq!(repo.leaderboard(G1, 0, 1_000).unwrap().len(), 25);
         assert_eq!(repo.leaderboard(G1, 0, u32::MAX).unwrap().len(), 25);
-        assert_eq!(repo.leaderboard(G1, 1, 1_000).unwrap().len(), 15, "page 1 starts at row 25");
+        assert_eq!(
+            repo.leaderboard(G1, 1, 1_000).unwrap().len(),
+            15,
+            "page 1 starts at row 25"
+        );
         assert!(repo.leaderboard(G1, 0, 0).unwrap().is_empty());
     }
 
@@ -531,12 +818,26 @@ mod tests {
         assert_eq!(repo.get(G1, U2).unwrap(), None);
         assert_eq!(repo.leaderboard(G1, 0, 25).unwrap().len(), 1);
         assert_eq!(repo.leaderboard(G2, 0, 25).unwrap().len(), 2);
-        let rm = RemoveWrite { guild: G1, user: U1, expected_xp: 100, new_xp: 1 };
+        let rm = RemoveWrite {
+            guild: G1,
+            user: U1,
+            expected_xp: 100,
+            new_xp: 1,
+        };
         assert!(repo.remove_xp(&rm).unwrap());
-        assert_eq!(repo.get(G2, U1).unwrap().unwrap().xp, 7, "the other guild is untouched");
+        assert_eq!(
+            repo.get(G2, U1).unwrap().unwrap().xp,
+            7,
+            "the other guild is untouched"
+        );
         assert!(repo.forget(G1, U1).unwrap());
         assert_eq!(repo.get(G2, U1).unwrap().unwrap().xp, 7);
-        let settle = SettleWrite { guild: G2, user: U1, expected_level: 0, new_level: 4 };
+        let settle = SettleWrite {
+            guild: G2,
+            user: U1,
+            expected_level: 0,
+            new_level: 4,
+        };
         assert!(repo.settle_level(&settle).unwrap());
         assert_eq!(repo.get(G1, U1).unwrap(), None);
     }
@@ -555,7 +856,9 @@ mod tests {
     #[test]
     fn xp_above_i64_max_is_stored_saturated_not_wrapped() {
         let mut repo = mem();
-        assert!(repo.upsert_award(&first_award(G1, U1, u64::MAX, 1)).unwrap());
+        assert!(repo
+            .upsert_award(&first_award(G1, U1, u64::MAX, 1))
+            .unwrap());
         assert_eq!(repo.get(G1, U1).unwrap().unwrap().xp, i64::MAX as u64);
     }
 
@@ -584,13 +887,21 @@ mod tests {
             raw_insert(&repo, user, xp, level, at);
             let uid: u64 = user.parse().unwrap();
             assert_eq!(repo.get(G1, uid), Err(RepoError::CorruptRow), "{why}");
-            assert_eq!(repo.leaderboard(G1, 0, 25), Err(RepoError::CorruptRow), "{why}");
+            assert_eq!(
+                repo.leaderboard(G1, 0, 25),
+                Err(RepoError::CorruptRow),
+                "{why}"
+            );
         }
         // A user key that is not a plain id is corrupt too.
         for bad in ["abc", "-5", "+5", "05x", "99999999999999999999999"] {
             let repo = mem();
             raw_insert(&repo, bad, "5", "0", "NULL");
-            assert_eq!(repo.leaderboard(G1, 0, 25), Err(RepoError::CorruptRow), "user {bad}");
+            assert_eq!(
+                repo.leaderboard(G1, 0, 25),
+                Err(RepoError::CorruptRow),
+                "user {bad}"
+            );
         }
     }
 
@@ -611,24 +922,48 @@ mod tests {
     fn error_codes_are_stable_and_carry_nothing_else() {
         assert_eq!(RepoError::CorruptRow.code(), "corrupt_row");
         assert_eq!(RepoError::InvalidInput.code(), "invalid_input");
-        assert_eq!(RepoError::Storage(StorageError::Sqlite).code(), "sqlite_error");
+        assert_eq!(
+            RepoError::Storage(StorageError::Sqlite).code(),
+            "sqlite_error"
+        );
         assert_eq!(RepoError::CorruptRow.to_string(), "corrupt_row");
     }
 
     #[test]
     fn debug_output_hides_ids() {
-        let e = LeaderEntry { user: 777_777_777, xp: 5, level: 1 };
+        let e = LeaderEntry {
+            user: 777_777_777,
+            xp: 5,
+            level: 1,
+        };
         assert!(!format!("{e:?}").contains("777777777"));
         let w = first_award(888_888_888, 777_777_777, 5, 1);
-        let text = format!("{w:?} {:?} {:?}", RemoveWrite { guild: 888_888_888, user: 777_777_777, expected_xp: 1, new_xp: 0 }, SettleWrite { guild: 888_888_888, user: 777_777_777, expected_level: 0, new_level: 1 });
-        assert!(!text.contains("777777777") && !text.contains("888888888"), "{text}");
+        let text = format!(
+            "{w:?} {:?} {:?}",
+            RemoveWrite {
+                guild: 888_888_888,
+                user: 777_777_777,
+                expected_xp: 1,
+                new_xp: 0
+            },
+            SettleWrite {
+                guild: 888_888_888,
+                user: 777_777_777,
+                expected_level: 0,
+                new_level: 1
+            }
+        );
+        assert!(
+            !text.contains("777777777") && !text.contains("888888888"),
+            "{text}"
+        );
     }
 
     #[test]
     fn the_reserved_path_rule_of_the_core_opener_applies() {
         let path = scratch("reserved");
         assert_eq!(
-            Repository::open(path.to_str().unwrap(), &[path.clone()]).unwrap_err(),
+            Repository::open(path.to_str().unwrap(), std::slice::from_ref(&path)).unwrap_err(),
             RepoError::Storage(StorageError::ReservedPath)
         );
     }

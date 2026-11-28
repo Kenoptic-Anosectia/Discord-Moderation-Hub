@@ -23,8 +23,13 @@
 //! message text. The message event has no content field at all.
 
 use super::config::LevelsSettings;
-use super::repository::{LeaderEntry, RepoError, Repository};
-use crate::privacy_scope::{ChannelFacts, Scope};
+use super::policy::{self, RewardRequest, XpState};
+use super::repository::{
+    AwardWrite, Expected, LeaderEntry, RemoveWrite, RepoError, Repository, SettleWrite,
+    MAX_PAGE_SIZE,
+};
+use crate::privacy_scope::{self, ChannelFacts, LogDecision, Scope};
+use crate::roles::eligibility::DenyReason;
 use crate::roles::grant::RoleOutcome;
 use crate::settings::Mode;
 use std::future::Future;
@@ -155,8 +160,13 @@ impl RoleStatus {
     /// The status of one outcome of the existing role grant executor
     /// ([`crate::roles::grant`]). A safeword denial is the one denial that is DEFERRED.
     pub fn from_outcome(outcome: RoleOutcome) -> RoleStatus {
-        let _ = outcome;
-        unimplemented!("scaffold")
+        match outcome {
+            RoleOutcome::Done => RoleStatus::Done,
+            RoleOutcome::NoOp => RoleStatus::NoOp,
+            RoleOutcome::Denied(DenyReason::SafewordRestricted) => RoleStatus::Deferred,
+            RoleOutcome::Denied(reason) => RoleStatus::Denied(reason.code()),
+            RoleOutcome::Failed(code) => RoleStatus::Failed(code.code()),
+        }
     }
 }
 
@@ -241,8 +251,7 @@ pub trait LevelUpPoster: Send + Sync {
 
 /// The fixed level-up text. It mentions the member and nobody else and holds no user text.
 pub fn level_up_text(user: u64, level: u32) -> String {
-    let _ = (user, level);
-    unimplemented!("scaffold")
+    format!("<@{user}> reached level {level}.")
 }
 
 /// One message event: that a member wrote in a channel, and nothing about what was written.
@@ -394,11 +403,46 @@ pub struct Runtime<'a> {
     pub alerts: &'a dyn StaffAlerter,
 }
 
+/// What one role call (grant or revoke) did, counted.
+#[derive(Debug, Clone, Copy, Default)]
+struct CallTally {
+    done: usize,
+    deferred: bool,
+    denied: usize,
+    failed: usize,
+}
+
+/// Match the answer of a role call to the roles that were asked for. A role the service did not
+/// answer for counts as failed: a service that forgets a role must not look like success.
+fn tally(requested: &[u64], answer: &[(u64, RoleStatus)]) -> CallTally {
+    let mut out = CallTally::default();
+    for role in requested {
+        let status = answer.iter().find(|(id, _)| id == role).map(|(_, s)| *s);
+        match status {
+            Some(RoleStatus::Done) => out.done += 1,
+            Some(RoleStatus::NoOp) => {}
+            Some(RoleStatus::Deferred) => out.deferred = true,
+            Some(RoleStatus::Denied(_)) => out.denied += 1,
+            Some(RoleStatus::Failed(_)) | None => out.failed += 1,
+        }
+    }
+    out
+}
+
 impl Runtime<'_> {
     /// The mode a call to `guild` runs in, or why it must not run.
+    ///
+    /// `Off` (or a refused configuration) is `Disabled`. A guild other than the home guild, or
+    /// no home guild at all (unset or zero), is `WrongGuild`: the feature fails closed.
     pub fn gate(&self, guild: u64) -> Result<Mode, RuntimeError> {
-        let _ = guild;
-        unimplemented!("scaffold")
+        let mode = self.settings.effective_mode();
+        if mode == Mode::Off {
+            return Err(RuntimeError::Disabled);
+        }
+        match self.settings.home_guild() {
+            Some(home) if home == guild => Ok(mode),
+            _ => Err(RuntimeError::WrongGuild),
+        }
     }
 
     /// The level the XP reaches under the configured curve.
@@ -406,24 +450,332 @@ impl Runtime<'_> {
         self.settings.curve.level_for_xp(xp)
     }
 
+    /// Run one store call under the lock. The closure is synchronous, so the lock is never
+    /// held across an await.
+    fn with_repo<T>(
+        &self,
+        f: impl FnOnce(&mut Repository) -> Result<T, RepoError>,
+    ) -> Result<T, RuntimeError> {
+        let mut guard = self
+            .repo
+            .lock()
+            .map_err(|_| RuntimeError::StoreUnavailable)?;
+        f(&mut guard).map_err(RuntimeError::from)
+    }
+
+    /// Alert staff about a store failure (stable code only) and pass the error on.
+    fn store_failed(&self, error: RuntimeError) -> RuntimeError {
+        if matches!(
+            error,
+            RuntimeError::CorruptState | RuntimeError::StoreUnavailable
+        ) {
+            self.alerts.alert(ALERT_STORE_FAILED);
+        }
+        error
+    }
+
     /// Count one message: at most one award, then the reward plan and the level-up post.
+    ///
+    /// Order: cheap gates first (mode, home guild, the privacy scope predicate), then the bot
+    /// lookup, then read the row, roll, run the policy and write the award as a
+    /// compare-and-swap. The side effects (roles, post) run only after the write landed, so a
+    /// message that lost a race never posts or grants twice.
     pub async fn on_message(&self, event: &MessageEvent) -> Result<Observation, RuntimeError> {
-        let _ = event;
-        unimplemented!("scaffold")
+        if self.settings.effective_mode() == Mode::Off {
+            return Ok(Observation::Disabled);
+        }
+        let Some(guild) = event.channel.guild_id else {
+            return Ok(Observation::Ignored(IgnoreCode::WrongGuild));
+        };
+        let mode = match self.gate(guild) {
+            Ok(mode) => mode,
+            Err(_) => return Ok(Observation::Ignored(IgnoreCode::WrongGuild)),
+        };
+        let user = event.user_id;
+        if user == 0 {
+            return Ok(Observation::Ignored(IgnoreCode::InvalidUser));
+        }
+        if matches!(
+            privacy_scope::may_log(self.scope, &event.channel),
+            LogDecision::Skip(_)
+        ) {
+            return Ok(Observation::Ignored(IgnoreCode::ExcludedChannel));
+        }
+        match self.members.is_bot(guild, user).await {
+            Ok(true) => return Ok(Observation::Ignored(IgnoreCode::Bot)),
+            Ok(false) => {}
+            Err(_) => return Err(RuntimeError::LookupFailed),
+        }
+
+        let now = self.clock.now();
+        for _ in 0..MAX_CAS_ATTEMPTS {
+            let row = self
+                .with_repo(|repo| repo.get(guild, user))
+                .map_err(|e| self.store_failed(e))?;
+            let state = XpState {
+                xp: row.map_or(0, |r| r.xp),
+                last_award_at: row.and_then(|r| r.last_award_at),
+            };
+            let roll = self.rng.next_u64();
+            let award = policy::award_message(
+                &state,
+                now,
+                roll,
+                &self.settings.award,
+                &self.settings.curve,
+            );
+            if award.new_xp == state.xp && award.last_award_at == state.last_award_at {
+                return Ok(Observation::Cooldown);
+            }
+            let write = AwardWrite {
+                guild,
+                user,
+                expected: row.map(|r| Expected {
+                    xp: r.xp,
+                    last_award_at: r.last_award_at,
+                }),
+                new_xp: award.new_xp,
+                new_last_award_at: award.last_award_at.unwrap_or(now),
+            };
+            let landed = self
+                .with_repo(|repo| repo.upsert_award(&write))
+                .map_err(|e| self.store_failed(e))?;
+            if !landed {
+                // Another writer got there first: read again and decide again.
+                continue;
+            }
+            let mut report = AwardReport {
+                gained: award.gained,
+                leveled_up: award.leveled_up,
+                rewards: RewardReport::default(),
+                posted: false,
+            };
+            if mode == Mode::Live {
+                let settled = row.map_or(0, |r| r.level);
+                let target = self.level_of(award.new_xp);
+                report.rewards = self.reconcile(guild, user, settled, target).await;
+                if let Some((_, new_level)) = award.leveled_up {
+                    report.posted = self.post_level_up(user, new_level).await;
+                }
+            }
+            return Ok(Observation::Awarded(report));
+        }
+        Err(RuntimeError::Contended)
+    }
+
+    /// Post the level-up message, if a channel is configured. A failure alerts staff and is not
+    /// retried: the message is a courtesy, the XP and the roles are the record.
+    async fn post_level_up(&self, user: u64, level: u32) -> bool {
+        let Some(channel_id) = self.settings.level_up_channel_id else {
+            return false;
+        };
+        let post = LevelUpPost {
+            channel_id,
+            user_id: user,
+            content: level_up_text(user, level),
+        };
+        match self.poster.post(&post).await {
+            Ok(()) => true,
+            Err(PostFailed) => {
+                self.alerts.alert(ALERT_POST_FAILED);
+                false
+            }
+        }
+    }
+
+    /// Apply the reward plan from the SETTLED level to `target`, and settle the level when
+    /// nothing is left owed.
+    ///
+    /// What is owed is derived from the stored levels, never from a remembered error: a
+    /// deferred (safeword), failed or never-attempted (shadow) reward leaves the settled level
+    /// behind, and the next call plans from there again. Grants run before revokes, and a
+    /// deferred grant holds the revokes back so a member is not left with no reward at all.
+    /// A protected role is skipped and reported; a refused role is reported and counts as
+    /// settled (it will not clear by itself).
+    async fn reconcile(&self, guild: u64, user: u64, settled: u32, target: u32) -> RewardReport {
+        if settled == target {
+            return RewardReport {
+                settled: true,
+                ..RewardReport::default()
+            };
+        }
+        let is_protected = |role_id: u64| self.roles.is_protected(role_id);
+        let plan = policy::reward_plan(&RewardRequest {
+            old_level: settled,
+            new_level: target,
+            rewards: &self.settings.rewards,
+            stack: self.settings.stack,
+            is_protected: &is_protected,
+        });
+        let mut report = RewardReport {
+            attempted: true,
+            skipped_protected: plan.skipped_protected.len(),
+            ..RewardReport::default()
+        };
+        if !plan.skipped_protected.is_empty() {
+            self.alerts.alert(ALERT_REWARD_PROTECTED);
+        }
+        let mut owed = false;
+        if !plan.grant.is_empty() || !plan.revoke.is_empty() {
+            match self.members.roles_held(guild, user).await {
+                Err(_) => {
+                    self.alerts.alert(ALERT_LOOKUP_FAILED);
+                    report.failed = plan.grant.len() + plan.revoke.len();
+                    return report;
+                }
+                Ok(held) => {
+                    if !plan.grant.is_empty() {
+                        let change = RoleChange {
+                            guild,
+                            user,
+                            roles: plan.grant.clone(),
+                            held: held.clone(),
+                        };
+                        let answer = self.roles.grant(change).await;
+                        let t = tally(&plan.grant, &answer);
+                        report.granted = t.done;
+                        report.failed += t.failed;
+                        report.denied += t.denied;
+                        report.deferred |= t.deferred;
+                        if t.failed > 0 {
+                            self.alerts.alert(ALERT_ROLE_GRANT_FAILED);
+                        }
+                        if t.denied > 0 {
+                            self.alerts.alert(ALERT_ROLE_DENIED);
+                        }
+                    }
+                    if !report.deferred && !plan.revoke.is_empty() {
+                        let change = RoleChange {
+                            guild,
+                            user,
+                            roles: plan.revoke.clone(),
+                            held,
+                        };
+                        let answer = self.roles.revoke(change).await;
+                        let t = tally(&plan.revoke, &answer);
+                        report.revoked = t.done;
+                        report.failed += t.failed;
+                        report.denied += t.denied;
+                        report.deferred |= t.deferred;
+                        if t.failed > 0 {
+                            self.alerts.alert(ALERT_ROLE_REVOKE_FAILED);
+                        }
+                        if t.denied > 0 {
+                            self.alerts.alert(ALERT_ROLE_DENIED);
+                        }
+                    }
+                    owed = report.deferred || report.failed > 0;
+                }
+            }
+        }
+        if owed {
+            return report;
+        }
+        let write = SettleWrite {
+            guild,
+            user,
+            expected_level: settled,
+            new_level: target,
+        };
+        match self.with_repo(|repo| repo.settle_level(&write)) {
+            Ok(landed) => report.settled = landed,
+            Err(e) => {
+                self.store_failed(e);
+            }
+        }
+        report
     }
 
     /// Lower a member's XP and re-plan the rewards (a level drop revokes through the plan).
     /// Who may call it is the caller's decision; this checks the guild and the mode only.
     pub async fn remove_xp(&self, request: &RemoveRequest) -> Result<RemovalReport, RuntimeError> {
-        let _ = request;
-        unimplemented!("scaffold")
+        let mode = self.gate(request.guild)?;
+        if request.amount == 0 {
+            return Err(RuntimeError::InvalidAmount);
+        }
+        let (guild, user) = (request.guild, request.user);
+        if user == 0 {
+            return Err(RuntimeError::NoSuchMember);
+        }
+        for _ in 0..MAX_CAS_ATTEMPTS {
+            let row = self
+                .with_repo(|repo| repo.get(guild, user))
+                .map_err(|e| self.store_failed(e))?
+                .ok_or(RuntimeError::NoSuchMember)?;
+            let new_xp = policy::apply_removal(row.xp, request.amount);
+            if new_xp != row.xp {
+                let write = RemoveWrite {
+                    guild,
+                    user,
+                    expected_xp: row.xp,
+                    new_xp,
+                };
+                let landed = self
+                    .with_repo(|repo| repo.remove_xp(&write))
+                    .map_err(|e| self.store_failed(e))?;
+                if !landed {
+                    continue;
+                }
+            }
+            let new_level = self.level_of(new_xp);
+            let rewards = if mode == Mode::Live {
+                self.reconcile(guild, user, row.level, new_level).await
+            } else {
+                RewardReport::default()
+            };
+            return Ok(RemovalReport {
+                removed: row.xp - new_xp,
+                new_level,
+                rewards,
+            });
+        }
+        Err(RuntimeError::Contended)
     }
 
     /// The present members of `guild` in rank order, at most `need` of them (and at most
     /// [`MAX_RANKING_SCAN`] table rows read). A member who left is skipped, the row is kept.
     pub async fn ranking(&self, guild: u64, need: usize) -> Result<Ranking, RuntimeError> {
-        let _ = (guild, need);
-        unimplemented!("scaffold")
+        self.gate(guild)?;
+        let mut entries: Vec<LeaderEntry> = Vec::new();
+        let mut scanned = 0usize;
+        let mut page = 0u32;
+        loop {
+            if entries.len() >= need || scanned >= MAX_RANKING_SCAN {
+                return Ok(Ranking {
+                    entries,
+                    complete: false,
+                });
+            }
+            let batch = self.with_repo(|repo| repo.leaderboard(guild, page, MAX_PAGE_SIZE))?;
+            let batch_len = batch.len();
+            for entry in batch {
+                if scanned >= MAX_RANKING_SCAN {
+                    return Ok(Ranking {
+                        entries,
+                        complete: false,
+                    });
+                }
+                scanned += 1;
+                match self.members.is_member(guild, entry.user).await {
+                    Ok(true) => entries.push(entry),
+                    Ok(false) => {}
+                    Err(_) => return Err(RuntimeError::LookupFailed),
+                }
+                if entries.len() >= need {
+                    return Ok(Ranking {
+                        entries,
+                        complete: false,
+                    });
+                }
+            }
+            if batch_len < MAX_PAGE_SIZE as usize {
+                return Ok(Ranking {
+                    entries,
+                    complete: true,
+                });
+            }
+            page += 1;
+        }
     }
 }
 
@@ -473,7 +825,12 @@ pub(crate) mod fakes {
             f(&mut self.0.lock().unwrap())
         }
         pub fn held(&self, user: u64) -> Vec<u64> {
-            self.with(|w| w.roles.get(&user).map(|s| s.iter().copied().collect()).unwrap_or_default())
+            self.with(|w| {
+                w.roles
+                    .get(&user)
+                    .map(|s| s.iter().copied().collect())
+                    .unwrap_or_default()
+            })
         }
         pub fn calls(&self) -> usize {
             self.with(|w| w.grant_calls.len() + w.revoke_calls.len() + w.lookups)
@@ -485,7 +842,14 @@ pub(crate) mod fakes {
             Box::pin(async move {
                 let (y, r) = self.with(|w| {
                     w.lookups += 1;
-                    (w.yield_lookups, if w.fail_lookup { Err(LookupCode::Unavailable) } else { Ok(w.bots.contains(&user)) })
+                    (
+                        w.yield_lookups,
+                        if w.fail_lookup {
+                            Err(LookupCode::Unavailable)
+                        } else {
+                            Ok(w.bots.contains(&user))
+                        },
+                    )
                 });
                 if y {
                     tokio::task::yield_now().await;
@@ -497,18 +861,29 @@ pub(crate) mod fakes {
             Box::pin(async move {
                 self.with(|w| {
                     w.lookups += 1;
-                    if w.fail_lookup { Err(LookupCode::Unavailable) } else { Ok(!w.gone.contains(&user)) }
+                    if w.fail_lookup {
+                        Err(LookupCode::Unavailable)
+                    } else {
+                        Ok(!w.gone.contains(&user))
+                    }
                 })
             })
         }
-        fn roles_held(&self, _guild: u64, user: u64) -> BoxFuture<'_, Result<Vec<u64>, LookupCode>> {
+        fn roles_held(
+            &self,
+            _guild: u64,
+            user: u64,
+        ) -> BoxFuture<'_, Result<Vec<u64>, LookupCode>> {
             Box::pin(async move {
                 self.with(|w| {
                     w.lookups += 1;
                     if w.fail_roles_lookup {
                         Err(LookupCode::Unavailable)
                     } else {
-                        Ok(w.roles.get(&user).map(|s| s.iter().copied().collect()).unwrap_or_default())
+                        Ok(w.roles
+                            .get(&user)
+                            .map(|s| s.iter().copied().collect())
+                            .unwrap_or_default())
                     }
                 })
             })
@@ -647,7 +1022,11 @@ pub(crate) mod fakes {
             rewards: vec![(1, R1), (2, R2), (3, R3)],
             stack: true,
             level_up_channel_id: Some(UP_CHANNEL),
-            award: AwardSettings { min: 10, max: 10, cooldown_secs: 60 },
+            award: AwardSettings {
+                min: 10,
+                max: 10,
+                cooldown_secs: 60,
+            },
             curve: LevelCurve { a: 0, b: 0, c: 10 },
             guild_id: Some(HOME),
             invalid_keys: Vec::new(),
@@ -666,7 +1045,10 @@ pub(crate) mod fakes {
     }
 
     pub fn event(user: u64) -> MessageEvent {
-        MessageEvent { channel: facts(HOME, CHANNEL), user_id: user }
+        MessageEvent {
+            channel: facts(HOME, CHANNEL),
+            user_id: user,
+        }
     }
 
     impl Env {
@@ -758,8 +1140,16 @@ mod tests {
         assert_eq!(first.gained, 10);
         assert_eq!(env.row(U1).unwrap().xp, 10);
         env.advance(59);
-        assert_eq!(env.msg(U1).await, Ok(Observation::Cooldown), "59s is inside the 60s cooldown");
-        assert_eq!(env.row(U1).unwrap().xp, 10, "a cooled-down message writes nothing");
+        assert_eq!(
+            env.msg(U1).await,
+            Ok(Observation::Cooldown),
+            "59s is inside the 60s cooldown"
+        );
+        assert_eq!(
+            env.row(U1).unwrap().xp,
+            10,
+            "a cooled-down message writes nothing"
+        );
         env.advance(1);
         awarded(env.msg(U1).await);
         let row = env.row(U1).unwrap();
@@ -790,7 +1180,11 @@ mod tests {
         awarded(env.msg(U1).await);
         env.advance(-500);
         assert_eq!(env.msg(U1).await, Ok(Observation::Cooldown));
-        assert_eq!(env.row(U1).unwrap().last_award_at, Some(1_000_000), "the stamp never moves back");
+        assert_eq!(
+            env.row(U1).unwrap().last_award_at,
+            Some(1_000_000),
+            "the stamp never moves back"
+        );
     }
 
     #[tokio::test]
@@ -813,11 +1207,20 @@ mod tests {
     #[tokio::test]
     async fn another_guild_or_a_dm_reads_and_writes_nothing() {
         let env = Env::new(Mode::Live);
-        let other = MessageEvent { channel: facts(OTHER_GUILD, CHANNEL), user_id: U1 };
-        assert_eq!(env.rt().on_message(&other).await, Ok(Observation::Ignored(IgnoreCode::WrongGuild)));
+        let other = MessageEvent {
+            channel: facts(OTHER_GUILD, CHANNEL),
+            user_id: U1,
+        };
+        assert_eq!(
+            env.rt().on_message(&other).await,
+            Ok(Observation::Ignored(IgnoreCode::WrongGuild))
+        );
         let mut dm = event(U1);
         dm.channel.guild_id = None;
-        assert_eq!(env.rt().on_message(&dm).await, Ok(Observation::Ignored(IgnoreCode::WrongGuild)));
+        assert_eq!(
+            env.rt().on_message(&dm).await,
+            Ok(Observation::Ignored(IgnoreCode::WrongGuild))
+        );
         assert_eq!(env.world.calls(), 0, "not even a lookup");
         assert_eq!(env.repo.lock().unwrap().get(OTHER_GUILD, U1).unwrap(), None);
         assert_eq!(env.row(U1), None);
@@ -829,7 +1232,10 @@ mod tests {
         for home in [None, Some(0)] {
             let mut env = Env::new(Mode::Live);
             env.settings.guild_id = home;
-            assert_eq!(env.msg(U1).await, Ok(Observation::Ignored(IgnoreCode::WrongGuild)));
+            assert_eq!(
+                env.msg(U1).await,
+                Ok(Observation::Ignored(IgnoreCode::WrongGuild))
+            );
             assert_eq!(env.rt().gate(HOME), Err(RuntimeError::WrongGuild));
             assert_eq!(env.rt().gate(0), Err(RuntimeError::WrongGuild));
             assert_eq!(env.row(U1), None);
@@ -843,7 +1249,10 @@ mod tests {
         env.world.with(|w| w.bots.insert(U1));
         assert_eq!(env.msg(U1).await, Ok(Observation::Ignored(IgnoreCode::Bot)));
         assert_eq!(env.row(U1), None);
-        assert_eq!(env.msg(0).await, Ok(Observation::Ignored(IgnoreCode::InvalidUser)));
+        assert_eq!(
+            env.msg(0).await,
+            Ok(Observation::Ignored(IgnoreCode::InvalidUser))
+        );
     }
 
     #[tokio::test]
@@ -858,18 +1267,27 @@ mod tests {
     async fn excluded_channels_and_categories_are_ignored_through_the_privacy_predicate() {
         let mut env = Env::new(Mode::Live);
         env.scope = Scope::new(vec![CHANNEL], vec![4_000_001], vec![]);
-        assert_eq!(env.msg(U1).await, Ok(Observation::Ignored(IgnoreCode::ExcludedChannel)));
+        assert_eq!(
+            env.msg(U1).await,
+            Ok(Observation::Ignored(IgnoreCode::ExcludedChannel))
+        );
         // A channel inside an excluded category (a ticket category, say).
         let mut inside = event(U1);
         inside.channel.channel_id = Some(CHANNEL + 5);
         inside.channel.parent_id = ParentResolution::Id(4_000_001);
         inside.channel.category_id = ParentResolution::Id(4_000_001);
-        assert_eq!(env.rt().on_message(&inside).await, Ok(Observation::Ignored(IgnoreCode::ExcludedChannel)));
+        assert_eq!(
+            env.rt().on_message(&inside).await,
+            Ok(Observation::Ignored(IgnoreCode::ExcludedChannel))
+        );
         // A channel whose category cannot be resolved fails closed while exclusions are set.
         let mut unknown = event(U1);
         unknown.channel.channel_id = Some(CHANNEL + 6);
         unknown.channel.category_id = ParentResolution::Unknown;
-        assert_eq!(env.rt().on_message(&unknown).await, Ok(Observation::Ignored(IgnoreCode::ExcludedChannel)));
+        assert_eq!(
+            env.rt().on_message(&unknown).await,
+            Ok(Observation::Ignored(IgnoreCode::ExcludedChannel))
+        );
         // An ordinary channel still counts.
         let mut fine = event(U1);
         fine.channel.channel_id = Some(CHANNEL + 7);
@@ -881,7 +1299,10 @@ mod tests {
     async fn the_event_type_has_no_content_and_debug_hides_the_ids() {
         let e = event(SENTINEL_USER);
         let text = format!("{e:?}");
-        assert!(!text.contains(&SENTINEL_USER.to_string()) && !text.contains(&HOME.to_string()), "{text}");
+        assert!(
+            !text.contains(&SENTINEL_USER.to_string()) && !text.contains(&HOME.to_string()),
+            "{text}"
+        );
     }
 
     // ---- shadow --------------------------------------------------------------------------
@@ -896,8 +1317,14 @@ mod tests {
             env.advance(60);
         }
         assert_eq!(env.row(U1).unwrap().xp, 40, "the XP accumulates");
-        assert_eq!(env.row(U1).unwrap().level, 0, "no level is settled in shadow");
-        assert!(env.world.with(|w| w.grant_calls.is_empty() && w.revoke_calls.is_empty()));
+        assert_eq!(
+            env.row(U1).unwrap().level,
+            0,
+            "no level is settled in shadow"
+        );
+        assert!(env
+            .world
+            .with(|w| w.grant_calls.is_empty() && w.revoke_calls.is_empty()));
         assert!(env.world.held(U1).is_empty());
         assert!(env.posts().is_empty());
         assert!(env.alerts.all().is_empty());
@@ -913,7 +1340,11 @@ mod tests {
         env.settings.mode = Mode::Live;
         let report = awarded(env.msg(U1).await);
         assert_eq!(report.leveled_up, Some((2, 3)));
-        assert_eq!(env.world.held(U1), vec![R1, R2, R3], "everything earned so far, on the live award");
+        assert_eq!(
+            env.world.held(U1),
+            vec![R1, R2, R3],
+            "everything earned so far, on the live award"
+        );
         assert_eq!(env.row(U1).unwrap().level, 3);
     }
 
@@ -931,7 +1362,10 @@ mod tests {
         awarded(env.msg(U1).await);
         assert_eq!(env.world.held(U1), vec![R1, R2]);
         assert_eq!(env.row(U1).unwrap().level, 2);
-        assert_eq!(env.world.with(|w| w.grant_calls.clone()), vec![(U1, vec![R1]), (U1, vec![R2])]);
+        assert_eq!(
+            env.world.with(|w| w.grant_calls.clone()),
+            vec![(U1, vec![R1]), (U1, vec![R2])]
+        );
     }
 
     #[tokio::test]
@@ -943,7 +1377,10 @@ mod tests {
         let r = awarded(env.msg(U1).await);
         assert_eq!((r.rewards.granted, r.rewards.revoked), (1, 1));
         assert_eq!(env.world.held(U1), vec![R2], "R1 was swapped for R2");
-        assert_eq!(env.world.with(|w| w.revoke_calls.clone()), vec![(U1, vec![R1])]);
+        assert_eq!(
+            env.world.with(|w| w.revoke_calls.clone()),
+            vec![(U1, vec![R1])]
+        );
     }
 
     #[tokio::test]
@@ -953,17 +1390,33 @@ mod tests {
         let r = awarded(env.msg(U1).await);
         assert_eq!(r.rewards.skipped_protected, 1);
         assert_eq!(r.rewards.granted, 0);
-        assert!(r.rewards.settled, "a protected role is a permanent skip, not a retry");
-        assert!(env.world.with(|w| w.grant_calls.is_empty()), "the role service was never asked");
+        assert!(
+            r.rewards.settled,
+            "a protected role is a permanent skip, not a retry"
+        );
+        assert!(
+            env.world.with(|w| w.grant_calls.is_empty()),
+            "the role service was never asked"
+        );
         assert!(env.world.held(U1).is_empty());
         assert_eq!(env.alerts.all(), vec![ALERT_REWARD_PROTECTED]);
         // It is also never revoked: drop below the level that granted it.
         env.advance(60);
         awarded(env.msg(U1).await);
         assert_eq!(env.world.held(U1), vec![R2]);
-        let removal = env.rt().remove_xp(&RemoveRequest { guild: HOME, user: U1, amount: 1_000 }).await.unwrap();
+        let removal = env
+            .rt()
+            .remove_xp(&RemoveRequest {
+                guild: HOME,
+                user: U1,
+                amount: 1_000,
+            })
+            .await
+            .unwrap();
         assert_eq!(removal.new_level, 0);
-        assert!(env.world.with(|w| w.revoke_calls.iter().all(|(_, roles)| !roles.contains(&R1))));
+        assert!(env
+            .world
+            .with(|w| w.revoke_calls.iter().all(|(_, roles)| !roles.contains(&R1))));
     }
 
     #[tokio::test]
@@ -1016,7 +1469,10 @@ mod tests {
         assert_eq!(env.row(U1).unwrap().xp, 10, "the XP still counts");
         assert_eq!(env.row(U1).unwrap().level, 0, "the level stays unsettled");
         assert!(env.world.held(U1).is_empty());
-        assert!(env.alerts.all().is_empty(), "a deferral is expected, not an alert");
+        assert!(
+            env.alerts.all().is_empty(),
+            "a deferral is expected, not an alert"
+        );
         env.advance(60);
         let r = awarded(env.msg(U1).await);
         assert!(r.rewards.deferred);
@@ -1039,7 +1495,11 @@ mod tests {
         env.world.with(|w| w.restricted.insert(U1));
         env.advance(60);
         awarded(env.msg(U1).await);
-        assert_eq!(env.world.held(U1), vec![R1], "the member is not left with no reward at all");
+        assert_eq!(
+            env.world.held(U1),
+            vec![R1],
+            "the member is not left with no reward at all"
+        );
         env.world.with(|w| w.restricted.remove(&U1));
         env.advance(60);
         awarded(env.msg(U1).await);
@@ -1079,7 +1539,15 @@ mod tests {
         env.advance(60);
         awarded(env.msg(U1).await);
         env.world.with(|w| w.fail_roles = true);
-        let r = env.rt().remove_xp(&RemoveRequest { guild: HOME, user: U1, amount: 1_000 }).await.unwrap();
+        let r = env
+            .rt()
+            .remove_xp(&RemoveRequest {
+                guild: HOME,
+                user: U1,
+                amount: 1_000,
+            })
+            .await
+            .unwrap();
         assert_eq!((r.rewards.failed, r.rewards.settled), (2, false));
         assert_eq!(env.alerts.all(), vec![ALERT_ROLE_REVOKE_FAILED]);
     }
@@ -1102,7 +1570,11 @@ mod tests {
         assert_eq!(env.alerts.all(), vec![ALERT_ROLE_DENIED]);
         env.advance(60);
         awarded(env.msg(U1).await);
-        assert_eq!(env.alerts.all().len(), 2, "one alert per refused plan, not a retry storm");
+        assert_eq!(
+            env.alerts.all().len(),
+            2,
+            "one alert per refused plan, not a retry storm"
+        );
     }
 
     #[tokio::test]
@@ -1122,8 +1594,14 @@ mod tests {
 
     #[test]
     fn role_statuses_map_from_the_executors_outcomes() {
-        assert_eq!(RoleStatus::from_outcome(RoleOutcome::Done), RoleStatus::Done);
-        assert_eq!(RoleStatus::from_outcome(RoleOutcome::NoOp), RoleStatus::NoOp);
+        assert_eq!(
+            RoleStatus::from_outcome(RoleOutcome::Done),
+            RoleStatus::Done
+        );
+        assert_eq!(
+            RoleStatus::from_outcome(RoleOutcome::NoOp),
+            RoleStatus::NoOp
+        );
         assert_eq!(
             RoleStatus::from_outcome(RoleOutcome::Denied(DenyReason::SafewordRestricted)),
             RoleStatus::Deferred
@@ -1148,20 +1626,39 @@ mod tests {
             env.advance(60);
         }
         assert_eq!(env.world.held(U1), vec![R1, R2, R3]);
-        let r = env.rt().remove_xp(&RemoveRequest { guild: HOME, user: U1, amount: 15 }).await.unwrap();
+        let r = env
+            .rt()
+            .remove_xp(&RemoveRequest {
+                guild: HOME,
+                user: U1,
+                amount: 15,
+            })
+            .await
+            .unwrap();
         assert_eq!((r.removed, r.new_level), (15, 1));
         assert_eq!(r.rewards.revoked, 2);
         assert_eq!(env.world.held(U1), vec![R1]);
         let row = env.row(U1).unwrap();
         assert_eq!((row.xp, row.level), (15, 1));
-        assert_eq!(env.world.with(|w| w.revoke_calls.clone()), vec![(U1, vec![R2, R3])]);
+        assert_eq!(
+            env.world.with(|w| w.revoke_calls.clone()),
+            vec![(U1, vec![R2, R3])]
+        );
     }
 
     #[tokio::test]
     async fn a_removal_saturates_at_zero_and_keeps_the_row() {
         let env = Env::new(Mode::Live);
         awarded(env.msg(U1).await);
-        let r = env.rt().remove_xp(&RemoveRequest { guild: HOME, user: U1, amount: u64::MAX }).await.unwrap();
+        let r = env
+            .rt()
+            .remove_xp(&RemoveRequest {
+                guild: HOME,
+                user: U1,
+                amount: u64::MAX,
+            })
+            .await
+            .unwrap();
         assert_eq!((r.removed, r.new_level), (10, 0));
         assert_eq!(env.row(U1).unwrap().xp, 0);
         assert!(env.world.held(U1).is_empty());
@@ -1173,15 +1670,30 @@ mod tests {
         awarded(env.msg(U1).await);
         let rt = env.rt();
         assert_eq!(
-            rt.remove_xp(&RemoveRequest { guild: HOME, user: U1, amount: 0 }).await,
+            rt.remove_xp(&RemoveRequest {
+                guild: HOME,
+                user: U1,
+                amount: 0
+            })
+            .await,
             Err(RuntimeError::InvalidAmount)
         );
         assert_eq!(
-            rt.remove_xp(&RemoveRequest { guild: HOME, user: U2, amount: 5 }).await,
+            rt.remove_xp(&RemoveRequest {
+                guild: HOME,
+                user: U2,
+                amount: 5
+            })
+            .await,
             Err(RuntimeError::NoSuchMember)
         );
         assert_eq!(
-            rt.remove_xp(&RemoveRequest { guild: OTHER_GUILD, user: U1, amount: 5 }).await,
+            rt.remove_xp(&RemoveRequest {
+                guild: OTHER_GUILD,
+                user: U1,
+                amount: 5
+            })
+            .await,
             Err(RuntimeError::WrongGuild)
         );
         assert_eq!(env.row(U1).unwrap().xp, 10);
@@ -1191,13 +1703,29 @@ mod tests {
     async fn a_removal_in_shadow_lowers_xp_and_writes_no_role() {
         let env = Env::new(Mode::Shadow);
         awarded(env.msg(U1).await);
-        let r = env.rt().remove_xp(&RemoveRequest { guild: HOME, user: U1, amount: 4 }).await.unwrap();
+        let r = env
+            .rt()
+            .remove_xp(&RemoveRequest {
+                guild: HOME,
+                user: U1,
+                amount: 4,
+            })
+            .await
+            .unwrap();
         assert_eq!((r.removed, r.rewards), (4, RewardReport::default()));
         assert_eq!(env.row(U1).unwrap().xp, 6);
-        assert!(env.world.with(|w| w.grant_calls.is_empty() && w.revoke_calls.is_empty()));
+        assert!(env
+            .world
+            .with(|w| w.grant_calls.is_empty() && w.revoke_calls.is_empty()));
         let off = Env::new(Mode::Off);
         assert_eq!(
-            off.rt().remove_xp(&RemoveRequest { guild: HOME, user: U1, amount: 4 }).await,
+            off.rt()
+                .remove_xp(&RemoveRequest {
+                    guild: HOME,
+                    user: U1,
+                    amount: 4
+                })
+                .await,
             Err(RuntimeError::Disabled)
         );
     }
@@ -1218,11 +1746,25 @@ mod tests {
                 return;
             }
             let mut rival = Repository::open(&rival_path, &[]).unwrap();
-            let w = AwardWrite { guild: HOME, user: U1, expected: None, new_xp: 10, new_last_award_at: 1_000_000 };
+            let w = AwardWrite {
+                guild: HOME,
+                user: U1,
+                expected: None,
+                new_xp: 10,
+                new_last_award_at: 1_000_000,
+            };
             assert!(rival.upsert_award(&w).unwrap());
         }));
-        assert_eq!(env.msg(U1).await, Ok(Observation::Cooldown), "the retry sees the rival's award");
-        assert_eq!(env.row(U1).unwrap().xp, 10, "exactly one award, the rival's");
+        assert_eq!(
+            env.msg(U1).await,
+            Ok(Observation::Cooldown),
+            "the retry sees the rival's award"
+        );
+        assert_eq!(
+            env.row(U1).unwrap().xp,
+            10,
+            "exactly one award, the rival's"
+        );
         assert!(fired.load(Ordering::SeqCst));
     }
 
@@ -1239,11 +1781,21 @@ mod tests {
                 return;
             }
             let mut rival = Repository::open(&p, &[]).unwrap();
-            let w = AwardWrite { guild: HOME, user: U1, expected: None, new_xp: 10, new_last_award_at: 1_000_000 };
+            let w = AwardWrite {
+                guild: HOME,
+                user: U1,
+                expected: None,
+                new_xp: 10,
+                new_last_award_at: 1_000_000,
+            };
             assert!(rival.upsert_award(&w).unwrap());
         }));
         awarded(env.msg(U1).await);
-        assert_eq!(env.row(U1).unwrap().xp, 20, "the rival's 10 and ours: no lost update");
+        assert_eq!(
+            env.row(U1).unwrap().xp,
+            20,
+            "the rival's 10 and ours: no lost update"
+        );
     }
 
     #[tokio::test]
@@ -1257,8 +1809,21 @@ mod tests {
         *env.rng.hook.lock().unwrap() = Some(Box::new(move || {
             let i = n2.fetch_add(1, Ordering::SeqCst);
             let mut rival = Repository::open(&p, &[]).unwrap();
-            let expected = if i == 0 { None } else { Some(Expected { xp: i * 10, last_award_at: Some(1_000_000) }) };
-            let w = AwardWrite { guild: HOME, user: U1, expected, new_xp: (i + 1) * 10, new_last_award_at: 1_000_000 };
+            let expected = if i == 0 {
+                None
+            } else {
+                Some(Expected {
+                    xp: i * 10,
+                    last_award_at: Some(1_000_000),
+                })
+            };
+            let w = AwardWrite {
+                guild: HOME,
+                user: U1,
+                expected,
+                new_xp: (i + 1) * 10,
+                new_last_award_at: 1_000_000,
+            };
             assert!(rival.upsert_award(&w).unwrap());
         }));
         assert_eq!(env.msg(U1).await, Err(RuntimeError::Contended));
@@ -1269,7 +1834,10 @@ mod tests {
     async fn simultaneous_messages_award_once() {
         for round in 0..20 {
             let path = scratch(&format!("concurrent-{round}"));
-            let env = Arc::new(Env::with_repo(Repository::open(path.to_str().unwrap(), &[]).unwrap(), Mode::Live));
+            let env = Arc::new(Env::with_repo(
+                Repository::open(path.to_str().unwrap(), &[]).unwrap(),
+                Mode::Live,
+            ));
             env.world.with(|w| w.yield_lookups = true);
             let mut tasks = Vec::new();
             for _ in 0..8 {
@@ -1296,12 +1864,34 @@ mod tests {
         let env = Env::new(Mode::Live);
         {
             let mut repo = env.repo.lock().unwrap();
-            let w = AwardWrite { guild: OTHER_GUILD, user: U1, expected: None, new_xp: 500, new_last_award_at: 1 };
+            let w = AwardWrite {
+                guild: OTHER_GUILD,
+                user: U1,
+                expected: None,
+                new_xp: 500,
+                new_last_award_at: 1,
+            };
             assert!(repo.upsert_award(&w).unwrap());
         }
         awarded(env.msg(U1).await);
-        env.rt().remove_xp(&RemoveRequest { guild: HOME, user: U1, amount: 5 }).await.unwrap();
-        assert_eq!(env.repo.lock().unwrap().get(OTHER_GUILD, U1).unwrap().unwrap().xp, 500);
+        env.rt()
+            .remove_xp(&RemoveRequest {
+                guild: HOME,
+                user: U1,
+                amount: 5,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            env.repo
+                .lock()
+                .unwrap()
+                .get(OTHER_GUILD, U1)
+                .unwrap()
+                .unwrap()
+                .xp,
+            500
+        );
         assert_eq!(env.row(U1).unwrap().xp, 5);
     }
 
@@ -1322,10 +1912,19 @@ mod tests {
         assert_eq!(env.alerts.all(), vec![ALERT_STORE_FAILED]);
         assert_eq!(RuntimeError::CorruptState.code(), "corrupt_state");
         assert_eq!(
-            env.rt().remove_xp(&RemoveRequest { guild: HOME, user: U1, amount: 5 }).await,
+            env.rt()
+                .remove_xp(&RemoveRequest {
+                    guild: HOME,
+                    user: U1,
+                    amount: 5
+                })
+                .await,
             Err(RuntimeError::CorruptState)
         );
-        assert_eq!(env.rt().ranking(HOME, 10).await, Err(RuntimeError::CorruptState));
+        assert_eq!(
+            env.rt().ranking(HOME, 10).await,
+            Err(RuntimeError::CorruptState)
+        );
         // A different member is unaffected.
         awarded(env.msg(U2).await);
     }
@@ -1345,8 +1944,14 @@ mod tests {
         ];
         let codes: std::collections::HashSet<_> = all.iter().map(|e| e.code()).collect();
         assert_eq!(codes.len(), all.len());
-        assert_eq!(RuntimeError::from(RepoError::CorruptRow), RuntimeError::CorruptState);
-        assert_eq!(RuntimeError::from(RepoError::InvalidInput), RuntimeError::InvalidInput);
+        assert_eq!(
+            RuntimeError::from(RepoError::CorruptRow),
+            RuntimeError::CorruptState
+        );
+        assert_eq!(
+            RuntimeError::from(RepoError::InvalidInput),
+            RuntimeError::InvalidInput
+        );
         assert_eq!(
             RuntimeError::from(RepoError::Storage(crate::storage::StorageError::Sqlite)),
             RuntimeError::StoreUnavailable
@@ -1358,7 +1963,10 @@ mod tests {
         let mut env = Env::new(Mode::Live);
         env.settings.guild_id = Some(SENTINEL_GUILD);
         let mut seen = String::new();
-        let ev = MessageEvent { channel: facts(SENTINEL_GUILD, CHANNEL), user_id: SENTINEL_USER };
+        let ev = MessageEvent {
+            channel: facts(SENTINEL_GUILD, CHANNEL),
+            user_id: SENTINEL_USER,
+        };
         // A normal award, a cooldown, failed writes, a refused role, a failed post, a corrupt row.
         seen += &format!("{:?}", env.rt().on_message(&ev).await);
         seen += &format!("{:?}", env.rt().on_message(&ev).await);
@@ -1374,7 +1982,11 @@ mod tests {
         env.poster.fail.store(true, Ordering::SeqCst);
         env.advance(60);
         seen += &format!("{:?}", env.rt().on_message(&ev).await);
-        let removal = RemoveRequest { guild: SENTINEL_GUILD, user: SENTINEL_USER, amount: 3 };
+        let removal = RemoveRequest {
+            guild: SENTINEL_GUILD,
+            user: SENTINEL_USER,
+            amount: 3,
+        };
         seen += &format!("{removal:?} {:?}", env.rt().remove_xp(&removal).await);
         env.world.with(|w| w.fail_lookup = true);
         env.advance(60);
@@ -1395,12 +2007,20 @@ mod tests {
         seen += &format!("{:?}", env.posts());
         seen += &format!(
             "{:?}",
-            RoleChange { guild: SENTINEL_GUILD, user: SENTINEL_USER, roles: vec![R1], held: vec![] }
+            RoleChange {
+                guild: SENTINEL_GUILD,
+                user: SENTINEL_USER,
+                roles: vec![R1],
+                held: vec![]
+            }
         );
         for needle in [SENTINEL_USER.to_string(), SENTINEL_GUILD.to_string()] {
             assert!(!seen.contains(&needle), "{needle} leaked into: {seen}");
         }
-        assert!(!env.alerts.all().is_empty(), "the scenario must really have raised alerts");
+        assert!(
+            !env.alerts.all().is_empty(),
+            "the scenario must really have raised alerts"
+        );
     }
 
     // ---- ranking -------------------------------------------------------------------------
@@ -1408,7 +2028,13 @@ mod tests {
     async fn fill(env: &Env, users: &[(u64, u64)]) {
         let mut repo = env.repo.lock().unwrap();
         for (user, xp) in users {
-            let w = AwardWrite { guild: HOME, user: *user, expected: None, new_xp: *xp, new_last_award_at: 1 };
+            let w = AwardWrite {
+                guild: HOME,
+                user: *user,
+                expected: None,
+                new_xp: *xp,
+                new_last_award_at: 1,
+            };
             assert!(repo.upsert_award(&w).unwrap());
         }
     }
@@ -1422,8 +2048,14 @@ mod tests {
         });
         let r = env.rt().ranking(HOME, 10).await.unwrap();
         assert!(r.complete);
-        assert_eq!(r.entries.iter().map(|e| e.user).collect::<Vec<_>>(), vec![11, 13, 14]);
-        assert_eq!(env.repo.lock().unwrap().get(HOME, 12).unwrap().unwrap().xp, 400);
+        assert_eq!(
+            r.entries.iter().map(|e| e.user).collect::<Vec<_>>(),
+            vec![11, 13, 14]
+        );
+        assert_eq!(
+            env.repo.lock().unwrap().get(HOME, 12).unwrap().unwrap().xp,
+            400
+        );
         // Coming back restores the rank with the XP intact.
         env.world.with(|w| w.gone.clear());
         assert_eq!(env.rt().ranking(HOME, 10).await.unwrap().entries.len(), 4);
@@ -1449,7 +2081,13 @@ mod tests {
             let tx_users = MAX_RANKING_SCAN as u64 + 50;
             repo.connection().execute_batch("BEGIN").unwrap();
             for u in 1..=tx_users {
-                let w = AwardWrite { guild: HOME, user: u + 1_000, expected: None, new_xp: u, new_last_award_at: 1 };
+                let w = AwardWrite {
+                    guild: HOME,
+                    user: u + 1_000,
+                    expected: None,
+                    new_xp: u,
+                    new_last_award_at: 1,
+                };
                 assert!(repo.upsert_award(&w).unwrap());
             }
             repo.connection().execute_batch("COMMIT").unwrap();
@@ -1463,11 +2101,20 @@ mod tests {
     async fn the_ranking_obeys_the_guild_gate_and_fails_closed_on_a_lookup_error() {
         let env = Env::new(Mode::Live);
         fill(&env, &[(11, 5)]).await;
-        assert_eq!(env.rt().ranking(OTHER_GUILD, 10).await, Err(RuntimeError::WrongGuild));
+        assert_eq!(
+            env.rt().ranking(OTHER_GUILD, 10).await,
+            Err(RuntimeError::WrongGuild)
+        );
         assert_eq!(env.world.calls(), 0);
         env.world.with(|w| w.fail_lookup = true);
-        assert_eq!(env.rt().ranking(HOME, 10).await, Err(RuntimeError::LookupFailed));
-        assert_eq!(Env::new(Mode::Off).rt().ranking(HOME, 10).await, Err(RuntimeError::Disabled));
+        assert_eq!(
+            env.rt().ranking(HOME, 10).await,
+            Err(RuntimeError::LookupFailed)
+        );
+        assert_eq!(
+            Env::new(Mode::Off).rt().ranking(HOME, 10).await,
+            Err(RuntimeError::Disabled)
+        );
     }
 
     // ---- the seeded model sweep ----------------------------------------------------------
@@ -1476,7 +2123,10 @@ mod tests {
 
     impl Lcg {
         fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             self.0 >> 33
         }
         fn below(&mut self, n: u64) -> u64 {
@@ -1496,7 +2146,12 @@ mod tests {
         (xp / 10) as u32 // the sweep's curve: 10 XP per level
     }
 
-    fn model_desired(rewards: &[(u32, u64)], level: u32, stack: bool, protected: &[u64]) -> std::collections::BTreeSet<u64> {
+    fn model_desired(
+        rewards: &[(u32, u64)],
+        level: u32,
+        stack: bool,
+        protected: &[u64],
+    ) -> std::collections::BTreeSet<u64> {
         let mut out = std::collections::BTreeSet::new();
         if stack {
             for (l, r) in rewards {
@@ -1578,9 +2233,11 @@ mod tests {
             env.settings.award.min = 3;
             env.settings.award.max = 14;
             env.settings.award.cooldown_secs = 30;
-            env.world.with(|w| w.protected = protected.iter().copied().collect());
+            env.world
+                .with(|w| w.protected = protected.iter().copied().collect());
             let users = [31u64, 32, 33];
-            let mut model: std::collections::HashMap<u64, ModelMember> = users.iter().map(|u| (*u, ModelMember::default())).collect();
+            let mut model: std::collections::HashMap<u64, ModelMember> =
+                users.iter().map(|u| (*u, ModelMember::default())).collect();
             let mut restricted = std::collections::HashSet::new();
             let mut failing = false;
             let mut now = 1_000_000i64;
@@ -1592,7 +2249,8 @@ mod tests {
                         if !restricted.remove(&user) {
                             restricted.insert(user);
                         }
-                        env.world.with(|w| w.restricted = restricted.iter().copied().collect());
+                        env.world
+                            .with(|w| w.restricted = restricted.iter().copied().collect());
                     }
                     1 => {
                         failing = !failing;
@@ -1600,7 +2258,14 @@ mod tests {
                     }
                     2 | 3 => {
                         let amount = rng.below(45);
-                        let result = env.rt().remove_xp(&RemoveRequest { guild: HOME, user, amount }).await;
+                        let result = env
+                            .rt()
+                            .remove_xp(&RemoveRequest {
+                                guild: HOME,
+                                user,
+                                amount,
+                            })
+                            .await;
                         let m = model.get_mut(&user).unwrap();
                         if amount == 0 {
                             assert_eq!(result, Err(RuntimeError::InvalidAmount), "{ctx}");
@@ -1611,7 +2276,17 @@ mod tests {
                             m.xp -= removed;
                             let r = result.unwrap_or_else(|e| panic!("{ctx}: {e}"));
                             assert_eq!(r.removed, removed, "{ctx}");
-                            model_reconcile(m, model_level(m.xp), &ModelWorld { rewards: &rewards, stack, protected: &protected, restricted: restricted.contains(&user), failing });
+                            model_reconcile(
+                                m,
+                                model_level(m.xp),
+                                &ModelWorld {
+                                    rewards: &rewards,
+                                    stack,
+                                    protected: &protected,
+                                    restricted: restricted.contains(&user),
+                                    failing,
+                                },
+                            );
                         }
                     }
                     _ => {
@@ -1630,7 +2305,17 @@ mod tests {
                             m.last = Some(now);
                             let report = awarded(result);
                             assert_eq!(report.gained, gained, "{ctx}");
-                            model_reconcile(m, model_level(m.xp), &ModelWorld { rewards: &rewards, stack, protected: &protected, restricted: restricted.contains(&user), failing });
+                            model_reconcile(
+                                m,
+                                model_level(m.xp),
+                                &ModelWorld {
+                                    rewards: &rewards,
+                                    stack,
+                                    protected: &protected,
+                                    restricted: restricted.contains(&user),
+                                    failing,
+                                },
+                            );
                         }
                     }
                 }
@@ -1644,7 +2329,11 @@ mod tests {
                             assert_eq!(row.level, m.settled, "{ctx}: settled level of {u}");
                         }
                     }
-                    assert_eq!(env.world.held(u), m.roles.iter().copied().collect::<Vec<_>>(), "{ctx}: roles of {u}");
+                    assert_eq!(
+                        env.world.held(u),
+                        m.roles.iter().copied().collect::<Vec<_>>(),
+                        "{ctx}: roles of {u}"
+                    );
                 }
             }
             // Liveness: release everybody, stop failing, and one award each (past the cooldown)
@@ -1660,9 +2349,20 @@ mod tests {
                 env.rng.roll.store(1, Ordering::SeqCst);
                 let _ = env.msg(u).await.unwrap();
                 let row = env.row(u).unwrap();
-                assert_eq!(row.level, model_level(row.xp), "seed {seed}: liveness, member {u} settled");
-                let want: Vec<u64> = model_desired(&rewards, model_level(row.xp), stack, &protected).into_iter().collect();
-                assert_eq!(env.world.held(u), want, "seed {seed}: liveness, roles of {u}");
+                assert_eq!(
+                    row.level,
+                    model_level(row.xp),
+                    "seed {seed}: liveness, member {u} settled"
+                );
+                let want: Vec<u64> =
+                    model_desired(&rewards, model_level(row.xp), stack, &protected)
+                        .into_iter()
+                        .collect();
+                assert_eq!(
+                    env.world.held(u),
+                    want,
+                    "seed {seed}: liveness, roles of {u}"
+                );
             }
         }
     }

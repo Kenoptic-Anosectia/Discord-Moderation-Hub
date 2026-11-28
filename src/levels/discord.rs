@@ -17,7 +17,8 @@ use super::runtime::{
     BoxFuture, LevelUpPost, LevelUpPoster, LookupCode, MemberSource, MessageEvent, PostFailed,
 };
 use crate::privacy_scope::ChannelFacts;
-use crate::roles::grant::WriteError;
+use crate::roles::grant::{classify, FailCode, WriteError};
+use crate::roles::runtime::map_serenity_error;
 use poise::serenity_prelude as s;
 use std::sync::Arc;
 
@@ -34,8 +35,10 @@ pub enum MemberLookup {
 /// ([`crate::roles::grant::classify`]): only a 404 carrying the unknown-member or unknown-user
 /// api code means "left"; a bare 404 or any other status is unknown.
 pub fn classify_member_error(error: &WriteError) -> MemberLookup {
-    let _ = error;
-    unimplemented!("scaffold")
+    match classify(error) {
+        FailCode::UnknownMember => MemberLookup::Absent,
+        _ => MemberLookup::Failed,
+    }
 }
 
 /// Member lookups over the Discord HTTP API.
@@ -49,41 +52,64 @@ impl SerenityMemberSource {
         Self { http }
     }
 
+    /// Fetch the member. `Ok(None)` means Discord says they are not in the guild; any other
+    /// failure (and a zero id, which serenity cannot even represent) is `Unavailable`.
     async fn fetch(&self, guild: u64, user: u64) -> Result<Option<s::Member>, LookupCode> {
-        let _ = (guild, user, &self.http);
-        unimplemented!("scaffold")
+        if guild == 0 || user == 0 {
+            return Err(LookupCode::Unavailable);
+        }
+        match self
+            .http
+            .get_member(s::GuildId::new(guild), s::UserId::new(user))
+            .await
+        {
+            Ok(member) => Ok(Some(member)),
+            Err(error) => match classify_member_error(&map_serenity_error(&error)) {
+                MemberLookup::Absent => Ok(None),
+                MemberLookup::Failed => Err(LookupCode::Unavailable),
+            },
+        }
     }
 }
 
 impl MemberSource for SerenityMemberSource {
     fn is_bot(&self, guild: u64, user: u64) -> BoxFuture<'_, Result<bool, LookupCode>> {
         Box::pin(async move {
-            let _ = (guild, user, self.fetch(guild, user).await);
-            unimplemented!("scaffold")
+            // A user who is not a member cannot be classified, so the answer is "unknown".
+            match self.fetch(guild, user).await? {
+                Some(member) => Ok(member.user.bot),
+                None => Err(LookupCode::Unavailable),
+            }
         })
     }
 
     fn is_member(&self, guild: u64, user: u64) -> BoxFuture<'_, Result<bool, LookupCode>> {
-        Box::pin(async move {
-            let _ = (guild, user, self.fetch(guild, user).await);
-            unimplemented!("scaffold")
-        })
+        Box::pin(async move { Ok(self.fetch(guild, user).await?.is_some()) })
     }
 
     fn roles_held(&self, guild: u64, user: u64) -> BoxFuture<'_, Result<Vec<u64>, LookupCode>> {
         Box::pin(async move {
-            let _ = (guild, user, self.fetch(guild, user).await);
-            unimplemented!("scaffold")
+            match self.fetch(guild, user).await? {
+                Some(member) => Ok(member.roles.iter().map(|r| r.get()).collect()),
+                None => Err(LookupCode::Unavailable),
+            }
         })
     }
 }
 
 /// The message to send for a level-up: the fixed text, and an allowed-mentions block that
-/// parses nothing and names the one member. `None` when an id is zero (a serenity id cannot
-/// be zero).
+/// parses nothing and names the one member. `None` when the member id is zero (a serenity id
+/// cannot be zero).
 pub fn level_up_message(post: &LevelUpPost) -> Option<s::CreateMessage> {
-    let _ = post;
-    unimplemented!("scaffold")
+    if post.user_id == 0 {
+        return None;
+    }
+    let mentions = s::CreateAllowedMentions::new().users([s::UserId::new(post.user_id)]);
+    Some(
+        s::CreateMessage::new()
+            .content(post.content.clone())
+            .allowed_mentions(mentions),
+    )
 }
 
 /// Posts level-up messages over the Discord HTTP API.
@@ -101,8 +127,15 @@ impl SerenityLevelUpPoster {
 impl LevelUpPoster for SerenityLevelUpPoster {
     fn post<'a>(&'a self, post: &'a LevelUpPost) -> BoxFuture<'a, Result<(), PostFailed>> {
         Box::pin(async move {
-            let _ = (post, &self.http);
-            unimplemented!("scaffold")
+            if post.channel_id == 0 {
+                return Err(PostFailed);
+            }
+            let message = level_up_message(post).ok_or(PostFailed)?;
+            s::ChannelId::new(post.channel_id)
+                .send_message(&*self.http, message)
+                .await
+                .map(|_| ())
+                .map_err(|_| PostFailed)
         })
     }
 }
@@ -111,8 +144,17 @@ impl LevelUpPoster for SerenityLevelUpPoster {
 /// no guild, a bot or webhook author, or facts that do not describe this message's own guild
 /// and channel. `facts` is built by the caller (channel and parent lookups).
 pub fn message_event(message: &s::Message, facts: ChannelFacts) -> Option<MessageEvent> {
-    let _ = (message, facts);
-    unimplemented!("scaffold")
+    if message.author.bot || message.webhook_id.is_some() {
+        return None;
+    }
+    let guild = message.guild_id?.get();
+    if facts.guild_id != Some(guild) || facts.channel_id != Some(message.channel_id.get()) {
+        return None;
+    }
+    Some(MessageEvent {
+        channel: facts,
+        user_id: message.author.id.get(),
+    })
 }
 
 #[cfg(test)]
@@ -120,7 +162,9 @@ mod tests {
     use super::*;
     use crate::levels::runtime::level_up_text;
     use crate::privacy_scope::ParentResolution;
-    use crate::roles::grant::{API_CODE_UNKNOWN_MEMBER, API_CODE_UNKNOWN_ROLE, API_CODE_UNKNOWN_USER};
+    use crate::roles::grant::{
+        API_CODE_UNKNOWN_MEMBER, API_CODE_UNKNOWN_ROLE, API_CODE_UNKNOWN_USER,
+    };
 
     const GUILD: u64 = 1_000_001;
     const CHANNEL: u64 = 3_000_001;
@@ -178,25 +222,49 @@ mod tests {
         assert_eq!(event.channel.guild_id, Some(GUILD));
         assert_eq!(event.channel.channel_id, Some(CHANNEL));
         let text = format!("{event:?}");
-        assert!(!text.contains(CONTENT_SENTINEL), "the content is never carried: {text}");
+        assert!(
+            !text.contains(CONTENT_SENTINEL),
+            "the content is never carried: {text}"
+        );
     }
 
     #[test]
     fn a_message_that_can_never_earn_xp_is_not_an_event() {
         let good = facts(Some(GUILD), Some(CHANNEL));
-        assert!(message_event(&message(None, false, false), facts(None, Some(CHANNEL))).is_none(), "a DM");
-        assert!(message_event(&message(Some(GUILD), true, false), good.clone()).is_none(), "a bot");
-        assert!(message_event(&message(Some(GUILD), false, true), good.clone()).is_none(), "a webhook");
         assert!(
-            message_event(&message(Some(GUILD), false, false), facts(Some(GUILD + 1), Some(CHANNEL))).is_none(),
+            message_event(&message(None, false, false), facts(None, Some(CHANNEL))).is_none(),
+            "a DM"
+        );
+        assert!(
+            message_event(&message(Some(GUILD), true, false), good.clone()).is_none(),
+            "a bot"
+        );
+        assert!(
+            message_event(&message(Some(GUILD), false, true), good.clone()).is_none(),
+            "a webhook"
+        );
+        assert!(
+            message_event(
+                &message(Some(GUILD), false, false),
+                facts(Some(GUILD + 1), Some(CHANNEL))
+            )
+            .is_none(),
             "facts for another guild"
         );
         assert!(
-            message_event(&message(Some(GUILD), false, false), facts(Some(GUILD), Some(CHANNEL + 1))).is_none(),
+            message_event(
+                &message(Some(GUILD), false, false),
+                facts(Some(GUILD), Some(CHANNEL + 1))
+            )
+            .is_none(),
             "facts for another channel"
         );
         assert!(
-            message_event(&message(Some(GUILD), false, false), facts(Some(GUILD), None)).is_none(),
+            message_event(
+                &message(Some(GUILD), false, false),
+                facts(Some(GUILD), None)
+            )
+            .is_none(),
             "facts with no channel"
         );
     }
@@ -211,15 +279,25 @@ mod tests {
         let json = serde_json::to_value(level_up_message(&post).expect("a message")).unwrap();
         assert_eq!(json["content"], format!("<@{USER}> reached level 5."));
         let mentions = &json["allowed_mentions"];
-        assert_eq!(mentions["parse"], serde_json::json!([]), "nothing is parsed from the text");
+        assert_eq!(
+            mentions["parse"],
+            serde_json::json!([]),
+            "nothing is parsed from the text"
+        );
         assert_eq!(mentions["users"], serde_json::json!([USER.to_string()]));
-        assert!(mentions.get("roles").is_none_or(|r| r == &serde_json::json!([])));
+        assert!(mentions
+            .get("roles")
+            .is_none_or(|r| r == &serde_json::json!([])));
     }
 
     #[test]
     fn a_post_with_a_zero_id_builds_no_message_instead_of_panicking() {
         for (channel, user) in [(0, USER), (CHANNEL, 0)] {
-            let post = LevelUpPost { channel_id: channel, user_id: user, content: "x".into() };
+            let post = LevelUpPost {
+                channel_id: channel,
+                user_id: user,
+                content: "x".into(),
+            };
             if channel == 0 {
                 // The channel id is not part of the message body; the poster refuses it.
                 assert!(level_up_message(&post).is_some());
@@ -231,9 +309,19 @@ mod tests {
 
     #[test]
     fn only_an_unknown_member_api_code_means_the_member_left() {
-        let err = |status, api_code| WriteError { status, api_code, retry_after_ms: None };
-        assert_eq!(classify_member_error(&err(404, Some(API_CODE_UNKNOWN_MEMBER))), MemberLookup::Absent);
-        assert_eq!(classify_member_error(&err(404, Some(API_CODE_UNKNOWN_USER))), MemberLookup::Absent);
+        let err = |status, api_code| WriteError {
+            status,
+            api_code,
+            retry_after_ms: None,
+        };
+        assert_eq!(
+            classify_member_error(&err(404, Some(API_CODE_UNKNOWN_MEMBER))),
+            MemberLookup::Absent
+        );
+        assert_eq!(
+            classify_member_error(&err(404, Some(API_CODE_UNKNOWN_USER))),
+            MemberLookup::Absent
+        );
         for failed in [
             err(404, None),
             err(404, Some(API_CODE_UNKNOWN_ROLE)),
@@ -242,7 +330,11 @@ mod tests {
             err(500, None),
             err(0, None),
         ] {
-            assert_eq!(classify_member_error(&failed), MemberLookup::Failed, "{failed:?}");
+            assert_eq!(
+                classify_member_error(&failed),
+                MemberLookup::Failed,
+                "{failed:?}"
+            );
         }
     }
 
@@ -250,14 +342,27 @@ mod tests {
     async fn zero_ids_fail_closed_before_any_request() {
         // The client has no route to Discord in a test: a zero id must not even get that far,
         // and serenity ids panic on zero, so the guard is the only thing between us and one.
-        let source = SerenityMemberSource::new(Arc::new(s::http::Http::new("synthetic-test-token")));
+        let source =
+            SerenityMemberSource::new(Arc::new(s::http::Http::new("synthetic-test-token")));
         assert_eq!(source.is_bot(0, USER).await, Err(LookupCode::Unavailable));
-        assert_eq!(source.is_member(GUILD, 0).await, Err(LookupCode::Unavailable));
+        assert_eq!(
+            source.is_member(GUILD, 0).await,
+            Err(LookupCode::Unavailable)
+        );
         assert_eq!(source.roles_held(0, 0).await, Err(LookupCode::Unavailable));
-        let poster = SerenityLevelUpPoster::new(Arc::new(s::http::Http::new("synthetic-test-token")));
-        let post = LevelUpPost { channel_id: 0, user_id: USER, content: "x".into() };
+        let poster =
+            SerenityLevelUpPoster::new(Arc::new(s::http::Http::new("synthetic-test-token")));
+        let post = LevelUpPost {
+            channel_id: 0,
+            user_id: USER,
+            content: "x".into(),
+        };
         assert_eq!(poster.post(&post).await, Err(PostFailed));
-        let post = LevelUpPost { channel_id: CHANNEL, user_id: 0, content: "x".into() };
+        let post = LevelUpPost {
+            channel_id: CHANNEL,
+            user_id: 0,
+            content: "x".into(),
+        };
         assert_eq!(poster.post(&post).await, Err(PostFailed));
     }
 }
