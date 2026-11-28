@@ -29,9 +29,9 @@ on a retryable failure its `next_at` moves and a new wake-up is armed; on a term
 row is deleted and staff are told once with the code only. An expired row is deleted with the alert
 `log_expired`. `reconcile` purges the expired rows and re-arms a wake-up for every row still owed;
 a repeated reconcile re-arms the same rows for the same times, so it creates no extra work.
-**Delivery is at-least-once:** the send happens BEFORE the delete, so a crash between the two loses
-nothing (the row is still there and the next reconcile sends it again) but can log one line twice. A
-record is never lost.
+**Delivery is at-least-once:** the send happens BEFORE the delete, so a crash between the two never
+loses a record (the row is still there and the next reconcile sends it again) but can log one line
+twice.
 
 ## The serenity adapter (`src/log_outbox/discord.rs`)
 
@@ -48,8 +48,8 @@ No id, name or message text leaves this module: the errors are stable codes, the
 code only, and the `Debug` output of a row and of a payload redacts the payload text. A sentinel
 test checks that a message text never appears in an error, an alert or a `Debug` output. The config
 keys are parsed by AL1a (`src/log_outbox/config.rs`); this card does not read them and does not add
-any. `LOG_OUTBOX_MODE` defaults to Off; `LOG_OUTBOX_MAX_ROWS` defaults to 500 (accepted 10-10,000);
-`LOG_OUTBOX_MAX_AGE_DAYS` defaults to 7 (accepted 1-30). A refused number keeps the feature off.
+any: `LOG_OUTBOX_MODE` defaults to Off, `LOG_OUTBOX_MAX_ROWS` to 500 (accepted 10-10,000) and
+`LOG_OUTBOX_MAX_AGE_DAYS` to 7 (accepted 1-30); a refused number keeps the feature off.
 
 ## Verification and limits
 
@@ -57,14 +57,14 @@ RED commit `eab6ee9`: the three modules carried their behaviour tests with the i
 unwritten. The run gave 84 passed / 81 failed: every failure was an unimplemented behaviour (the
 store, delivery and payload rules), not a broken harness.
 
-The module's 83 new tests cover the schema and its migration, the row rules (guild scope, the row
+The module's 86 new tests cover the schema and its migration, the row rules (guild scope, the row
 cap, the payload class, truncation, the expiry, the corrupt-row codes), the delivery rules (delete
-on success, one alert per chain, the retry-after wait, the backoff cap, the crash between the send
-and the delete), the reconcile (pending kept, expired dropped, a repeated reconcile is a no-op),
-the privacy sentinel and the payload parser. A seeded sweep over eight seeds ends with every row
-deleted, terminal with an alert, or pending with a wake-up armed. Five mutations of the real code
-each made a behaviour test fail: removing the delete on success, the terminal one-alert rule, the
-row cap, the guild filter or the expiry check. Known limits: the row cap counts the rows of ONE
-guild, not the whole table; the lease is 600 seconds, so a worker that dies mid-send holds its row
-that long; one alert is raised per chain, so two chains with the same code alert twice; verified
-offline only: no live Discord, no bot start, no wiring and no `main.rs` hook.
+on success, one alert per chain, the retry-after wait, the backoff cap, the claim that stops a
+duplicate, the crash between the send and the delete), the reconcile, the privacy sentinel and the
+payload parser. A seeded sweep over eight seeds ends with every row deleted, terminal with an
+alert, or pending with a wake-up armed. Five mutations of the real code each made a behaviour test
+fail: removing the delete on success, the terminal one-alert rule, the row cap, the guild filter or
+the expiry check. Known limits: the row cap counts the rows of ONE guild, not the whole table; the
+lease is 600 seconds, so a worker that dies mid-send holds its row that long; one alert is raised
+per chain, so two chains with the same code alert twice; verified offline only: no live Discord, no
+bot start, no wiring and no `main.rs` hook.

@@ -853,6 +853,44 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_wins_the_row_and_a_second_claim_loses_it() {
+        let mut store = mem();
+        let stored = store.insert(&row("hello")).unwrap();
+        // The first claim wins and moves the due time to the end of the lease.
+        assert!(store.claim(GUILD, stored.id, NOW, NOW + 600).unwrap());
+        let after = store.get(GUILD, stored.id).unwrap().unwrap();
+        assert_eq!(after.next_at, NOW + 600);
+        assert_eq!(after.attempts, 0, "a claim is not an attempt");
+        // The second claim (a duplicate wake-up) loses: the row is not due any more.
+        assert!(!store.claim(GUILD, stored.id, NOW, NOW + 600).unwrap());
+        // And it is still not due one second before the lease runs out.
+        assert!(!store
+            .claim(GUILD, stored.id, NOW + 599, NOW + 1200)
+            .unwrap());
+    }
+
+    #[test]
+    fn a_claim_of_a_row_that_is_not_due_or_not_there_loses() {
+        let mut store = mem();
+        let mut later = row("later");
+        later.next_at = NOW + 10;
+        let stored = store.insert(&later).unwrap();
+        assert!(!store.claim(GUILD, stored.id, NOW, NOW + 600).unwrap());
+        assert!(!store.claim(GUILD, 999_999, NOW, NOW + 600).unwrap());
+        assert!(!store.claim(OTHER_GUILD, stored.id, NOW, NOW + 600).unwrap());
+    }
+
+    #[test]
+    fn a_claim_of_another_guilds_row_loses() {
+        let mut store = mem();
+        let stored = store.insert(&row("hello")).unwrap();
+        assert!(!store.claim(OTHER_GUILD, stored.id, NOW, NOW + 600).unwrap());
+        // The row of its own guild is untouched.
+        let after = store.get(GUILD, stored.id).unwrap().unwrap();
+        assert_eq!(after.next_at, NOW);
+    }
+
+    #[test]
     fn a_failure_on_an_unknown_row_is_refused() {
         let mut store = mem();
         assert_eq!(
