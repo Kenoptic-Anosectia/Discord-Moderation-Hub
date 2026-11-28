@@ -1,0 +1,478 @@
+//! Pure chart helpers for stats text output.
+
+pub const SPARK_GLYPHS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+pub const MAX_BAR_WIDTH: usize = 40;
+pub const MIN_SPAN_DAYS: u32 = 1;
+pub const MAX_SPAN_DAYS: u32 = 90;
+
+/// One glyph per value. Empty slice -> "". All zero -> every glyph is '▁'. Otherwise
+/// index = (value * 7 + max / 2) / max computed in u128 (rounds to nearest; u64::MAX must not overflow or panic),
+/// so the largest value is always '█' and a zero is always '▁'.
+pub fn sparkline(values: &[u64]) -> String {
+    String::new()
+}
+
+/// A bar of exactly `width` characters (width is first clamped to MAX_BAR_WIDTH; 0 gives ""): `filled` '█' then '░'.
+/// filled = (value.min(max) * width + max / 2) / max in u128; max == 0 -> filled 0. value >= max -> all filled.
+pub fn bar(value: u64, max: u64, width: usize) -> String {
+    String::new()
+}
+
+/// Daily totals for the `span` days ending at `today`, OLDEST FIRST, length = span clamped to MIN..=MAX_SPAN_DAYS.
+/// `days` holds (day_number, count) pairs where day_number is whole days since the Unix epoch (UTC). A day inside
+/// the window is the sum of every pair for it (saturating add); pairs outside the window are ignored; a missing day is 0.
+/// `today` near i64::MIN or i64::MAX must not overflow or panic (use checked/saturating arithmetic).
+pub fn bucket_daily(days: &[(i64, u64)], today: i64, span: u32) -> Vec<u64> {
+    Vec::new()
+}
+
+/// 0..=999 -> "0".."999". 1_000..=999_999 -> thousands with ONE decimal, truncated not rounded: 1_000 -> "1.0k",
+/// 12_345 -> "12.3k", 999_999 -> "999.9k". 1_000_000.. -> millions the same way with 'M': 1_000_000 -> "1.0M",
+/// 2_550_000 -> "2.5M"; u64::MAX must not panic (use the M form; keep the digits, no 'B').
+pub fn format_count(n: u64) -> String {
+    String::new()
+}
+
+/// Day number (days since the Unix epoch, UTC) of a Unix timestamp in seconds, rounding DOWN for negatives:
+/// 0 -> 0, 86_399 -> 0, 86_400 -> 1, -1 -> -1, -86_400 -> -1, -86_401 -> -2. i64::MIN and i64::MAX must not panic.
+pub fn day_of(unix_secs: i64) -> i64 {
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ─── sparkline ────────────────────────────────────────────────────
+
+    #[test]
+    fn sparkline_empty() {
+        assert_eq!(sparkline(&[]), "");
+    }
+
+    #[test]
+    fn sparkline_single_value() {
+        // single non-zero -> highest glyph
+        assert_eq!(sparkline(&[42]), "█");
+    }
+
+    #[test]
+    fn sparkline_all_zero() {
+        assert_eq!(sparkline(&[0, 0, 0]), "▁▁▁");
+    }
+
+    #[test]
+    fn sparkline_max_value() {
+        // u64::MAX must not panic
+        let _ = sparkline(&[u64::MAX]);
+    }
+
+    #[test]
+    fn sparkline_mixed_huge_tiny() {
+        let result = sparkline(&[1, u64::MAX]);
+        // smallest should be ▁, largest should be █
+        let chars: Vec<char> = result.chars().collect();
+        assert_eq!(chars[0], '▁');
+        assert_eq!(chars[1], '█');
+    }
+
+    #[test]
+    fn sparkline_two_equal() {
+        let r = sparkline(&[5, 5]);
+        assert_eq!(r.len(), 2);
+        assert!(r.chars().all(|c| SPARK_GLYPHS.contains(&c)));
+    }
+
+    #[test]
+    fn sparkline_all_same_nonzero() {
+        let r = sparkline(&[100, 100, 100]);
+        assert_eq!(r.len(), 3);
+        // all same value -> same glyph
+        let chars: Vec<char> = r.chars().collect();
+        assert_eq!(chars[0], chars[1]);
+        assert_eq!(chars[1], chars[2]);
+    }
+
+    #[test]
+    fn sparkline_increasing() {
+        let r = sparkline(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(r.len(), 8);
+        let chars: Vec<char> = r.chars().collect();
+        // each should be >= the previous
+        for i in 1..chars.len() {
+            assert!(chars[i] as u32 >= chars[i - 1] as u32);
+        }
+    }
+
+    #[test]
+    fn sparkline_all_values_max() {
+        let r = sparkline(&[u64::MAX, u64::MAX, u64::MAX]);
+        assert_eq!(r, "█".repeat(3));
+    }
+
+    #[test]
+    fn sparkline_property_length_matches() {
+        // LCG-based sweep: length always equals input length
+        let mut seed = 12345u64;
+        for len in 0..=50 {
+            let vals: Vec<u64> = (0..len)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    seed
+                })
+                .collect();
+            let r = sparkline(&vals);
+            assert_eq!(r.chars().count(), vals.len(), "len={}", len);
+        }
+    }
+
+    #[test]
+    fn sparkline_property_glyphs_from_set() {
+        // LCG-based: every glyph must be in SPARK_GLYPHS
+        let mut seed = 999u64;
+        for _ in 0..2000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let n = (seed % 20) as usize + 1;
+            let vals: Vec<u64> = (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    seed
+                })
+                .collect();
+            let r = sparkline(&vals);
+            for c in r.chars() {
+                assert!(SPARK_GLYPHS.contains(&c), "glyph {c:?} not in SPARK_GLYPHS");
+            }
+        }
+    }
+
+    // ─── bar ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn bar_width_zero() {
+        assert_eq!(bar(10, 100, 0), "");
+    }
+
+    #[test]
+    fn bar_width_one() {
+        assert_eq!(bar(0, 100, 1), "░");
+        assert_eq!(bar(100, 100, 1), "█");
+    }
+
+    #[test]
+    fn bar_width_forty() {
+        let r = bar(50, 100, 40);
+        assert_eq!(r.len(), 40);
+    }
+
+    #[test]
+    fn bar_width_fortyone() {
+        // clamped to MAX_BAR_WIDTH (40)
+        let r = bar(50, 100, 41);
+        assert_eq!(r.len(), MAX_BAR_WIDTH);
+    }
+
+    #[test]
+    fn bar_width_usize_max() {
+        let r = bar(50, 100, usize::MAX);
+        assert_eq!(r.len(), MAX_BAR_WIDTH);
+    }
+
+    #[test]
+    fn bar_max_zero() {
+        let r = bar(100, 0, 10);
+        assert_eq!(r, "░".repeat(10));
+    }
+
+    #[test]
+    fn bar_value_exceeds_max() {
+        let r = bar(200, 100, 10);
+        assert_eq!(r, "█".repeat(10));
+    }
+
+    #[test]
+    fn bar_value_zero() {
+        let r = bar(0, 100, 10);
+        assert_eq!(r, "░".repeat(10));
+    }
+
+    #[test]
+    fn bar_value_equals_max() {
+        let r = bar(100, 100, 10);
+        assert_eq!(r, "█".repeat(10));
+    }
+
+    #[test]
+    fn bar_half_filled() {
+        let r = bar(50, 100, 10);
+        assert_eq!(r, "█████░░░░");
+    }
+
+    #[test]
+    fn bar_u64_max_value() {
+        let r = bar(u64::MAX, 1, 10);
+        assert_eq!(r, "█".repeat(10));
+    }
+
+    #[test]
+    fn bar_property_always_clamped_width() {
+        // LCG-based: bar always returns exactly clamped width chars
+        let mut seed = 777u64;
+        for _ in 0..2000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let width = (seed % 100) as usize;
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let max = (seed % 1000) as u64;
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let value = (seed % 2000) as u64;
+            let clamped = width.min(MAX_BAR_WIDTH);
+            let r = bar(value, max, width);
+            assert_eq!(r.len(), clamped, "width={width} max={max} value={value} got len={}", r.len());
+        }
+    }
+
+    // ─── bucket_daily ─────────────────────────────────────────────────
+
+    #[test]
+    fn bucket_empty_days() {
+        let r = bucket_daily(&[], 0, 1);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r, vec![0]);
+    }
+
+    #[test]
+    fn bucket_span_zero_clamped_to_one() {
+        let r = bucket_daily(&[], 100, 0);
+        assert_eq!(r.len(), 1);
+    }
+
+    #[test]
+    fn bucket_span_one() {
+        let today_day = 10;
+        let r = bucket_daily(&[(today_day, 5)], 864_000 * 10, 1);
+        assert_eq!(r, vec![5]);
+    }
+
+    #[test]
+    fn bucket_span_ninety() {
+        let today_day = 100;
+        let r = bucket_daily(&[], 864_000 * today_day, 90);
+        assert_eq!(r.len(), 90);
+    }
+
+    #[test]
+    fn bucket_span_ninetyone_clamped_to_ninety() {
+        let r = bucket_daily(&[], 100, 91);
+        assert_eq!(r.len(), MAX_SPAN_DAYS as usize);
+    }
+
+    #[test]
+    fn bucket_span_u32_max_clamped() {
+        let r = bucket_daily(&[], 100, u32::MAX);
+        assert_eq!(r.len(), MAX_SPAN_DAYS as usize);
+    }
+
+    #[test]
+    fn bucket_duplicates_summed() {
+        let today_day = 10;
+        let today_ts = 864_000 * today_day;
+        let days = vec![(today_day, 3), (today_day, 4)];
+        let r = bucket_daily(&days, today_ts, 1);
+        assert_eq!(r, vec![7]);
+    }
+
+    #[test]
+    fn bucket_out_of_window_ignored() {
+        let days = vec![(0, 999)];
+        let r = bucket_daily(&days, 864_000 * 100, 10);
+        // day 0 is not in window [91..100]
+        assert_eq!(r, vec![0; 10]);
+    }
+
+    #[test]
+    fn bucket_today_i64_min() {
+        let r = bucket_daily(&[], i64::MIN, 1);
+        assert_eq!(r.len(), 1);
+    }
+
+    #[test]
+    fn bucket_today_i64_max() {
+        let r = bucket_daily(&[], i64::MAX, 1);
+        assert_eq!(r.len(), 1);
+    }
+
+    #[test]
+    fn bucket_multiple_days_with_gaps() {
+        // today = day 5, span = 3 => days [3, 4, 5]
+        let today_ts = 864_000 * 5;
+        let days = vec![(3, 10), (5, 20)];
+        let r = bucket_daily(&days, today_ts, 3);
+        assert_eq!(r, vec![0, 0, 10, 0, 20]);
+    }
+
+    #[test]
+    fn bucket_saturating_add() {
+        let today_day = 5;
+        let today_ts = 864_000 * today_day;
+        let days = vec![(today_day, u64::MAX), (today_day, 1)];
+        let r = bucket_daily(&days, today_ts, 1);
+        assert_eq!(r, vec![u64::MAX]);
+    }
+
+    #[test]
+    fn bucket_property_length_equals_clamped_span() {
+        // LCG-based: bucket_daily length always equals clamped span
+        let mut seed = 42u64;
+        for _ in 0..2000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let span = seed;
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let today = seed as i64;
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let n_pairs = (seed % 10) as usize;
+            let days: Vec<(i64, u64)> = (0..n_pairs)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let dn = seed as i64;
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let cnt = seed;
+                    (dn, cnt)
+                })
+                .collect();
+            let clamped_span = (span as u32).clamp(MIN_SPAN_DAYS, MAX_SPAN_DAYS);
+            let r = bucket_daily(&days, today, span as u32);
+            assert_eq!(r.len(), clamped_span as usize, "span={span} today={today} pairs={n_pairs} got len={}", r.len());
+        }
+    }
+
+    // ─── format_count ─────────────────────────────────────────────────
+
+    #[test]
+    fn format_zero() {
+        assert_eq!(format_count(0), "0");
+    }
+
+    #[test]
+    fn format_999() {
+        assert_eq!(format_count(999), "999");
+    }
+
+    #[test]
+    fn format_1000() {
+        assert_eq!(format_count(1_000), "1.0k");
+    }
+
+    #[test]
+    fn format_12_345() {
+        assert_eq!(format_count(12_345), "12.3k");
+    }
+
+    #[test]
+    fn format_999_999() {
+        assert_eq!(format_count(999_999), "999.9k");
+    }
+
+    #[test]
+    fn format_1_000_000() {
+        assert_eq!(format_count(1_000_000), "1.0M");
+    }
+
+    #[test]
+    fn format_2_550_000() {
+        assert_eq!(format_count(2_550_000), "2.5M");
+    }
+
+    #[test]
+    fn format_u64_max() {
+        // must not panic
+        let _ = format_count(u64::MAX);
+    }
+
+    #[test]
+    fn format_count_truncation_not_rounding() {
+        // 1_999 -> "1.9k" not "2.0k" (truncated, not rounded)
+        assert_eq!(format_count(1_999), "1.9k");
+        // 1_099 -> "1.0k" not "1.1k"
+        assert_eq!(format_count(1_099), "1.0k");
+    }
+
+    // ─── day_of ───────────────────────────────────────────────────────
+
+    #[test]
+    fn day_of_zero() {
+        assert_eq!(day_of(0), 0);
+    }
+
+    #[test]
+    fn day_of_86399() {
+        assert_eq!(day_of(86_399), 0);
+    }
+
+    #[test]
+    fn day_of_86400() {
+        assert_eq!(day_of(86_400), 1);
+    }
+
+    #[test]
+    fn day_of_minus_one() {
+        assert_eq!(day_of(-1), -1);
+    }
+
+    #[test]
+    fn day_of_minus_86400() {
+        assert_eq!(day_of(-86_400), -1);
+    }
+
+    #[test]
+    fn day_of_minus_86401() {
+        assert_eq!(day_of(-86_401), -2);
+    }
+
+    #[test]
+    fn day_of_i64_min() {
+        let _ = day_of(i64::MIN);
+    }
+
+    #[test]
+    fn day_of_i64_max() {
+        let _ = day_of(i64::MAX);
+    }
+
+    #[test]
+    fn day_of_positive() {
+        assert_eq!(day_of(172_800), 2);
+    }
+
+    // ─── Mutation tests ───────────────────────────────────────────────
+    // These verify that the test suite catches common implementation bugs.
+    // Each comment says which mutation we are checking for.
+
+    #[test]
+    fn mutation_sparkline_all_zero_still_returns_glyphs() {
+        // Mutation: rounding changed (e.g. using integer division without rounding)
+        // If rounding is removed, (0*7 + max/2)/max could give index > 0 for zero values
+        let r = sparkline(&[0, 5, 0]);
+        let chars: Vec<char> = r.chars().collect();
+        assert_eq!(chars[0], '▁', "zero values should map to ▁ (index 0)");
+        assert_eq!(chars[2], '▁', "zero values should map to ▁ (index 0)");
+    }
+
+    #[test]
+    fn mutation_bar_clamp_applied() {
+        // Mutation: clamp removed (width passed through as-is)
+        let r = bar(50, 100, usize::MAX);
+        assert_eq!(r.len(), MAX_BAR_WIDTH, "width should be clamped to MAX_BAR_WIDTH");
+    }
+
+    #[test]
+    fn mutation_bucket_window_boundary() {
+        // Mutation: window off by one (e.g. using < instead of <= or vice versa)
+        let today_day = 10;
+        let today_ts = 864_000 * today_day;
+        let span = 3;
+        // window should be [8, 9, 10] (3 days ending at day 10)
+        let days = vec![(8, 42)];
+        let r = bucket_daily(&days, today_ts, span);
+        assert_eq!(r, vec![0, 0, 42], "day 8 should be in window [8..10]");
+    }
+}

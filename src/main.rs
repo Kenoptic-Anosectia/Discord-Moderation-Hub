@@ -14,6 +14,7 @@ mod role_menus;
 mod roles;
 mod safeword;
 mod settings;
+mod stats;
 mod storage;
 mod text_helpers;
 mod tickets;
