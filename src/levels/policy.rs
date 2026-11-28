@@ -648,6 +648,28 @@ mod tests {
     }
 
     #[test]
+    fn an_unset_curve_key_takes_the_default_curve() {
+        let c = parse_curve(|_| None).unwrap();
+        assert_eq!(c, LevelCurve::default());
+        assert_eq!(c, LevelCurve::parse(DEFAULT_CURVE).unwrap());
+    }
+
+    #[test]
+    fn a_configured_curve_is_parsed_from_the_lookup() {
+        let c = parse_curve(|key| (key == KEY_LEVEL_CURVE).then(|| "quadratic:1,2,3".to_string()))
+            .unwrap();
+        assert_eq!(c, LevelCurve { a: 1, b: 2, c: 3 });
+    }
+
+    #[test]
+    fn a_refused_curve_key_is_named_and_never_echoes_the_value() {
+        let e = parse_curve(|key| (key == KEY_LEVEL_CURVE).then(|| "SECRET-CURVE".to_string()))
+            .unwrap_err();
+        assert_eq!(e.key(), KEY_LEVEL_CURVE);
+        assert!(!format!("{e} {e:?}").contains("SECRET"));
+    }
+
+    #[test]
     fn the_curve_error_names_a_stable_code() {
         let e = LevelCurve::parse("nope").unwrap_err();
         assert_eq!(e.code(), "malformed");
