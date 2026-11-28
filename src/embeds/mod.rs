@@ -20,5 +20,6 @@
 
 pub mod command;
 pub mod config;
+pub mod discord;
 pub mod posts;
 pub mod template;

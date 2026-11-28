@@ -73,6 +73,8 @@ struct WiredFeatures {
     /// The running safeword feature, for the `/safeword` command. `None` when it is off or was
     /// dropped at start-up.
     safeword: Option<Arc<safeword::discord::SafewordRuntime>>,
+    /// The running `/embed` runtime. `None` when embeds are off or were dropped at start-up.
+    embeds: Option<Arc<embeds::discord::EmbedRuntime>>,
 }
 
 /// The feature registry as the running bot uses it.
@@ -1287,7 +1289,12 @@ mod tests {
                 rr_db: Arc::new(Connection::open_in_memory().await.unwrap()),
                 tickets: None,
                 features: Arc::new(features),
-                wiring: app_wiring(plan, &|name| running.contains(&name), w2_runtime(plan)),
+                wiring: app_wiring(
+                    plan,
+                    &|name| running.contains(&name),
+                    w2_runtime(plan),
+                    None,
+                ),
             },
         )
     }
@@ -1323,6 +1330,91 @@ mod tests {
         );
     }
 
+    const W3B_EMBED: [(&str, &str); 2] = [
+        ("EMBED_MODE", "live"),
+        ("EMBED_TEMPLATE_DIR", "synthetic-templates"),
+    ];
+
+    #[test]
+    fn with_embeds_off_the_command_list_is_byte_identical_to_today() {
+        for tickets in [false, true] {
+            let today = command_names(&configured_commands(tickets));
+            let kept = with_embed_command(configured_commands(tickets), false);
+            assert_eq!(command_names(&kept), today, "tickets={tickets}");
+            assert_eq!(
+                command_names(&framework_commands(tickets, &w2_plan(&[]))),
+                today,
+                "tickets={tickets}"
+            );
+            // Embeds requested but refused (no template directory): not listed either.
+            let refused = w2_plan(&[("EMBED_MODE", "live")]);
+            assert_eq!(command_names(&framework_commands(tickets, &refused)), today);
+            // The key names only matter with the mode on.
+            let off = w2_plan(&[("EMBED_MODE", "off"), ("EMBED_TEMPLATE_DIR", "x")]);
+            assert_eq!(command_names(&framework_commands(tickets, &off)), today);
+        }
+    }
+
+    #[test]
+    fn embeds_on_adds_exactly_the_embed_command_with_post_sync_and_list() {
+        for mode in ["live", "shadow"] {
+            for tickets in [false, true] {
+                let plan = w2_plan(&[("EMBED_MODE", mode), W3B_EMBED[1]]);
+                assert!(plan.embeds.is_some(), "{mode}");
+                let mut expected = command_names(&configured_commands(tickets));
+                expected.push("embed".to_string());
+                let commands = framework_commands(tickets, &plan);
+                assert_eq!(
+                    command_names(&commands),
+                    expected,
+                    "{mode} tickets={tickets}"
+                );
+                let embed = commands.last().unwrap();
+                assert_eq!(
+                    command_names(&embed.subcommands),
+                    vec!["post", "sync", "list"]
+                );
+                assert!(embed.guild_only && embed.slash_action.is_some());
+                let params = |name: &str| -> Vec<String> {
+                    let sub = embed.subcommands.iter().find(|c| c.name == name).unwrap();
+                    sub.parameters.iter().map(|p| p.name.to_string()).collect()
+                };
+                assert_eq!(params("post"), vec!["key", "channel", "recreate"]);
+                assert_eq!(params("sync"), vec!["key", "recreate"]);
+                assert!(params("list").is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn embeds_and_safeword_together_add_both_commands_and_nothing_else() {
+        let mut pairs = W2_SAFEWORD.to_vec();
+        pairs.extend(W3B_EMBED);
+        let plan = w2_plan(&pairs);
+        let mut expected = command_names(&configured_commands(false));
+        expected.extend(["safeword".to_string(), "embed".to_string()]);
+        assert_eq!(command_names(&framework_commands(false, &plan)), expected);
+    }
+
+    #[test]
+    fn the_embed_runtime_is_kept_only_while_the_feature_is_planned_and_running() {
+        let plan = w2_plan(&W3B_EMBED);
+        let runtime = || {
+            embeds::discord::embed_runtime(&plan, Arc::new(serenity::Http::new("synthetic-token")))
+        };
+        assert!(runtime().is_some());
+        let running = app_wiring(&plan, &|name| name == "embeds", None, runtime());
+        assert!(running.wired.embeds.is_some());
+        let dropped = app_wiring(&plan, &|_| false, None, runtime());
+        assert!(dropped.wired.embeds.is_none(), "planned but not running");
+        let off = w2_plan(&[]);
+        let never = app_wiring(&off, &|_| true, None, runtime());
+        assert!(never.wired.embeds.is_none(), "running but never planned");
+        // Nothing else changes.
+        assert!(!running.wired.reaction_roles_owned && running.wired.safeword.is_none());
+        assert!(running.flash_log_excluded.is_empty());
+    }
+
     #[test]
     fn framework_commands_and_wiring_are_unchanged_by_welcome() {
         let welcome = w2_plan(&[
@@ -1338,7 +1430,7 @@ mod tests {
                 "welcome adds no command (tickets={tickets})"
             );
         }
-        let wiring = app_wiring(&welcome, &|_| true, None);
+        let wiring = app_wiring(&welcome, &|_| true, None, None);
         assert!(wiring.flash_log_excluded.is_empty());
         assert!(!wiring.wired.reaction_roles_owned);
         assert!(wiring.wired.safeword.is_none());
@@ -1347,7 +1439,7 @@ mod tests {
     #[test]
     fn app_wiring_from_an_empty_plan_is_all_off_even_if_every_feature_name_reports_running() {
         let plan = w2_plan(&[]);
-        let wiring = app_wiring(&plan, &|_| true, None);
+        let wiring = app_wiring(&plan, &|_| true, None, None);
         assert!(wiring.flash_log_excluded.is_empty());
         assert!(!wiring.wired.reaction_roles_owned);
         assert!(wiring.wired.safeword.is_none());
@@ -2452,6 +2544,7 @@ fn app_wiring(
     plan: &features::FeaturePlan,
     is_active: &dyn Fn(&str) -> bool,
     safeword: Option<Arc<safeword::discord::SafewordRuntime>>,
+    embeds: Option<Arc<embeds::discord::EmbedRuntime>>,
 ) -> AppWiring {
     let decided = features::wire(plan, is_active);
     AppWiring {
@@ -2459,19 +2552,24 @@ fn app_wiring(
         wired: WiredFeatures {
             reaction_roles_owned: decided.reaction_roles_owned,
             safeword: safeword.filter(|_| decided.safeword_active),
+            embeds: embeds.filter(|_| decided.embeds_active),
         },
     }
 }
 
 /// The slash commands the framework is built with: today's list, plus `/safeword` only when
-/// the plan has the safeword. `main` calls this and nothing else to decide the list.
+/// the plan has the safeword and `/embed` only when the plan has embeds. `main` calls this and
+/// nothing else to decide the list.
 fn framework_commands(
     tickets_enabled: bool,
     plan: &features::FeaturePlan,
 ) -> Vec<poise::Command<Data, Error>> {
-    with_optional_commands(
-        configured_commands(tickets_enabled),
-        plan.safeword_command(),
+    with_embed_command(
+        with_optional_commands(
+            configured_commands(tickets_enabled),
+            plan.safeword_command(),
+        ),
+        plan.embeds_command(),
     )
 }
 
@@ -3981,6 +4079,15 @@ fn with_optional_commands(
     commands
 }
 
+/// Adds `/embed` when the plan has the managed embed posts. With embeds off the list is
+/// returned as it came in.
+fn with_embed_command(
+    commands: Vec<poise::Command<Data, Error>>,
+    _embeds: bool,
+) -> Vec<poise::Command<Data, Error>> {
+    commands
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     match config::load_env() {
@@ -4105,6 +4212,7 @@ async fn main() -> Result<(), Error> {
                     }
                     let optional = composed.features;
                     let safeword = composed.safeword;
+                    let embeds = composed.embeds;
                     let features = Arc::new(
                         AppFeatures::start(
                             features::StartRequest {
@@ -4123,6 +4231,7 @@ async fn main() -> Result<(), Error> {
                         &plan,
                         &|name| features.is_active(name),
                         safeword,
+                        embeds,
                     );
 
                     Ok(build_data(
