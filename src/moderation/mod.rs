@@ -6,8 +6,8 @@
 //! case record in the `mod_cases` table of the shared core database.
 //!
 //! Neither part takes any action: no slash command, no Discord call, no wiring yet.
-// Unwired MO1 building block: no production caller exists yet. Wiring card W1 (with the
-// MO2 commands) removes this allow once the commands call into the policy and repository.
+// Unwired MO1 building block: no production caller exists yet. Wiring card W5 (moderation,
+// with the MO2 commands) removes this allow once the commands call the policy and repository.
 #![allow(dead_code)]
 
 pub mod policy;

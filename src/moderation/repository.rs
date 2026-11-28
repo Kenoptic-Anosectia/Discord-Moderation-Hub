@@ -6,7 +6,7 @@
 //! EVERY query is scoped by guild, so a case of another guild is invisible to every function.
 //! The module only records; it never performs a moderation action.
 
-use super::policy::Action;
+use super::policy::{Action, MAX_TIMEOUT_SECS};
 use crate::storage::{self, Migration, StorageError};
 use rusqlite::types::Value;
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -277,6 +277,9 @@ impl Repository {
     /// Records a case and returns its id (monotonic, never reused).
     ///
     /// Re-validates ids, action, status and duration itself; nothing is written on refusal.
+    /// A Timeout needs 1..=`MAX_TIMEOUT_SECS` seconds and every other action takes none
+    /// (`InvalidDuration`). The reason is stored as given (no length or content check here;
+    /// that is the policy's job).
     /// `expires_at` is set only for a timeout with a duration: `created_at + duration`,
     /// saturating at the `i64` limits.
     pub fn open_case(&mut self, new: &NewCase) -> Result<i64, RepoError> {
@@ -289,9 +292,13 @@ impl Repository {
             None => None,
             Some(d) => Some(i64::try_from(d).map_err(|_| RepoError::InvalidDuration)?),
         };
+        // A timeout needs 1..=28 days (so it always has an expiry); nothing else takes one.
         let expires_at = match (action, duration) {
-            (Action::Timeout, Some(d)) => Some(new.created_at.saturating_add(d)),
-            _ => None,
+            (Action::Timeout, Some(d)) if (1..=MAX_TIMEOUT_SECS as i64).contains(&d) => {
+                Some(new.created_at.saturating_add(d))
+            }
+            (Action::Timeout, _) | (_, Some(_)) => return Err(RepoError::InvalidDuration),
+            (_, None) => None,
         };
         // One INSERT statement: it either adds the whole row or nothing.
         self.conn.execute(

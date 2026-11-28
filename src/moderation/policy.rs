@@ -116,20 +116,57 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-/// Characters a reason may not contain: control characters other than newline, plus the
-/// text-direction marks/overrides/isolates and line/paragraph separators that can make a
-/// logged reason display as something else.
+/// Characters that draw nothing or reorder what is drawn: format (Cf) characters and the
+/// default-ignorable ones (soft hyphen, Arabic letter mark, zero-width and joiner characters,
+/// text-direction marks/overrides/isolates, invisible operators, fillers, variation
+/// selectors, annotation marks, tag characters). A logged reason must show everything it
+/// says, so the whole class is refused, joiners and variation selectors included.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
+/// Characters a reason may not contain: control characters other than newline, the
+/// invisible class above, and the line/paragraph separators.
 fn is_hostile(c: char) -> bool {
-    (c.is_control() && c != '\n')
-        || matches!(
-            c,
-            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                | '\u{2028}' | '\u{2029}'
-        )
+    (c.is_control() && c != '\n') || is_invisible(c) || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// A character a reader can see. Whitespace and the blank-looking braille pattern (a symbol,
+/// not whitespace) do not count. Hostile characters are refused before this is asked.
+fn is_visible(c: char) -> bool {
+    !c.is_whitespace() && c != '\u{2800}'
 }
 
 /// Decide whether the request is allowed. The first failing rule wins, in this order:
-/// ids, actor, self, bot account, guild owner, hierarchy, duration, reason.
+/// ids, actor, self, bot account, guild owner, hierarchy, duration, reason. The 512-character
+/// limit applies to the trimmed reason; the caller should store or send the trimmed text.
 pub fn check(req: &CheckRequest<'_>) -> Result<(), Refusal> {
     let CheckRequest {
         action,
@@ -179,7 +216,7 @@ pub fn check(req: &CheckRequest<'_>) -> Result<(), Refusal> {
     if trimmed.chars().count() > MAX_REASON_CHARS {
         return Err(Refusal::ReasonTooLong);
     }
-    if trimmed.is_empty() && matches!(action, Action::Kick | Action::Ban) {
+    if !trimmed.chars().any(is_visible) && matches!(action, Action::Kick | Action::Ban) {
         return Err(Refusal::ReasonInvalid);
     }
     Ok(())
