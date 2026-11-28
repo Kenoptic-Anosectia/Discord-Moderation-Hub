@@ -1,8 +1,25 @@
-//! RED stub for the moderation command core: the tests are here, the behaviour is not.
+//! The `/mod warn|note|timeout|kick|ban|unban|case|history` logic (MO2).
 //!
-//! Every function the tests exercise returns a placeholder that no test accepts, so
-//! the whole suite fails. This file is committed FIRST (the RED commit) and replaced by
-//! the real implementation in the next commit.
+//! `docs/verification/MODERATION-COMMANDS.md` describes what this module enforces.
+//!
+//! The functions here are plain (synchronous) functions over small traits: the member
+//! facts ([`MemberFacts`]), the Discord actions ([`Actions`]), the clock ([`Clock`]),
+//! the staff alert sink ([`StaffAlerter`]) and the case store ([`Cases`], the MO1
+//! repository). They hold no serenity types, read no clock of their own and take no
+//! randomness, so the whole module is testable offline. Registering a poise command is
+//! the wiring card's job; nothing here is registered.
+//!
+//! The order of operations is the point of this module and is enforced in one place,
+//! [`act`]:
+//! 1. the feature must be on and the call must come from the home guild;
+//! 2. the actor must be staff;
+//! 3. [`policy::check`] decides, and its refusal code is the answer;
+//! 4. in shadow mode nothing happens and the reply says what would have happened;
+//! 5. the Discord action runs;
+//! 6. only after it SUCCEEDED is the case written.
+//!
+//! Replies and alerts carry stable codes only. The reason text is stored in the case
+//! and never echoed into a reply, an alert or a `Debug` output.
 
 use super::config::ModerationSettings;
 use super::policy::{self, Action, Member, Refusal};
@@ -14,40 +31,78 @@ pub const MAX_HISTORY: u32 = 20;
 /// The status a freshly written case carries.
 const CASE_STATUS: &str = "open";
 
+// ---------------------------------------------------------------------------
+// Codes
+// ---------------------------------------------------------------------------
+
 /// Stable result codes of the moderation commands.
+///
+/// Every code is a lower-case word. No code carries a name, an id or the reason text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Code {
+    /// The feature is switched off.
     Disabled,
+    /// No home guild is configured, so nothing is served.
     NoHomeGuild,
+    /// The call came from another guild.
     WrongGuild,
+    /// The actor is not staff (or is the bot account).
     ActorNotStaff,
+    /// The target is not a member of the guild.
     TargetNotFound,
+    /// An id was zero or missing.
     InvalidId,
+    /// The duration could not be read.
     InvalidDuration,
+    /// A reason is required and none was given.
     ReasonRequired,
+    /// The policy refused; the detail carries the policy's own code.
     Refused,
+    /// The target is a bot account.
     TargetIsBotAccount,
+    /// The actor is a bot account.
     ActorIsBotAccount,
+    /// The case was written.
     Warned,
+    /// The note was written.
     Noted,
+    /// The timeout was applied and recorded.
     TimedOut,
+    /// The member was kicked and recorded.
     Kicked,
+    /// The member was banned and recorded.
     Banned,
+    /// The member was unbanned and recorded.
     Unbanned,
+    /// Shadow mode: a warn would have been written.
     WouldWarn,
+    /// Shadow mode: a note would have been written.
     WouldNote,
+    /// Shadow mode: a timeout would have been applied.
     WouldTimeout,
+    /// Shadow mode: a kick would have happened.
     WouldKick,
+    /// Shadow mode: a ban would have happened.
     WouldBan,
+    /// Shadow mode: an unban would have happened.
     WouldUnban,
+    /// The case was found.
     CaseFound,
+    /// There is no such case in this guild.
     CaseNotFound,
+    /// The history was read and has at least one case.
     HistoryListed,
+    /// The history was read and is empty.
     HistoryEmpty,
+    /// Discord refused the action: the bot may not do it.
     DiscordForbidden,
+    /// Discord refused the action: the member is not there.
     DiscordNotFound,
+    /// Discord refused the action for another reason.
     DiscordFailed,
+    /// The action happened but the case could not be written.
     CaseNotRecorded,
+    /// The case store could not be read.
     StoreFailed,
 }
 
@@ -92,6 +147,10 @@ impl Code {
 }
 
 /// The answer of one command.
+///
+/// `ephemeral` is always true: the type has no way to build a public answer. `text`
+/// carries the stable code and, for `case` and `history`, the case data (id, action
+/// code and timestamp). It never carries the reason text, a name or a member id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
     /// The reply text.
@@ -126,7 +185,14 @@ impl Answer {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Facts
+// ---------------------------------------------------------------------------
+
 /// What the command knows about one member of the guild.
+///
+/// The caller fills this in from Discord (see [`super::discord`]) or from a fake. The
+/// command trusts it: the policy decides on these facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemberInfo {
     /// The member's id. Never zero.
@@ -165,6 +231,10 @@ pub trait MemberFacts {
     fn guild_owner(&self, guild: u64) -> u64;
 }
 
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
 /// Why a Discord action failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionError {
@@ -177,6 +247,8 @@ pub enum ActionError {
 }
 
 /// The Discord actions the command performs.
+///
+/// The audit-log reason is a fixed string; it never carries user-written text.
 pub trait Actions {
     /// Times a member out until `until` (unix seconds).
     fn timeout(
@@ -194,7 +266,11 @@ pub trait Actions {
     fn unban(&mut self, guild: u64, target: u64, audit_reason: &str) -> Result<(), ActionError>;
 }
 
-/// The source of "now", in unix seconds.
+// ---------------------------------------------------------------------------
+// Clock, alerts, cases
+// ---------------------------------------------------------------------------
+
+/// The source of "now", in unix seconds. The command never reads the system clock.
 pub trait Clock {
     /// The current time.
     fn now(&self) -> i64;
@@ -233,6 +309,10 @@ pub struct Env<'a> {
     /// The one guild these commands serve. `None` (or zero) serves nothing.
     pub home_guild: Option<u64>,
 }
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
 
 /// `/mod warn <user> [reason]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,41 +416,109 @@ pub struct HistoryRequest {
     pub target: u64,
 }
 
-/// The units a duration may use.
+// ---------------------------------------------------------------------------
+// The duration
+// ---------------------------------------------------------------------------
+
+/// The units a duration may use. Only ASCII digits and one of these letters are
+/// accepted: no sign, no space, no decimal point, no exponent, no Unicode digit.
 const DURATION_UNITS: [(char, u64); 4] = [('s', 1), ('m', 60), ('h', 3_600), ('d', 86_400)];
 
 /// Reads a duration such as `10m`, `2h` or `3d` into seconds.
+///
+/// The spelling must be ASCII digits followed by exactly one unit letter (`s`, `m`,
+/// `h`, `d`). Everything else is refused with [`Code::InvalidDuration`]: a sign, a
+/// space, a decimal point, an exponent, a Unicode digit, an empty string or a missing
+/// unit.
+///
+/// The length is NOT decided here. The result may be zero or longer than 28 days; the
+/// policy refuses those (`duration_required`, `timeout_too_long`), so one place owns
+/// the bound. The number is read with saturation, so a digit string that does not fit
+/// in a `u64` becomes the largest number there is and is refused as too long.
 pub fn parse_duration(text: &str) -> Result<u64, Code> {
-    unimplemented!("RED stub")
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return Err(Code::InvalidDuration);
+    };
+    if !first.is_ascii_digit() {
+        return Err(Code::InvalidDuration);
+    }
+    let digits = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let unit = text[digits..].chars().next();
+    let Some(unit) = unit else {
+        return Err(Code::InvalidDuration);
+    };
+    // Exactly one unit letter, and nothing after it.
+    if text[digits..].chars().count() != 1 {
+        return Err(Code::InvalidDuration);
+    }
+    let Some((_, seconds)) = DURATION_UNITS.iter().find(|(letter, _)| *letter == unit) else {
+        return Err(Code::InvalidDuration);
+    };
+    let number = text[..digits].parse::<u64>().unwrap_or(u64::MAX);
+    Ok(number.saturating_mul(*seconds))
 }
 
+// ---------------------------------------------------------------------------
+// The gates
+// ---------------------------------------------------------------------------
+
 /// Checks that the call comes from the one guild these commands serve.
+///
+/// A missing or zero home guild serves nothing: the feature is not wired to a guild,
+/// so it may not act on any of them.
 fn check_guild(home_guild: Option<u64>, guild: u64) -> Result<(), Code> {
-    unimplemented!("RED stub")
+    match home_guild {
+        None | Some(0) => Err(Code::NoHomeGuild),
+        Some(home) if home == guild => Ok(()),
+        Some(_) => Err(Code::WrongGuild),
+    }
 }
 
 /// The staff gate, shared by every subcommand.
-fn staff_gate(
-    actor: MemberInfo,
-    bot: MemberInfo,
-    guild_owner_id: u64,
-) -> Result<(), Refusal> {
-    unimplemented!("RED stub")
+///
+/// This asks the policy for the actor rules only: the actor must not be the bot
+/// account, and must be staff or the guild owner (the flag AND the id must agree).
+/// `policy::check` cannot be used for this alone, because it always evaluates a target
+/// and every target a read-only command has (the actor, the bot, the owner) is refused
+/// by the policy for reasons that have nothing to do with reading a case.
+fn staff_gate(actor: MemberInfo, bot: MemberInfo, guild_owner_id: u64) -> Result<(), Refusal> {
+    if [actor.id, bot.id, guild_owner_id].contains(&0) {
+        return Err(Refusal::InvalidId);
+    }
+    let owner_actor = actor.is_owner && actor.id == guild_owner_id;
+    if actor.id == bot.id || !(actor.is_staff || owner_actor) {
+        return Err(Refusal::ActorNotStaff);
+    }
+    Ok(())
 }
 
 /// Maps a policy refusal to the answer.
 fn refused(refusal: Refusal) -> Answer {
-    unimplemented!("RED stub")
+    Answer::with(Code::Refused, refusal.code())
 }
 
-/// The audit-log reason of an action.
+/// The audit-log reason of an action. A fixed string; never the reason text.
 fn audit_reason(action: Action) -> &'static str {
-    unimplemented!("RED stub")
+    match action {
+        Action::Warn => "mod warn",
+        Action::Note => "mod note",
+        Action::Timeout => "mod timeout",
+        Action::Kick => "mod kick",
+        Action::Ban => "mod ban",
+        Action::Unban => "mod unban",
+    }
 }
 
 /// The code a Discord failure answers with.
 fn discord_code(error: ActionError) -> Code {
-    unimplemented!("RED stub")
+    match error {
+        ActionError::NotFound => Code::DiscordNotFound,
+        ActionError::Forbidden => Code::DiscordForbidden,
+        ActionError::Failed => Code::DiscordFailed,
+    }
 }
 
 /// One acting subcommand, reduced to a single shape.
@@ -383,75 +531,343 @@ struct Act {
     duration_secs: Option<u64>,
 }
 
-/// Runs one acting subcommand.
+/// Runs one acting subcommand. The order of the steps here is the contract.
 fn act(env: &mut Env<'_>, request: &Act) -> Answer {
-    unimplemented!("RED stub")
+    // 1. The feature must be on.
+    if env.settings.effective_mode() == crate::settings::Mode::Off {
+        return Answer::new(Code::Disabled);
+    }
+    // 2. Only the home guild is served.
+    if let Err(code) = check_guild(env.home_guild, request.guild) {
+        return Answer::new(code);
+    }
+    // 3. The facts. An actor that cannot be resolved holds no staff role; a bot
+    //    account that cannot be resolved means the ids the policy needs are missing.
+    let Some(actor) = env.facts.actor(request.guild, request.actor) else {
+        return Answer::new(Code::ActorNotStaff);
+    };
+    let Some(bot) = env.facts.bot(request.guild) else {
+        return Answer::new(Code::InvalidId);
+    };
+    let guild_owner_id = env.facts.guild_owner(request.guild);
+    // The target's facts. An unban may name somebody who is not a member (the ban is
+    // what is being lifted), and unban skips the owner and hierarchy rules, so the
+    // missing facts are harmless there. Every other action needs them.
+    let target = match env.facts.target(request.guild, request.target) {
+        Some(info) => info,
+        None => {
+            if request.action == Action::Unban {
+                MemberInfo {
+                    id: request.target,
+                    is_staff: false,
+                    top_role_position: i64::MIN,
+                    is_owner: false,
+                    is_bot: false,
+                }
+            } else {
+                return Answer::new(Code::TargetNotFound);
+            }
+        }
+    };
+
+    // 4. The policy decides. Its refusal is the answer, and nothing has happened yet.
+    //    The policy also owns the staff gate: a caller who is neither staff nor the
+    //    guild owner (and never the bot account) is refused with `actor_not_staff`.
+    let check = policy::CheckRequest {
+        action: request.action,
+        actor: actor.as_policy_member(),
+        target: target.as_policy_member(),
+        bot: bot.as_policy_member(),
+        guild_owner_id,
+        duration_secs: request.duration_secs,
+        reason: &request.reason,
+    };
+    if let Err(refusal) = policy::check(&check) {
+        return refused(refusal);
+    }
+    // 5. A bot account is never a moderator and never a target. The policy only knows
+    //    the bot account by its id, so this is the command's own rule.
+    if actor.is_bot {
+        return Answer::new(Code::ActorIsBotAccount);
+    }
+    if target.is_bot {
+        return Answer::new(Code::TargetIsBotAccount);
+    }
+    // 6. A reason is required when the configuration says so. The policy has already
+    //    refused a missing reason for a kick or a ban.
+    if env.settings.reason_required && request.reason.trim().is_empty() {
+        return Answer::new(Code::ReasonRequired);
+    }
+
+    let now = env.clock.now();
+    // 7. In shadow mode nothing happens and the reply says what would have happened.
+    if env.settings.effective_mode() == crate::settings::Mode::Shadow {
+        return Answer::new(shadow_code(request.action));
+    }
+
+    // 7. The Discord action. Warn and Note have none: they are only a record.
+    if let Err(error) = perform(env, request, now) {
+        // Nothing is written: the stored case must never claim an action that did not
+        // happen.
+        return Answer::new(discord_code(error));
+    }
+
+    // 8. Only now is the case written.
+    let new = NewCase {
+        guild: request.guild,
+        target: request.target,
+        actor: request.actor,
+        action: request.action.code().to_string(),
+        reason: request.reason.trim().to_string(),
+        duration_secs: request.duration_secs,
+        created_at: now,
+        status: CASE_STATUS.to_string(),
+    };
+    match env.cases.open_case(&new) {
+        Ok(_id) => Answer::new(done_code(request.action)),
+        Err(error) => {
+            // The action happened but the record did not: staff are told once, with a
+            // stable code.
+            env.alerter.alert(Code::CaseNotRecorded.as_str());
+            Answer::with(Code::CaseNotRecorded, error.code())
+        }
+    }
 }
 
 /// Performs the Discord action of a subcommand, if it has one.
 fn perform(env: &mut Env<'_>, request: &Act, now: i64) -> Result<(), ActionError> {
-    unimplemented!("RED stub")
+    let reason = audit_reason(request.action);
+    match request.action {
+        Action::Warn | Action::Note => Ok(()),
+        Action::Timeout => {
+            let secs = request.duration_secs.unwrap_or(0);
+            let until = now.saturating_add(secs as i64);
+            env.actions
+                .timeout(request.guild, request.target, until, reason)
+        }
+        Action::Kick => env.actions.kick(request.guild, request.target, reason),
+        Action::Ban => env.actions.ban(request.guild, request.target, reason),
+        Action::Unban => env.actions.unban(request.guild, request.target, reason),
+    }
 }
 
 /// The code a shadow run answers with.
 fn shadow_code(action: Action) -> Code {
-    unimplemented!("RED stub")
+    match action {
+        Action::Warn => Code::WouldWarn,
+        Action::Note => Code::WouldNote,
+        Action::Timeout => Code::WouldTimeout,
+        Action::Kick => Code::WouldKick,
+        Action::Ban => Code::WouldBan,
+        Action::Unban => Code::WouldUnban,
+    }
 }
 
 /// The code a finished action answers with.
 fn done_code(action: Action) -> Code {
-    unimplemented!("RED stub")
+    match action {
+        Action::Warn => Code::Warned,
+        Action::Note => Code::Noted,
+        Action::Timeout => Code::TimedOut,
+        Action::Kick => Code::Kicked,
+        Action::Ban => Code::Banned,
+        Action::Unban => Code::Unbanned,
+    }
 }
+
+// ---------------------------------------------------------------------------
+// The commands
+// ---------------------------------------------------------------------------
 
 /// `/mod warn <user> [reason]`: records a warning. No Discord action.
 pub fn warn(env: &mut Env<'_>, req: &WarnRequest) -> Answer {
-    unimplemented!("RED stub")
+    act(
+        env,
+        &Act {
+            action: Action::Warn,
+            guild: req.guild,
+            actor: req.actor,
+            target: req.target,
+            reason: req.reason.clone(),
+            duration_secs: None,
+        },
+    )
 }
 
 /// `/mod note <user> [reason]`: records a note. No Discord action.
 pub fn note(env: &mut Env<'_>, req: &NoteRequest) -> Answer {
-    unimplemented!("RED stub")
+    act(
+        env,
+        &Act {
+            action: Action::Note,
+            guild: req.guild,
+            actor: req.actor,
+            target: req.target,
+            reason: req.reason.clone(),
+            duration_secs: None,
+        },
+    )
 }
 
 /// `/mod timeout <user> <duration> [reason]`: times the member out, then records it.
 pub fn timeout(env: &mut Env<'_>, req: &TimeoutRequest) -> Answer {
-    unimplemented!("RED stub")
+    let duration_secs = match parse_duration(&req.duration) {
+        Ok(secs) => secs,
+        Err(code) => return Answer::new(code),
+    };
+    act(
+        env,
+        &Act {
+            action: Action::Timeout,
+            guild: req.guild,
+            actor: req.actor,
+            target: req.target,
+            reason: req.reason.clone(),
+            duration_secs: Some(duration_secs),
+        },
+    )
 }
 
 /// `/mod kick <user> [reason]`: kicks the member, then records it.
 pub fn kick(env: &mut Env<'_>, req: &KickRequest) -> Answer {
-    unimplemented!("RED stub")
+    act(
+        env,
+        &Act {
+            action: Action::Kick,
+            guild: req.guild,
+            actor: req.actor,
+            target: req.target,
+            reason: req.reason.clone(),
+            duration_secs: None,
+        },
+    )
 }
 
 /// `/mod ban <user> [reason]`: bans the member, then records it.
 pub fn ban(env: &mut Env<'_>, req: &BanRequest) -> Answer {
-    unimplemented!("RED stub")
+    act(
+        env,
+        &Act {
+            action: Action::Ban,
+            guild: req.guild,
+            actor: req.actor,
+            target: req.target,
+            reason: req.reason.clone(),
+            duration_secs: None,
+        },
+    )
 }
 
 /// `/mod unban <user> [reason]`: lifts the ban, then records it.
 pub fn unban(env: &mut Env<'_>, req: &UnbanRequest) -> Answer {
-    unimplemented!("RED stub")
+    act(
+        env,
+        &Act {
+            action: Action::Unban,
+            guild: req.guild,
+            actor: req.actor,
+            target: req.target,
+            reason: req.reason.clone(),
+            duration_secs: None,
+        },
+    )
 }
 
 /// `/mod case <id>`: shows one case of this guild.
+///
+/// The reply carries the case id, the action code and the timestamp. It carries no
+/// reason, no actor and no target.
 pub fn case(env: &mut Env<'_>, req: &CaseRequest) -> Answer {
-    unimplemented!("RED stub")
+    if let Some(answer) = read_gate(env, req.guild, req.actor) {
+        return answer;
+    }
+    if req.case_id <= 0 {
+        return Answer::new(Code::InvalidId);
+    }
+    match env.cases.get(req.guild, req.case_id) {
+        Ok(Some(case)) => Answer {
+            text: format!("{} {} {}", case.id, case.action.code(), case.created_at),
+            ephemeral: true,
+            code: Code::CaseFound,
+            detail: None,
+        },
+        Ok(None) => Answer::new(Code::CaseNotFound),
+        Err(error) => Answer::with(Code::StoreFailed, error.code()),
+    }
 }
 
 /// `/mod history <user>`: shows the cases of one member of this guild.
+///
+/// The reply carries the case id, the action code and the timestamp of every case. It
+/// carries no reason, no actor and no target.
 pub fn history(env: &mut Env<'_>, req: &HistoryRequest) -> Answer {
-    unimplemented!("RED stub")
+    if let Some(answer) = read_gate(env, req.guild, req.actor) {
+        return answer;
+    }
+    if req.target == 0 {
+        return Answer::new(Code::InvalidId);
+    }
+    match env
+        .cases
+        .list_for_target(req.guild, req.target, MAX_HISTORY)
+    {
+        Ok(cases) => {
+            if cases.is_empty() {
+                return Answer::new(Code::HistoryEmpty);
+            }
+            let mut text = format!("{} cases", cases.len());
+            for case in cases {
+                text.push_str(&format!(
+                    "\n{} {} {}",
+                    case.id,
+                    case.action.code(),
+                    case.created_at
+                ));
+            }
+            Answer {
+                text,
+                ephemeral: true,
+                code: Code::HistoryListed,
+                detail: None,
+            }
+        }
+        Err(error) => Answer::with(Code::StoreFailed, error.code()),
+    }
 }
 
-/// The gate of the two read-only commands.
+/// The gate of the two read-only commands: the feature must be on, the call must come
+/// from the home guild, and the actor must be staff.
+///
+/// The staff refusal carries the policy's own code (`actor_not_staff`), so the two
+/// read-only commands answer exactly like the acting ones.
 fn read_gate(env: &mut Env<'_>, guild: u64, actor_id: u64) -> Option<Answer> {
-    unimplemented!("RED stub")
+    if env.settings.effective_mode() == crate::settings::Mode::Off {
+        return Some(Answer::new(Code::Disabled));
+    }
+    if let Err(code) = check_guild(env.home_guild, guild) {
+        return Some(Answer::new(code));
+    }
+    let Some(actor) = env.facts.actor(guild, actor_id) else {
+        return Some(Answer::new(Code::ActorNotStaff));
+    };
+    let Some(bot) = env.facts.bot(guild) else {
+        return Some(Answer::new(Code::InvalidId));
+    };
+    let guild_owner_id = env.facts.guild_owner(guild);
+    if let Err(refusal) = staff_gate(actor, bot, guild_owner_id) {
+        return Some(refused(refusal));
+    }
+    if actor.is_bot {
+        return Some(Answer::new(Code::ActorIsBotAccount));
+    }
+    None
 }
 
 /// The status of a stored case, as a stable word.
 pub fn status_code(status: Status) -> &'static str {
     status.code()
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,7 +1010,12 @@ mod tests {
                 None => Ok(()),
             }
         }
-        fn unban(&mut self, guild: u64, target: u64, audit_reason: &str) -> Result<(), ActionError> {
+        fn unban(
+            &mut self,
+            guild: u64,
+            target: u64,
+            audit_reason: &str,
+        ) -> Result<(), ActionError> {
             self.calls.push(Call {
                 action: "unban",
                 guild,
@@ -737,7 +1158,12 @@ mod tests {
         fn get(&self, guild: u64, id: i64) -> Result<Option<Case>, RepoError> {
             Repository::get(self, guild, id)
         }
-        fn list_for_target(&self, guild: u64, target: u64, limit: u32) -> Result<Vec<Case>, RepoError> {
+        fn list_for_target(
+            &self,
+            guild: u64,
+            target: u64,
+            limit: u32,
+        ) -> Result<Vec<Case>, RepoError> {
             Repository::list_for_target(self, guild, target, limit)
         }
     }
@@ -946,24 +1372,28 @@ mod tests {
         assert!(kick(&mut world.env(), &kick_req()).ephemeral);
         assert!(ban(&mut world.env(), &ban_req()).ephemeral);
         assert!(unban(&mut world.env(), &unban_req()).ephemeral);
-        assert!(case(
-            &mut world.env(),
-            &CaseRequest {
-                guild: GUILD,
-                actor: STAFF,
-                case_id: 1
-            }
-        )
-        .ephemeral);
-        assert!(history(
-            &mut world.env(),
-            &HistoryRequest {
-                guild: GUILD,
-                actor: STAFF,
-                target: TARGET
-            }
-        )
-        .ephemeral);
+        assert!(
+            case(
+                &mut world.env(),
+                &CaseRequest {
+                    guild: GUILD,
+                    actor: STAFF,
+                    case_id: 1
+                }
+            )
+            .ephemeral
+        );
+        assert!(
+            history(
+                &mut world.env(),
+                &HistoryRequest {
+                    guild: GUILD,
+                    actor: STAFF,
+                    target: TARGET
+                }
+            )
+            .ephemeral
+        );
     }
 
     #[test]
@@ -1111,10 +1541,7 @@ mod tests {
             is_owner: false,
             is_bot: false,
         });
-        assert_eq!(
-            note(&mut world.env(), &note_req()).code,
-            Code::Refused
-        );
+        assert_eq!(note(&mut world.env(), &note_req()).code, Code::Refused);
         assert_eq!(world.all_rows().len(), 0);
 
         // timeout
@@ -1509,10 +1936,7 @@ mod tests {
         assert_eq!(world.all_rows().len(), 0);
 
         let mut world = World::shadow();
-        assert_eq!(
-            unban(&mut world.env(), &unban_req()).code,
-            Code::WouldUnban
-        );
+        assert_eq!(unban(&mut world.env(), &unban_req()).code, Code::WouldUnban);
         assert_eq!(world.discord.calls().len(), 0);
         assert_eq!(world.all_rows().len(), 0);
     }
@@ -1573,7 +1997,7 @@ mod tests {
     fn a_reason_with_hidden_characters_is_refused() {
         let mut world = World::live();
         let mut request = warn_req();
-        request.reason = format!("spam\u{202e}ming");
+        request.reason = "spam\u{202e}ming".to_string();
         let answer = warn(&mut world.env(), &request);
         assert_eq!(answer.code, Code::Refused);
         assert_eq!(answer.detail, Some("reason_invalid"));
@@ -1628,7 +2052,11 @@ mod tests {
         assert!(answer.text.contains(&NOW.to_string()), "{}", answer.text);
         assert!(!answer.text.contains(SENTINEL), "{}", answer.text);
         assert!(!answer.text.contains(&STAFF.to_string()), "{}", answer.text);
-        assert!(!answer.text.contains(&TARGET.to_string()), "{}", answer.text);
+        assert!(
+            !answer.text.contains(&TARGET.to_string()),
+            "{}",
+            answer.text
+        );
     }
 
     #[test]
@@ -1682,7 +2110,11 @@ mod tests {
         assert!(answer.text.contains(&NOW.to_string()), "{}", answer.text);
         assert!(!answer.text.contains(SENTINEL), "{}", answer.text);
         assert!(!answer.text.contains(&STAFF.to_string()), "{}", answer.text);
-        assert!(!answer.text.contains(&TARGET.to_string()), "{}", answer.text);
+        assert!(
+            !answer.text.contains(&TARGET.to_string()),
+            "{}",
+            answer.text
+        );
     }
 
     #[test]

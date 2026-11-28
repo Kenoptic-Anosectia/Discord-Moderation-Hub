@@ -174,7 +174,8 @@ mod tests {
         assert!(s.is_usable());
         assert!(s.staff_role_ids.is_empty());
         assert_eq!(s.reason_required, DEFAULT_REASON_REQUIRED);
-        assert!(DEFAULT_REASON_REQUIRED);
+        // The default is "true": a reason is required unless the key says otherwise.
+        const _: () = assert!(DEFAULT_REASON_REQUIRED);
     }
 
     #[test]
@@ -294,10 +295,7 @@ mod tests {
 
     #[test]
     fn duplicate_role_ids_are_deduplicated_and_sorted() {
-        let s = moderation_settings(env(&[(
-            KEY_STAFF_ROLE_IDS,
-            "5000002,5000001,5000002",
-        )]));
+        let s = moderation_settings(env(&[(KEY_STAFF_ROLE_IDS, "5000002,5000001,5000002")]));
         assert_eq!(s.staff_role_ids, vec![ROLE, OTHER_ROLE]);
         assert!(s.is_usable());
     }

@@ -160,12 +160,7 @@ impl Actions for SerenityModeration {
         })
     }
 
-    fn kick(
-        &mut self,
-        guild: u64,
-        target: u64,
-        audit_reason: &str,
-    ) -> Result<(), ActionError> {
+    fn kick(&mut self, guild: u64, target: u64, audit_reason: &str) -> Result<(), ActionError> {
         let http = Arc::clone(&self.http);
         let handle = self.handle.clone();
         let guild_id = s::GuildId::new(guild);
@@ -176,12 +171,7 @@ impl Actions for SerenityModeration {
         })
     }
 
-    fn ban(
-        &mut self,
-        guild: u64,
-        target: u64,
-        audit_reason: &str,
-    ) -> Result<(), ActionError> {
+    fn ban(&mut self, guild: u64, target: u64, audit_reason: &str) -> Result<(), ActionError> {
         let http = Arc::clone(&self.http);
         let handle = self.handle.clone();
         let guild_id = s::GuildId::new(guild);
@@ -193,12 +183,7 @@ impl Actions for SerenityModeration {
         })
     }
 
-    fn unban(
-        &mut self,
-        guild: u64,
-        target: u64,
-        audit_reason: &str,
-    ) -> Result<(), ActionError> {
+    fn unban(&mut self, guild: u64, target: u64, audit_reason: &str) -> Result<(), ActionError> {
         let http = Arc::clone(&self.http);
         let handle = self.handle.clone();
         let guild_id = s::GuildId::new(guild);
@@ -258,10 +243,7 @@ mod tests {
             // nothing that could carry user text.
             assert!(reason.starts_with("mod "), "{reason}");
             let word = reason.trim_start_matches("mod ");
-            assert!(
-                word.chars().all(|c| c.is_ascii_lowercase()),
-                "{reason}"
-            );
+            assert!(word.chars().all(|c| c.is_ascii_lowercase()), "{reason}");
         }
     }
 }
