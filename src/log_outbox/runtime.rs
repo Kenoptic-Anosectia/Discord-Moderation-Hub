@@ -60,7 +60,7 @@ pub const KIND: &str = "log_send";
 /// [`RestartPolicy::RunAgain`]: the row is the truth, a wake-up is disposable, and
 /// a restart may run the job again.
 pub const JOB_KINDS: [(&str, crate::jobs::queue::RestartPolicy); 1] =
-    [(KIND, crate::jobs::queue::RestartPolicy::AtMostOnce)];
+    [(KIND, crate::jobs::queue::RestartPolicy::RunAgain)];
 
 /// How long a claimed row is leased to the worker that claimed it, in seconds.
 ///
