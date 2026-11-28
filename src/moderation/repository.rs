@@ -553,7 +553,8 @@ mod tests {
     #[test]
     fn the_shared_opener_still_refuses_a_reserved_path() {
         let path = scratch("reserved");
-        let err = Repository::open(path.to_str().unwrap(), &[path.clone()]).unwrap_err();
+        let err =
+            Repository::open(path.to_str().unwrap(), std::slice::from_ref(&path)).unwrap_err();
         assert_eq!(err, RepoError::Storage(StorageError::ReservedPath));
     }
 
