@@ -36,7 +36,7 @@
 //! wiring card (the settings live in [`super::config`]).
 
 use super::policy::{classify, is_expired, Disposition, SendFailure};
-use super::store::{LogRow, NewLogRow, Store, StoreError};
+use super::store::{NewLogRow, Store, StoreError};
 
 use std::future::Future;
 use std::pin::Pin;
@@ -417,7 +417,7 @@ pub struct ReconcileReport {
 /// The stable code of an expired row.
 pub const CODE_EXPIRED: &str = "log_expired";
 
-/// What a caller wants logged.
+/// The request a caller wants logged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnqueueRequest<'a> {
     /// The guild the message belongs to.
@@ -431,10 +431,6 @@ pub struct EnqueueRequest<'a> {
     /// True when the caller marked the channel as excluded from logging.
     pub excluded: bool,
 }
-
-/// The row a wake-up names, as the runtime read it. Only used in tests.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SeenRow(pub LogRow);
 
 #[cfg(test)]
 mod tests {
