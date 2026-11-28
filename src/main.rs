@@ -9,6 +9,7 @@ mod flash;
 mod jobs;
 mod levels;
 mod moderation;
+mod log_outbox;
 mod preflight;
 mod preflight_wiring;
 mod privacy_scope;
