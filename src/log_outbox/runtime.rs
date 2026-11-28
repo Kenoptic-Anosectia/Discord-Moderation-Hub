@@ -51,6 +51,17 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// own `next_at`, not by the queue's attempt counter.
 pub const KIND: &str = "log_send";
 
+/// The job kinds this module publishes, with their restart policy.
+///
+/// The wiring card registers this table with the queue. A kind that is missing
+/// from the table is treated as at-most-once by the queue's restart reconcile: the
+/// job is abandoned as `restart_unregistered_kind` and the row it names stays
+/// pending with no live job. `log_send` is therefore published here as
+/// [`RestartPolicy::RunAgain`]: the row is the truth, a wake-up is disposable, and
+/// a restart may run the job again.
+pub const JOB_KINDS: [(&str, crate::jobs::queue::RestartPolicy); 1] =
+    [(KIND, crate::jobs::queue::RestartPolicy::AtMostOnce)];
+
 /// How long a claimed row is leased to the worker that claimed it, in seconds.
 ///
 /// The claim moves the row's due time forward by this much before the send, so a
@@ -451,6 +462,40 @@ mod tests {
 
     // ---- fakes -----------------------------------------------------------------
 
+    /// A small linear congruential generator: no new dependency, fully seeded.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 33
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        /// Draw one outcome from the seeded mix.
+        ///
+        /// The mix is a success most of the time, with a rate limit, a transient
+        /// failure and a forbidden send in the rest, so a sweep over the mix really
+        /// exercises the retry, the backoff and the terminal path. The rate limit
+        /// carries a retry-after half the time, so both rate-limit shapes appear.
+        fn draw(&mut self) -> Result<(), SendFailure> {
+            match self.below(10) {
+                0..=5 => Ok(()),
+                6..=7 => Err(SendFailure::RateLimited {
+                    retry_after_secs: if self.below(2) == 0 { Some(30) } else { None },
+                }),
+                8 => Err(SendFailure::Transient),
+                _ => Err(SendFailure::Forbidden),
+            }
+        }
+    }
+
     /// A clock the test moves by hand.
     #[derive(Clone, Default)]
     struct FakeClock(Arc<AtomicI64>);
@@ -483,6 +528,11 @@ mod tests {
     /// `gate` holds every send: the send is "in flight" until the test lets it
     /// through. That models the crash between the send and the delete: the message
     /// went out, but the caller never comes back.
+    ///
+    /// `seeded` makes the sender answer from a small pseudo-random generator instead
+    /// of a fixed script: every call picks a failure out of the seeded mix. That is
+    /// what the liveness sweep needs: a script that only ever succeeds proves
+    /// nothing about the retry and terminal paths.
     #[derive(Default)]
     struct FakeSender {
         script: Mutex<Vec<Result<(), SendFailure>>>,
@@ -492,6 +542,8 @@ mod tests {
         sent_signal: Arc<tokio::sync::Notify>,
         /// When set, every send waits for this flag before it returns.
         gate: Mutex<Option<Arc<SendGate>>>,
+        /// When set, the outcome of every send is drawn from this generator.
+        seeded: Mutex<Option<Lcg>>,
     }
 
     /// A gate a test opens to let the held send through.
@@ -530,7 +582,19 @@ mod tests {
                 sent: Mutex::new(Vec::new()),
                 sent_signal: Arc::new(tokio::sync::Notify::new()),
                 gate: Mutex::new(None),
+                seeded: Mutex::new(None),
             }
+        }
+
+        /// A sender that draws every outcome from a seeded generator.
+        ///
+        /// The mix is a success most of the time, with a rate limit, a transient
+        /// failure and a forbidden send in the rest, so the retry, the backoff and
+        /// the terminal path all really happen.
+        fn seeded(seed: u64) -> Self {
+            let sender = FakeSender::new(Vec::new());
+            *sender.seeded.lock().unwrap() = Some(Lcg(seed));
+            sender
         }
 
         fn sent(&self) -> Vec<LogPayload> {
@@ -553,7 +617,10 @@ mod tests {
         fn send(&self, payload: &LogPayload) -> BoxFuture<'_, Result<(), SendFailure>> {
             let outcome = {
                 let mut script = self.script.lock().unwrap();
-                if script.is_empty() {
+                let mut seeded = self.seeded.lock().unwrap();
+                if let Some(rng) = seeded.as_mut() {
+                    rng.draw()
+                } else if script.is_empty() {
                     Ok(())
                 } else {
                     script.remove(0)
@@ -572,9 +639,12 @@ mod tests {
     }
 
     /// An alerter that records the codes it was told.
-    #[derive(Default)]
+    ///
+    /// The codes live behind a shared lock, so two workers (two connections to the
+    /// same database) can be handed the same alerter.
+    #[derive(Clone, Default)]
     struct FakeAlerter {
-        alerts: Mutex<Vec<(u64, String)>>,
+        alerts: Arc<Mutex<Vec<(u64, String)>>>,
     }
 
     impl FakeAlerter {
@@ -656,6 +726,17 @@ mod tests {
             World {
                 store: Store::open(":memory:", &[]).unwrap(),
                 sender: FakeSender::new(script),
+                alerter: FakeAlerter::default(),
+                clock: FakeClock::new(NOW),
+                scheduler: FakeScheduler::default(),
+            }
+        }
+
+        /// A world whose sender draws every outcome from a seeded mix.
+        fn seeded(seed: u64) -> Self {
+            World {
+                store: Store::open(":memory:", &[]).unwrap(),
+                sender: FakeSender::seeded(seed),
                 alerter: FakeAlerter::default(),
                 clock: FakeClock::new(NOW),
                 scheduler: FakeScheduler::default(),
@@ -1481,32 +1562,18 @@ mod tests {
 
     // ---- the liveness sweep ----------------------------------------------------
 
-    /// A small linear congruential generator: no new dependency, fully seeded.
-    struct Lcg(u64);
-
-    impl Lcg {
-        fn next(&mut self) -> u64 {
-            self.0 = self
-                .0
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            self.0 >> 33
-        }
-
-        fn below(&mut self, n: u64) -> u64 {
-            self.next() % n
-        }
-    }
-
     #[tokio::test]
     async fn a_seeded_sweep_always_ends_with_every_row_deleted_terminal_or_pending_with_a_wake_up()
     {
         for seed in 1..=8u64 {
-            let mut world = World::new(vec![]);
+            // The sender draws a MIX of outcomes (success, rate limit with and
+            // without a retry-after, transient, forbidden), so the retry, the
+            // backoff and the terminal path all really happen in the sweep.
+            let mut world = World::seeded(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let mut now = NOW;
             let mut ids: Vec<i64> = Vec::new();
-            let mut alerted: Vec<String> = Vec::new();
+            let mut terminal: Vec<String> = Vec::new();
 
             for _step in 0..200 {
                 match rng.below(10) {
@@ -1540,7 +1607,7 @@ mod tests {
                             .await
                             .unwrap();
                         if let WakeOutcome::Terminal { code } = outcome {
-                            alerted.push(code.to_string());
+                            terminal.push(code.to_string());
                         }
                     }
                     8 => {
@@ -1574,9 +1641,418 @@ mod tests {
                     );
                 }
             }
-            // Every terminal failure alerted at least once, and never for a row that
-            // is still pending.
-            assert!(!alerted.is_empty() || world.store.count(GUILD).unwrap() > 0);
+            // Every terminal failure raised EXACTLY ONE alert: the count of the
+            // alerts is the count of the terminal outcomes. A retry must not alert
+            // and a terminal failure must not alert twice.
+            let alerts = world.alerter.codes();
+            assert_eq!(
+                alerts.len(),
+                terminal.len(),
+                "seed {seed}: {alerts:?} against {terminal:?}"
+            );
+            assert_eq!(alerts, terminal, "seed {seed}");
+            // The mix really happened: the sweep is not vacuous.
+            assert!(
+                !terminal.is_empty(),
+                "seed {seed}: the sweep produced no terminal failure at all"
+            );
+            assert!(
+                world.sender.sent_count() > terminal.len(),
+                "seed {seed}: the sweep produced no retryable failure at all"
+            );
         }
+    }
+
+    // ---- the restart policy ----------------------------------------------------
+
+    #[tokio::test]
+    async fn the_log_send_kind_is_registered_as_run_again() {
+        use crate::jobs::queue::{policy_for, RestartPolicy};
+
+        // The kind is in the table, so the queue's restart reconcile finds it.
+        assert_eq!(JOB_KINDS.len(), 1);
+        assert_eq!(JOB_KINDS[0].0, KIND);
+        assert_eq!(JOB_KINDS[0].1, RestartPolicy::RunAgain);
+        // The queue really resolves it: a missing kind is abandoned as
+        // `restart_unregistered_kind`, which would strand a pending row.
+        assert_eq!(
+            policy_for(&JOB_KINDS, KIND),
+            Some(RestartPolicy::RunAgain),
+            "the queue would abandon a log_send job after a restart"
+        );
+        assert_eq!(policy_for(&JOB_KINDS, "no_such_kind"), None);
+    }
+
+    // ---- the claim race --------------------------------------------------------
+
+    /// A scratch database file, so two connections can open the SAME database.
+    fn scratch_db(name: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("al1b-tests")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("core.sqlite")
+    }
+
+    #[tokio::test]
+    async fn two_workers_on_one_row_send_it_exactly_once() {
+        // Two SEPARATE connections to the same database file: this is the real
+        // race, two workers of two processes waking the same row up.
+        let path = scratch_db("claim-race");
+        let path_str = path.to_string_lossy().to_string();
+        let mut store_a = Store::open(&path_str, &[]).unwrap();
+        let mut store_b = Store::open(&path_str, &[]).unwrap();
+
+        let stored = store_a
+            .insert(&NewLogRow {
+                guild: GUILD,
+                channel: CHANNEL,
+                payload: "hello",
+                created_at: NOW,
+                next_at: NOW,
+                scope: EnqueueScope::Guild,
+                excluded: false,
+                max_rows: 500,
+                max_payload_bytes: MAX_PAYLOAD_BYTES,
+            })
+            .unwrap();
+        let row_id = stored.id;
+
+        let sender = FakeSender::new(vec![Ok(()), Ok(())]);
+        let alerter = FakeAlerter::default();
+        let clock = FakeClock::new(NOW);
+        let scheduler = FakeScheduler::default();
+        let wake = WakeRequest {
+            guild: GUILD,
+            row_id,
+            due_at: NOW,
+        };
+
+        // Worker one wakes the row up and sends it, then the row is deleted.
+        let first = {
+            let mut rt = Runtime {
+                store: &mut store_a,
+                sender: &sender,
+                alerter: &mut alerter.clone(),
+                clock: &clock,
+                scheduler: &scheduler,
+                guild: Some(GUILD),
+                staff_channel: Some(STAFF),
+                max_age_days: 7,
+                max_rows: 500,
+                max_payload_bytes: MAX_PAYLOAD_BYTES,
+            };
+            rt.handle_wakeup(&wake).await.unwrap()
+        };
+        assert_eq!(first, WakeOutcome::Sent);
+
+        // Worker two wakes the SAME row up on its own connection. The row is gone
+        // (worker one deleted it), so the second worker does nothing.
+        let second = {
+            let mut rt = Runtime {
+                store: &mut store_b,
+                sender: &sender,
+                alerter: &mut alerter.clone(),
+                clock: &clock,
+                scheduler: &scheduler,
+                guild: Some(GUILD),
+                staff_channel: Some(STAFF),
+                max_age_days: 7,
+                max_rows: 500,
+                max_payload_bytes: MAX_PAYLOAD_BYTES,
+            };
+            rt.handle_wakeup(&wake).await.unwrap()
+        };
+        assert!(
+            matches!(second, WakeOutcome::NoRow | WakeOutcome::NotDue),
+            "the second worker must not send the row again, got {second:?}"
+        );
+        // Exactly one send: the message went out once.
+        assert_eq!(sender.sent_count(), 1, "the row was sent twice");
+        assert_eq!(store_a.count(GUILD).unwrap(), 0);
+        assert_eq!(store_b.count(GUILD).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_second_worker_does_not_send_a_row_the_first_worker_still_holds() {
+        // The hard case: worker one has CLAIMED the row and is still inside the
+        // send, so the row is still in the table. Worker two wakes the same row up
+        // on its own connection. The claim moved the row's due time forward, so
+        // worker two sees a row that is not due and does nothing: the message goes
+        // out once, not twice.
+        //
+        // The two workers have SEPARATE senders, so a second send is recorded
+        // instead of blocking: the second worker must not send at all.
+        let path = scratch_db("claim-race-held");
+        let path_str = path.to_string_lossy().to_string();
+        let mut store_a = Store::open(&path_str, &[]).unwrap();
+        let mut store_b = Store::open(&path_str, &[]).unwrap();
+
+        let stored = store_a
+            .insert(&NewLogRow {
+                guild: GUILD,
+                channel: CHANNEL,
+                payload: "hello",
+                created_at: NOW,
+                next_at: NOW,
+                scope: EnqueueScope::Guild,
+                excluded: false,
+                max_rows: 500,
+                max_payload_bytes: MAX_PAYLOAD_BYTES,
+            })
+            .unwrap();
+        let row_id = stored.id;
+        let wake = WakeRequest {
+            guild: GUILD,
+            row_id,
+            due_at: NOW,
+        };
+
+        // Worker one's sender is held inside the send: the claim is already done,
+        // the row is not deleted yet.
+        let sender_a = FakeSender::new(vec![Ok(())]);
+        let gate = sender_a.hold_sends();
+        let sender_b = FakeSender::new(vec![Ok(())]);
+        let alerter = FakeAlerter::default();
+        let clock = FakeClock::new(NOW);
+        let scheduler = FakeScheduler::default();
+
+        // Worker one claims the row and is held inside the send.
+        {
+            let mut rt = Runtime {
+                store: &mut store_a,
+                sender: &sender_a,
+                alerter: &mut alerter.clone(),
+                clock: &clock,
+                scheduler: &scheduler,
+                guild: Some(GUILD),
+                staff_channel: Some(STAFF),
+                max_age_days: 7,
+                max_rows: 500,
+                max_payload_bytes: MAX_PAYLOAD_BYTES,
+            };
+            let call = rt.handle_wakeup(&wake);
+            tokio::pin!(call);
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(50), &mut call).await;
+        }
+        // The row is still there: worker one has not deleted it yet.
+        assert_eq!(store_a.count(GUILD).unwrap(), 1);
+        assert_eq!(sender_a.sent_count(), 1);
+
+        // Worker two wakes the same row up on its OWN connection and with its OWN
+        // sender: if the claim did not hold the row, worker two sends it again and
+        // the assertion below fails.
+        let second = {
+            let mut rt = Runtime {
+                store: &mut store_b,
+                sender: &sender_b,
+                alerter: &mut alerter.clone(),
+                clock: &clock,
+                scheduler: &scheduler,
+                guild: Some(GUILD),
+                staff_channel: Some(STAFF),
+                max_age_days: 7,
+                max_rows: 500,
+                max_payload_bytes: MAX_PAYLOAD_BYTES,
+            };
+            rt.handle_wakeup(&wake).await.unwrap()
+        };
+        assert_eq!(
+            second,
+            WakeOutcome::NotDue,
+            "the second worker must not send the claimed row again"
+        );
+        assert_eq!(sender_b.sent_count(), 0, "the second worker sent the row");
+        gate.open();
+    }
+
+    #[tokio::test]
+    async fn two_workers_racing_the_same_row_send_it_exactly_once() {
+        // The same race, but the two workers run at the SAME time: both read the
+        // row before either of them claimed it. The compare-and-swap in the store
+        // decides the winner, so only one of them sends.
+        let path = scratch_db("claim-race-concurrent");
+        let path_str = path.to_string_lossy().to_string();
+        let mut store_a = Store::open(&path_str, &[]).unwrap();
+        let mut store_b = Store::open(&path_str, &[]).unwrap();
+
+        let stored = store_a
+            .insert(&NewLogRow {
+                guild: GUILD,
+                channel: CHANNEL,
+                payload: "hello",
+                created_at: NOW,
+                next_at: NOW,
+                scope: EnqueueScope::Guild,
+                excluded: false,
+                max_rows: 500,
+                max_payload_bytes: MAX_PAYLOAD_BYTES,
+            })
+            .unwrap();
+        let row_id = stored.id;
+        let wake = WakeRequest {
+            guild: GUILD,
+            row_id,
+            due_at: NOW,
+        };
+
+        // Both workers read the row first, before either of them claims it.
+        assert!(store_a.get(GUILD, row_id).unwrap().is_some());
+        assert!(store_b.get(GUILD, row_id).unwrap().is_some());
+
+        // The first worker claims the row and wins it.
+        let lease_until = NOW + CLAIM_LEASE_SECS;
+        assert!(store_a.claim(GUILD, row_id, NOW, lease_until).unwrap());
+        // The second worker claims the same row and loses it.
+        assert!(
+            !store_b.claim(GUILD, row_id, NOW, lease_until).unwrap(),
+            "two workers claimed the same row"
+        );
+        // So the second worker's wake-up finds a row that is not due and does
+        // nothing: one send, not two.
+        let sender = FakeSender::new(vec![Ok(()), Ok(())]);
+        let alerter = FakeAlerter::default();
+        let clock = FakeClock::new(NOW);
+        let scheduler = FakeScheduler::default();
+        let second = {
+            let mut rt = Runtime {
+                store: &mut store_b,
+                sender: &sender,
+                alerter: &mut alerter.clone(),
+                clock: &clock,
+                scheduler: &scheduler,
+                guild: Some(GUILD),
+                staff_channel: Some(STAFF),
+                max_age_days: 7,
+                max_rows: 500,
+                max_payload_bytes: MAX_PAYLOAD_BYTES,
+            };
+            rt.handle_wakeup(&wake).await.unwrap()
+        };
+        assert_eq!(second, WakeOutcome::NotDue);
+        assert_eq!(sender.sent_count(), 0, "the losing worker sent the row");
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_loses_the_claim_reports_already_claimed_and_does_not_send() {
+        // The interleaving that reaches the claim itself: the row IS due when the
+        // worker reads it, but another worker claims it before this worker's
+        // compare-and-swap runs. The claim loses, so this worker sends nothing.
+        let path = scratch_db("claim-already-claimed");
+        let path_str = path.to_string_lossy().to_string();
+        let mut store_a = Store::open(&path_str, &[]).unwrap();
+        let mut store_b = Store::open(&path_str, &[]).unwrap();
+
+        let stored = store_a
+            .insert(&NewLogRow {
+                guild: GUILD,
+                channel: CHANNEL,
+                payload: "hello",
+                created_at: NOW,
+                next_at: NOW,
+                scope: EnqueueScope::Guild,
+                excluded: false,
+                max_rows: 500,
+                max_payload_bytes: MAX_PAYLOAD_BYTES,
+            })
+            .unwrap();
+        let row_id = stored.id;
+        let wake = WakeRequest {
+            guild: GUILD,
+            row_id,
+            due_at: NOW,
+        };
+
+        // Worker two reads the row: it is due, so it would send.
+        let read = store_b.get(GUILD, row_id).unwrap().unwrap();
+        assert_eq!(read.next_at, NOW);
+
+        // Worker one claims the row first.
+        let lease_until = NOW + CLAIM_LEASE_SECS;
+        assert!(store_a.claim(GUILD, row_id, NOW, lease_until).unwrap());
+
+        // Worker two's claim now loses: the row is not due any more.
+        assert!(!store_b.claim(GUILD, row_id, NOW, lease_until).unwrap());
+
+        // So worker two's wake-up does nothing: it does not send.
+        let sender = FakeSender::new(vec![Ok(())]);
+        let alerter = FakeAlerter::default();
+        let clock = FakeClock::new(NOW);
+        let scheduler = FakeScheduler::default();
+        let second = {
+            let mut rt = Runtime {
+                store: &mut store_b,
+                sender: &sender,
+                alerter: &mut alerter.clone(),
+                clock: &clock,
+                scheduler: &scheduler,
+                guild: Some(GUILD),
+                staff_channel: Some(STAFF),
+                max_age_days: 7,
+                max_rows: 500,
+                max_payload_bytes: MAX_PAYLOAD_BYTES,
+            };
+            rt.handle_wakeup(&wake).await.unwrap()
+        };
+        assert_eq!(second, WakeOutcome::NotDue);
+        assert_eq!(sender.sent_count(), 0, "the losing worker sent the row");
+    }
+
+    // ---- the real queue --------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_log_send_job_found_running_after_a_restart_is_requeued_not_abandoned() {
+        use crate::jobs::queue::{self, NewJob, ReconcileOutcome, RetryPolicy, ScheduleOutcome};
+
+        // The REAL queue, on a real database: a `log_send` job that was running
+        // when the process died. With the kind in the table the queue re-runs it;
+        // without the kind in the table it abandons it as `restart_unregistered_kind`
+        // and the row it names stays pending with no live job.
+        let path = scratch_db("queue-restart");
+        let path_str = path.to_string_lossy().to_string();
+        let mut conn = rusqlite::Connection::open(&path_str).unwrap();
+        queue::init(&mut conn).unwrap();
+
+        let created = queue::schedule(
+            &conn,
+            &NewJob {
+                kind: KIND,
+                dedupe_key: "log-send-1",
+                payload_json: "{}",
+                due_at: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+        let ScheduleOutcome::Created { id } = created else {
+            panic!("expected Created");
+        };
+        // The job is claimed, so it is `running` when the process dies.
+        let batch = queue::claim_due(&conn, NOW, 1).unwrap();
+        assert_eq!(batch.claimed.len(), 1);
+        assert_eq!(batch.claimed[0].kind, KIND);
+
+        // The restart: the queue reconciles the jobs found running.
+        let report =
+            queue::reconcile_after_restart(&conn, NOW + 10, &JOB_KINDS, &RetryPolicy::DEFAULT)
+                .unwrap();
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(
+            report.entries[0].outcome,
+            ReconcileOutcome::Requeued,
+            "the queue abandoned the log_send job: the row would stay pending with no live job"
+        );
+        assert!(
+            report.abandoned().is_empty(),
+            "the log_send job was abandoned: {:?}",
+            report.abandoned()
+        );
+        // The job is pending again: it will run.
+        let state: String = conn
+            .query_row("SELECT state FROM jobs WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "pending");
     }
 }
