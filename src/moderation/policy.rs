@@ -116,11 +116,73 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-/// Decide whether the request is allowed. First failing rule wins; see the module doc of
-/// `docs/verification/MODERATION-CASES.md` for the order.
+/// Characters a reason may not contain: control characters other than newline, plus the
+/// text-direction marks/overrides/isolates and line/paragraph separators that can make a
+/// logged reason display as something else.
+fn is_hostile(c: char) -> bool {
+    (c.is_control() && c != '\n')
+        || matches!(
+            c,
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                | '\u{2028}' | '\u{2029}'
+        )
+}
+
+/// Decide whether the request is allowed. The first failing rule wins, in this order:
+/// ids, actor, self, bot account, guild owner, hierarchy, duration, reason.
 pub fn check(req: &CheckRequest<'_>) -> Result<(), Refusal> {
-    let _ = req;
-    Ok(()) // RED stub
+    let CheckRequest {
+        action,
+        actor,
+        target,
+        bot,
+        guild_owner_id,
+        duration_secs,
+        reason,
+    } = *req;
+    if [actor.id, target.id, bot.id, guild_owner_id].contains(&0) {
+        return Err(Refusal::InvalidId);
+    }
+    // Owner privileges need the flag AND the id to agree; protection of the owner needs
+    // only one of them. Both choices fail closed when the caller's facts disagree.
+    let owner_actor = actor.is_owner && actor.id == guild_owner_id;
+    if actor.id == bot.id || !(actor.is_staff || owner_actor) {
+        return Err(Refusal::ActorNotStaff);
+    }
+    if target.id == actor.id {
+        return Err(Refusal::TargetIsSelf);
+    }
+    if target.id == bot.id {
+        return Err(Refusal::TargetIsBotAccount);
+    }
+    if action != Action::Unban && (target.id == guild_owner_id || target.is_owner) {
+        return Err(Refusal::TargetIsGuildOwner);
+    }
+    if matches!(action, Action::Timeout | Action::Kick | Action::Ban) {
+        if !owner_actor && target.top_role_position >= actor.top_role_position {
+            return Err(Refusal::TargetOutranksActor);
+        }
+        if target.top_role_position >= bot.top_role_position {
+            return Err(Refusal::TargetOutranksBot);
+        }
+    }
+    match (action, duration_secs) {
+        (Action::Timeout, None | Some(0)) => return Err(Refusal::DurationRequired),
+        (Action::Timeout, Some(d)) if d > MAX_TIMEOUT_SECS => return Err(Refusal::TimeoutTooLong),
+        (Action::Timeout, Some(_)) | (_, None) => {}
+        (_, Some(_)) => return Err(Refusal::DurationNotAllowed),
+    }
+    if reason.chars().any(is_hostile) {
+        return Err(Refusal::ReasonInvalid);
+    }
+    let trimmed = reason.trim();
+    if trimmed.chars().count() > MAX_REASON_CHARS {
+        return Err(Refusal::ReasonTooLong);
+    }
+    if trimmed.is_empty() && matches!(action, Action::Kick | Action::Ban) {
+        return Err(Refusal::ReasonInvalid);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

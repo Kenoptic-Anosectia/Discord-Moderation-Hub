@@ -176,8 +176,84 @@ impl std::fmt::Debug for Case {
 
 /// Applies the moderation migrations (idempotent). Returns the resulting schema version.
 pub fn migrate(conn: &mut Connection) -> Result<u32, RepoError> {
-    let _ = conn;
-    Ok(0) // RED stub
+    Ok(storage::migrate(conn, FEATURE, MIGRATIONS)?)
+}
+
+fn int(v: Value) -> Result<i64, RepoError> {
+    match v {
+        Value::Integer(i) => Ok(i),
+        _ => Err(RepoError::CorruptRow),
+    }
+}
+
+fn opt_int(v: Value) -> Result<Option<i64>, RepoError> {
+    match v {
+        Value::Null => Ok(None),
+        other => int(other).map(Some),
+    }
+}
+
+fn text(v: Value) -> Result<String, RepoError> {
+    match v {
+        Value::Text(t) => Ok(t),
+        _ => Err(RepoError::CorruptRow),
+    }
+}
+
+/// A stored id: canonical decimal text of a non-zero `u64` (no sign, no leading zeros).
+fn id_text(v: Value) -> Result<u64, RepoError> {
+    let t = text(v)?;
+    match t.parse::<u64>() {
+        Ok(n) if n != 0 && n.to_string() == t => Ok(n),
+        _ => Err(RepoError::CorruptRow),
+    }
+}
+
+/// Turns one raw row (columns in [`COLUMNS`] order) into a validated [`Case`].
+fn decode(row: Vec<Value>) -> Result<Case, RepoError> {
+    let [id, guild, target, actor, action, reason, duration, created_at, expires_at, status]: [Value; 10] =
+        row.try_into().map_err(|_| RepoError::CorruptRow)?;
+    let duration_secs = match opt_int(duration)? {
+        None => None,
+        Some(d) => Some(u64::try_from(d).map_err(|_| RepoError::CorruptRow)?),
+    };
+    Ok(Case {
+        id: int(id)?,
+        guild: id_text(guild)?,
+        target: id_text(target)?,
+        actor: id_text(actor)?,
+        action: Action::parse(&text(action)?).ok_or(RepoError::UnknownAction)?,
+        reason: text(reason)?,
+        duration_secs,
+        created_at: int(created_at)?,
+        expires_at: opt_int(expires_at)?,
+        status: Status::parse(&text(status)?).ok_or(RepoError::UnknownStatus)?,
+    })
+}
+
+fn nonzero(id: u64) -> Result<(), RepoError> {
+    if id == 0 {
+        Err(RepoError::InvalidId)
+    } else {
+        Ok(())
+    }
+}
+
+/// Runs a `SELECT {COLUMNS} ...` and decodes every row; one bad row fails the whole read.
+fn select_cases(
+    conn: &Connection,
+    sql: &str,
+    args: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<Case>, RepoError> {
+    let mut stmt = conn.prepare(sql)?;
+    let raw = stmt
+        .query_map(args, |r| {
+            (0..10)
+                .map(|i| r.get::<_, Value>(i))
+                .collect::<Result<Vec<_>, _>>()
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    raw.into_iter().map(decode).collect()
 }
 
 /// Moderation case store over one core-database connection.
@@ -199,15 +275,50 @@ impl Repository {
     }
 
     /// Records a case and returns its id (monotonic, never reused).
+    ///
+    /// Re-validates ids, action, status and duration itself; nothing is written on refusal.
+    /// `expires_at` is set only for a timeout with a duration: `created_at + duration`,
+    /// saturating at the `i64` limits.
     pub fn open_case(&mut self, new: &NewCase) -> Result<i64, RepoError> {
-        let _ = (&self.conn, new);
-        Err(RepoError::CorruptRow) // RED stub
+        nonzero(new.guild)?;
+        nonzero(new.target)?;
+        nonzero(new.actor)?;
+        let action = Action::parse(&new.action).ok_or(RepoError::InvalidAction)?;
+        let status = Status::parse(&new.status).ok_or(RepoError::InvalidStatus)?;
+        let duration = match new.duration_secs {
+            None => None,
+            Some(d) => Some(i64::try_from(d).map_err(|_| RepoError::InvalidDuration)?),
+        };
+        let expires_at = match (action, duration) {
+            (Action::Timeout, Some(d)) => Some(new.created_at.saturating_add(d)),
+            _ => None,
+        };
+        // One INSERT statement: it either adds the whole row or nothing.
+        self.conn.execute(
+            "INSERT INTO mod_cases (guild, target, actor, action, reason, duration_secs, \
+             created_at, expires_at, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                new.guild.to_string(),
+                new.target.to_string(),
+                new.actor.to_string(),
+                action.code(),
+                new.reason,
+                duration,
+                new.created_at,
+                expires_at,
+                status.code(),
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
     }
 
     /// One case of `guild`, or `Ok(None)` when there is none (including another guild's).
+    /// A stored row that cannot be read back exactly is an error, never a default.
     pub fn get(&self, guild: u64, id: i64) -> Result<Option<Case>, RepoError> {
-        let _ = (guild, id);
-        Err(RepoError::CorruptRow) // RED stub
+        nonzero(guild)?;
+        let sql = format!("SELECT {COLUMNS} FROM mod_cases WHERE guild = ?1 AND id = ?2");
+        let rows = select_cases(&self.conn, &sql, &[&guild.to_string(), &id])?;
+        Ok(rows.into_iter().next())
     }
 
     /// Up to `limit` (at most [`MAX_LIST`]) cases of `target` in `guild`, newest first.
@@ -217,20 +328,61 @@ impl Repository {
         target: u64,
         limit: u32,
     ) -> Result<Vec<Case>, RepoError> {
-        let _ = (guild, target, limit);
-        Err(RepoError::CorruptRow) // RED stub
+        nonzero(guild)?;
+        nonzero(target)?;
+        let sql = format!(
+            "SELECT {COLUMNS} FROM mod_cases WHERE guild = ?1 AND target = ?2 \
+             ORDER BY id DESC LIMIT ?3"
+        );
+        select_cases(
+            &self.conn,
+            &sql,
+            &[
+                &guild.to_string(),
+                &target.to_string(),
+                &i64::from(limit.min(MAX_LIST)),
+            ],
+        )
     }
 
-    /// `open` -> `closed`, exactly once. `Ok(false)` when there is no such open case.
-    pub fn close_case(&mut self, guild: u64, id: i64, now: i64) -> Result<bool, RepoError> {
-        let _ = (guild, id, now);
-        Err(RepoError::CorruptRow) // RED stub
+    /// `open` -> `closed`, exactly once. `Ok(false)` when there is no such open case in
+    /// `guild`. The schema has no closed-at column, so `_now` is accepted but not stored.
+    /// A corrupt row is reported as an error and left as it is.
+    pub fn close_case(&mut self, guild: u64, id: i64, _now: i64) -> Result<bool, RepoError> {
+        nonzero(guild)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = format!("SELECT {COLUMNS} FROM mod_cases WHERE guild = ?1 AND id = ?2");
+        let guild_text = guild.to_string();
+        let Some(case) = select_cases(&tx, &sql, &[&guild_text, &id])?
+            .into_iter()
+            .next()
+        else {
+            return Ok(false);
+        };
+        if case.status != Status::Open {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE mod_cases SET status = 'closed' \
+             WHERE guild = ?1 AND id = ?2 AND status = 'open'",
+            params![guild_text, id],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
     }
 
     /// Marks open timeouts of `guild` whose `expires_at <= now` as `expired`; returns the count.
     pub fn expire_due(&mut self, guild: u64, now: i64) -> Result<u32, RepoError> {
-        let _ = (guild, now);
-        Err(RepoError::CorruptRow) // RED stub
+        nonzero(guild)?;
+        let changed = self.conn.execute(
+            "UPDATE mod_cases SET status = 'expired' \
+             WHERE guild = ?1 AND action = 'timeout' AND status = 'open' \
+             AND typeof(expires_at) = 'integer' AND expires_at <= ?2",
+            params![guild.to_string(), now],
+        )?;
+        Ok(u32::try_from(changed).unwrap_or(u32::MAX))
     }
 }
 
@@ -244,7 +396,6 @@ mod tests {
     const OTHER_TARGET: u64 = 2_000_002;
     const ACTOR: u64 = 3_000_001;
     const SENTINEL: &str = "SENTINEL-REASON-5521";
-    const DAY: i64 = 86_400;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -859,11 +1010,11 @@ mod tests {
             ("target = '007'", RepoError::CorruptRow),
             ("target = '-3'", RepoError::CorruptRow),
             ("actor = '18446744073709551616'", RepoError::CorruptRow),
-            ("actor = 5", RepoError::CorruptRow),
+            ("actor = x'3535'", RepoError::CorruptRow),
             ("action = 'nuke'", RepoError::UnknownAction),
             ("action = 'Warn'", RepoError::UnknownAction),
             ("status = 'zzz'", RepoError::UnknownStatus),
-            ("reason = 5", RepoError::CorruptRow),
+            ("reason = x'41'", RepoError::CorruptRow),
             ("created_at = 'yesterday'", RepoError::CorruptRow),
             ("duration_secs = -5", RepoError::CorruptRow),
             ("expires_at = 'soon'", RepoError::CorruptRow),
@@ -876,7 +1027,7 @@ mod tests {
 
     #[test]
     fn a_null_in_a_required_column_is_corrupt_not_a_default() {
-        let mut repo = mem();
+        let repo = mem();
         raw(&repo, "DROP TABLE mod_cases");
         raw(
             &repo,
@@ -887,7 +1038,6 @@ mod tests {
              VALUES ('1000001','2000001','3000001','warn',NULL,5,'open');",
         );
         assert_eq!(repo.get(1_000_001, 1).unwrap_err(), RepoError::CorruptRow);
-        let _ = &mut repo;
     }
 
     #[test]
@@ -1136,6 +1286,5 @@ mod tests {
             }
             assert_eq!(count(&repo), model.len() as i64);
         }
-        assert!(DAY > 0);
     }
 }
