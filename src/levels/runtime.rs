@@ -1769,6 +1769,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_racing_update_of_an_existing_row_is_not_overwritten_either() {
+        let path = scratch("cas-race-update");
+        let p = path.to_str().unwrap().to_string();
+        let env = Env::with_repo(Repository::open(&p, &[]).unwrap(), Mode::Live);
+        awarded(env.msg(U1).await); // xp 10 at t=1_000_000
+        env.advance(60);
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired2 = fired.clone();
+        *env.rng.hook.lock().unwrap() = Some(Box::new(move || {
+            if fired2.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            // The rival awards (50 XP in total) at the very same second, after our read.
+            let mut rival = Repository::open(&p, &[]).unwrap();
+            let w = AwardWrite {
+                guild: HOME,
+                user: U1,
+                expected: Some(Expected {
+                    xp: 10,
+                    last_award_at: Some(1_000_000),
+                }),
+                new_xp: 50,
+                new_last_award_at: 1_000_060,
+            };
+            assert!(rival.upsert_award(&w).unwrap());
+        }));
+        assert_eq!(env.msg(U1).await, Ok(Observation::Cooldown));
+        let row = env.row(U1).unwrap();
+        assert_eq!(
+            (row.xp, row.last_award_at),
+            (50, Some(1_000_060)),
+            "the rival's write stands; ours was not blindly written over it"
+        );
+    }
+
+    #[tokio::test]
     async fn a_lost_race_without_a_cooldown_awards_on_top_of_the_winner() {
         let path = scratch("cas-race-no-cd");
         let p = path.to_str().unwrap().to_string();
