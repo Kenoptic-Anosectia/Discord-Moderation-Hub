@@ -4,9 +4,7 @@ Card LV1. Module `src/levels/{mod,policy}.rs` - pure, Discord-free decision core
 surface is `LevelCurve` (parse, `xp_to_next`, `total_xp_for_level`, `level_for_xp`),
 `award_message(&XpState, now, roll, &AwardSettings, &LevelCurve)`, `apply_removal(xp, remove)`
 and `reward_plan(&RewardRequest)`. No serenity type, no I/O, no clock read, no randomness:
-`now`, `roll` and every id are passed in.
-
-Rules it enforces:
+`now`, `roll` and every id are passed in. It enforces these rules:
 - The curve is accepted in exactly one spelling, `quadratic:A,B,C`: the literal prefix, three
   comma-separated coefficients, each plain ASCII decimal digits with no sign, space or
   separator. Each coefficient is in `0..=1_000_000` and the three are not all zero. Any other
@@ -22,9 +20,9 @@ Rules it enforces:
   between `min` and `max` and the XP total saturates at `u64::MAX`. No award happens while
   `now - last_award_at` is below the cooldown; at exactly the cooldown it is awarded. A `now`
   EARLIER than the last award (clock skew) awards nothing and leaves the timestamp where it
-  was: it never moves backwards. `apply_removal` saturates at zero, so the level derived from
-  the lower total can go DOWN; it does not touch the roles, the caller turns the new level
-  into a plan.
+  was: it never moves backwards.
+- `apply_removal` saturates at zero, so the level derived from the lower total can go DOWN; it
+  does not touch the roles, the caller turns the new level into a plan.
 - The reward table says which role belongs to which level. The policy derives the role set of
   the old level and of the new level: with `stack`, every reward role at or below that level;
   without it, only the single highest reward role at or below that level. The plan is the
@@ -42,29 +40,31 @@ Each is parsed through a lookup closure: `XP_MESSAGE_MIN` default `15`, plain di
 `XP_COOLDOWN_SECS` default `60`, plain digits, `0..=86400`; `LEVEL_CURVE` default
 `quadratic:5,50,100`, the exact spelling above. A refused key is named, never valued.
 
-Tested: 56 unit tests in `src/levels/policy.rs`. RED evidence: commit `48933b8` ran the suite
+Tested: 59 unit tests in `src/levels/policy.rs`. RED evidence: commit `48933b8` ran the suite
 against a non-functional scaffold - `test result: FAILED. 9 passed; 44 failed`. The 9 that
 passed are the ones the type definitions alone satisfy: the empty-plan cases, the documented
 defaults, the clock-skew and cooldown-skip cases and the monotonic-total case. Then
-implemented in `7fab883`. Three expectations in the first draft were wrong and were corrected
-against the hand computation, not weakened.
+implemented in `7fab883`. Three first-draft expectations were wrong and were corrected, not
+weakened.
 
-Mutation evidence: 7 deliberate mutations, each caught by a named test, each restored from
-`git show HEAD` afterwards. The cooldown boundary (`elapsed < cooldown` -> `elapsed <=
-cooldown`) is caught by `the_award_happens_at_exactly_the_cooldown_limit`; the highest-only
-rule (the non-stacking branch taking the stacking branch) by
-`a_level_up_without_stacking_grants_only_the_highest_reward`; the removal saturation
-(`saturating_sub` -> `checked_sub().unwrap_or(xp)`) by `removal_subtracts_and_saturates_at_zero`;
-the level threshold (`next > total_xp` -> `next >= total_xp`) by
+Mutation evidence: 9 deliberate mutations, each caught by a named test, each restored from
+`git show HEAD` afterwards. The cooldown boundary is caught by
+`the_award_happens_at_exactly_the_cooldown_limit`; the highest-only rule by
+`a_level_up_without_stacking_grants_only_the_highest_reward`; the removal saturation by
+`removal_subtracts_and_saturates_at_zero`; the level threshold by
 `level_for_xp_is_the_level_whose_threshold_was_reached`; the coefficient cap by
-`the_largest_allowed_coefficients_are_accepted`; the protected rule by
-`a_protected_role_is_skipped_and_only_listed` and `a_protected_role_is_never_revoked_either`;
-the award amount by `a_message_awards_the_injected_roll_between_min_and_max`.
+`the_largest_allowed_coefficients_are_accepted`; the protected rule on the grant side and on
+the revoke side by `a_protected_role_is_skipped_and_only_listed` and
+`a_protected_role_is_never_revoked_either`; the award amount by
+`a_message_awards_the_injected_roll_between_min_and_max`; the curve trim and the unset curve
+key by `a_refused_curve_key_is_named_and_never_echoes_the_value` and
+`an_unset_curve_key_takes_the_default_curve`. One mutation SURVIVES and is EQUIVALENT:
+`LevelCurve::default()` -> `LevelCurve::parse(DEFAULT_CURVE)`, the same curve, untellable.
 
 NOT done: no runtime, no Discord registration, no commands, no event wiring, no `.env` /
-`config.rs` change, no persistence (the XP total is plain data for LV2), no `/rank`, no
-`/leaderboard`, no role writes (the plan lists the role ids; the shared role service in
-`src/roles/` performs the grant and the revoke, with its own protected, hierarchy and
-safeword rules). `mod levels;` in `src/main.rs` is the only change outside this module and
-this module is NOT called from `main.rs`: nothing here runs. The module-level
-`#![allow(dead_code)]` in `src/levels/mod.rs` is temporary and wiring card W5 removes it.
+`config.rs` change, no persistence (the XP total is plain data for LV2), no `/rank` or
+`/leaderboard`, no role writes (the plan only lists the role ids; the shared role service in
+`src/roles/` performs the grant and the revoke). `mod levels;` in `src/main.rs` is the only
+change outside this module, and this module is NOT called from `main.rs`: nothing here runs.
+The module-level `#![allow(dead_code)]` in `src/levels/mod.rs` is temporary and wiring card
+W5 removes it.
