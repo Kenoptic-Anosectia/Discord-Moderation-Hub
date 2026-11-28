@@ -8,6 +8,7 @@ mod features;
 mod flash;
 mod jobs;
 mod levels;
+mod moderation;
 mod preflight;
 mod preflight_wiring;
 mod privacy_scope;
