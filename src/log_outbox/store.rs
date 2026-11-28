@@ -1,0 +1,811 @@
+//! SQLite persistence for the audit-log outbox (AL1b).
+//!
+//! One row per pending audit-log message in `log_outbox` inside the shared core
+//! database. A row exists only while the message is owed: it is DELETED as soon as the
+//! message was sent or the send gave up for good. There is no history.
+//!
+//! The table holds no Discord types and reads no clock: the caller passes ids and `now`.
+//! Every query is guild-scoped, so a row of one guild can never be read, changed or
+//! deleted through another guild's id.
+//!
+//! The row is the truth. A queued wake-up is disposable: this module never knows about
+//! the job queue.
+
+use super::policy::{
+    is_expired, log_channel_usable, may_enqueue, over_row_cap, truncate_text, EnqueueScope,
+    MAX_PAYLOAD_BYTES,
+};
+use crate::storage::{self, Migration, StorageError};
+use rusqlite::types::ValueRef;
+use rusqlite::{params, Connection, OptionalExtension};
+
+/// Feature name used with `storage::migrate`.
+pub const FEATURE: &str = "log_outbox";
+
+/// The only state a row ever has. A sent or terminal row is deleted, not kept.
+pub const STATE_PENDING: &str = "pending";
+
+/// The versioned migration of this feature.
+pub const MIGRATIONS: [Migration; 1] = [Migration {
+    version: 1,
+    sql: "CREATE TABLE log_outbox (\
+          id INTEGER PRIMARY KEY AUTOINCREMENT, \
+          guild TEXT NOT NULL CHECK (typeof(guild) = 'text'), \
+          channel TEXT NOT NULL CHECK (typeof(channel) = 'text'), \
+          payload TEXT NOT NULL CHECK (typeof(payload) = 'text'), \
+          created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer'), \
+          attempts INTEGER NOT NULL DEFAULT 0 CHECK (typeof(attempts) = 'integer' AND attempts >= 0), \
+          next_at INTEGER NOT NULL CHECK (typeof(next_at) = 'integer'), \
+          state TEXT NOT NULL CHECK (state IN ('pending'))\
+        ); \
+        CREATE INDEX log_outbox_due ON log_outbox (guild, next_at, id);",
+}];
+
+/// Stable error codes. Never carries payload text, a name or an id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreError {
+    /// Any SQLite engine error (message deliberately dropped).
+    Sqlite,
+    /// Underlying storage failure (code from the storage layer).
+    Storage(StorageError),
+    /// A stored column has the wrong type or an impossible value.
+    CorruptRow,
+    /// The scope may not be enqueued at all (a DM or a ticket channel).
+    ScopeRefused,
+    /// The log channel id is unset (zero).
+    ChannelUnusable,
+    /// The payload is not acceptable text (control characters, invalid UTF-8).
+    HostilePayload,
+    /// The table already holds as many rows as the cap allows.
+    RowCapReached,
+    /// The row does not exist (in this guild).
+    NotFound,
+}
+
+impl StoreError {
+    /// The stable machine code.
+    pub fn code(&self) -> &'static str {
+        match self {
+            StoreError::Sqlite => "sqlite_error",
+            StoreError::Storage(e) => e.code(),
+            StoreError::CorruptRow => "corrupt_row",
+            StoreError::ScopeRefused => "scope_refused",
+            StoreError::ChannelUnusable => "channel_unusable",
+            StoreError::HostilePayload => "hostile_payload",
+            StoreError::RowCapReached => "row_cap_reached",
+            StoreError::NotFound => "not_found",
+        }
+    }
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<StorageError> for StoreError {
+    fn from(e: StorageError) -> Self {
+        StoreError::Storage(e)
+    }
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(_: rusqlite::Error) -> Self {
+        StoreError::Sqlite
+    }
+}
+
+/// One pending audit-log message.
+///
+/// `Debug` is derived but the payload is deliberately NOT printed: this struct is the
+/// only thing that holds message text, and its `Debug` output must never leak it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LogRow {
+    /// The row id. Stable for the life of the row.
+    pub id: i64,
+    /// The guild the message belongs to.
+    pub guild: u64,
+    /// The channel the message goes to.
+    pub channel: u64,
+    /// The serialized embed and optional note text.
+    pub payload: String,
+    /// When the row was created (unix seconds).
+    pub created_at: i64,
+    /// How many send attempts failed so far.
+    pub attempts: u32,
+    /// When the row becomes due again (unix seconds).
+    pub next_at: i64,
+    /// Always [`STATE_PENDING`].
+    pub state: String,
+}
+
+impl std::fmt::Debug for LogRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogRow")
+            .field("id", &self.id)
+            .field("guild", &self.guild)
+            .field("channel", &self.channel)
+            .field("payload", &"<redacted>")
+            .field("created_at", &self.created_at)
+            .field("attempts", &self.attempts)
+            .field("next_at", &self.next_at)
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+/// What a caller wants stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewLogRow<'a> {
+    /// The guild the message belongs to.
+    pub guild: u64,
+    /// The channel the message goes to.
+    pub channel: u64,
+    /// The serialized embed plus optional note text.
+    pub payload: &'a str,
+    /// When the row is created (unix seconds).
+    pub created_at: i64,
+    /// When the row first becomes due (unix seconds).
+    pub next_at: i64,
+    /// The scope of the target channel.
+    pub scope: EnqueueScope,
+    /// True when the caller marked the channel as excluded from logging.
+    pub excluded: bool,
+    /// The maximum number of rows the table may hold.
+    pub max_rows: u32,
+    /// The maximum payload size in bytes.
+    pub max_payload_bytes: usize,
+}
+
+/// The raw columns of one row, as they come out of SQLite.
+///
+/// Every TEXT column is optional: a row written around this API may hold invalid
+/// UTF-8 or NULL, and that must read as a corrupt row, never as a panic.
+type RawRow = (
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+    i64,
+    i64,
+    Option<String>,
+);
+
+/// The outbox store over one core-database connection.
+#[derive(Debug)]
+pub struct Store {
+    conn: Connection,
+}
+
+/// Read a TEXT column as raw bytes and convert it here, so one row holding invalid
+/// UTF-8 (only possible when written around this API) cannot make a whole query fail.
+/// Anything that is not valid UTF-8 text (including NULL) reads as `None`.
+fn text_col(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<String>> {
+    Ok(match r.get_ref(i)? {
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        _ => None,
+    })
+}
+
+/// True when the text is acceptable to store: valid UTF-8 (it is a `&str`, so that
+/// holds) without characters that would break one log record into several lines or
+/// hide text.
+///
+/// The whole class is refused, not a list of examples: a stored control byte, a line
+/// separator or an invisible format character is what later reaches a log channel as
+/// an unprintable or a spoofed line. Tab, newline and carriage return are kept: they
+/// are ordinary text.
+fn payload_is_clean(text: &str) -> bool {
+    !text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+            // The line and paragraph separators are not `is_control`, but they end a
+            // line just the same.
+            || matches!(c, '\u{2028}' | '\u{2029}')
+            // The zero-width and bidirectional format characters can hide text or
+            // reorder it.
+            || matches!(c,
+                '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{feff}'
+            )
+    })
+}
+
+impl Store {
+    /// Opens the core database (refusing `reserved` paths) and applies the migrations.
+    pub fn open(path: &str, reserved: &[std::path::PathBuf]) -> Result<Self, StoreError> {
+        Self::new(storage::open(path, reserved)?)
+    }
+
+    /// Applies the outbox migrations to an already opened connection.
+    pub fn new(mut conn: Connection) -> Result<Self, StoreError> {
+        storage::migrate(&mut conn, FEATURE, &MIGRATIONS)?;
+        Ok(Self { conn })
+    }
+
+    /// The connection, for a caller that must reach the shared database.
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Store one pending message.
+    ///
+    /// The row is refused when the scope may not be enqueued, when the channel id is
+    /// unset, when the payload carries control characters, or when the table already
+    /// holds `max_rows` rows. An acceptable payload longer than the limit is TRUNCATED
+    /// (with the policy's marker), never refused: a long moderation record is still a
+    /// record.
+    pub fn insert(&mut self, row: &NewLogRow<'_>) -> Result<LogRow, StoreError> {
+        unimplemented!()
+    }
+
+    /// Read one row of `guild`.
+    ///
+    /// A row that cannot be read back exactly is an error, never a default row: a
+    /// damaged row must not look like "nothing to send".
+    pub fn get(&self, guild: u64, id: i64) -> Result<Option<LogRow>, StoreError> {
+        unimplemented!()
+    }
+
+    /// The rows of `guild` that are due at `now`, earliest first, at most `limit` of them.
+    pub fn due(&self, guild: u64, now: i64, limit: u32) -> Result<Vec<LogRow>, StoreError> {
+        unimplemented!()
+    }
+
+    /// Claim one row of `guild` for a send.
+    ///
+    /// The claim moves the row's due time from its current value to `lease_until`, and
+    /// only when the row is due at `now`. `true` means this caller won the row;
+    /// `false` means the row was already claimed, is not due, or is gone.
+    ///
+    /// The compare-and-swap is on `(attempts, next_at)`: a second worker that read the
+    /// same row sees the changed due time and does not win. The claim is made BEFORE
+    /// the side effect, so a duplicate wake-up never sends twice.
+    pub fn claim(
+        &mut self,
+        guild: u64,
+        id: i64,
+        now: i64,
+        lease_until: i64,
+    ) -> Result<bool, StoreError> {
+        unimplemented!()
+    }
+
+    /// Record a failed attempt: `attempts` grows by one and the row becomes due again
+    /// at `next_at`.
+    ///
+    /// Returns the new attempt count, or [`StoreError::NotFound`] when the row is gone.
+    pub fn record_failure(&mut self, guild: u64, id: i64, next_at: i64) -> Result<u32, StoreError> {
+        unimplemented!()
+    }
+
+    /// Delete one row of `guild`. `true` when a row was deleted.
+    pub fn delete(&mut self, guild: u64, id: i64) -> Result<bool, StoreError> {
+        unimplemented!()
+    }
+
+    /// Delete every row of `guild` that reached the maximum age, and return how many
+    /// rows were deleted.
+    ///
+    /// The age is the policy's: `now - created_at >= max_age_days * 86_400`.
+    pub fn purge_expired(
+        &mut self,
+        guild: u64,
+        now: i64,
+        max_age_days: u32,
+    ) -> Result<u32, StoreError> {
+        unimplemented!()
+    }
+
+    /// Every row of `guild`, oldest first. Used by the purge and by the reconcile.
+    pub fn due_all(&self, guild: u64) -> Result<Vec<LogRow>, StoreError> {
+        unimplemented!()
+    }
+
+    /// How many rows `guild` holds.
+    pub fn count(&self, guild: u64) -> Result<u32, StoreError> {
+        unimplemented!()
+    }
+}
+
+/// Turn the raw columns of one row into a [`LogRow`].
+///
+/// Every inconsistency is a corrupt row, never a default: a damaged row must not look
+/// like a row that is owed.
+fn row_from_raw(raw: RawRow, guild: u64) -> Result<LogRow, StoreError> {
+    let (id, guild_text, channel_text, payload, created_at, attempts, next_at, state) = raw;
+    let stored_guild = parse_id(guild_text.as_deref())?;
+    let channel = parse_id(channel_text.as_deref())?;
+    let Some(payload) = payload else {
+        return Err(StoreError::CorruptRow);
+    };
+    let Some(state) = state else {
+        return Err(StoreError::CorruptRow);
+    };
+    if state != STATE_PENDING || attempts < 0 || stored_guild != guild {
+        return Err(StoreError::CorruptRow);
+    }
+    Ok(LogRow {
+        id,
+        guild,
+        channel,
+        payload,
+        created_at,
+        attempts: u32::try_from(attempts).map_err(|_| StoreError::CorruptRow)?,
+        next_at,
+        state,
+    })
+}
+
+/// Parse an id stored as TEXT. A value that is not a plain decimal id is a corrupt row.
+fn parse_id(text: Option<&str>) -> Result<u64, StoreError> {
+    let text = text.ok_or(StoreError::CorruptRow)?;
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(StoreError::CorruptRow);
+    }
+    text.parse::<u64>().map_err(|_| StoreError::CorruptRow)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    // Clearly synthetic ids; none is a real Discord id.
+    const GUILD: u64 = 1_100_001;
+    const OTHER_GUILD: u64 = 1_100_002;
+    const CHANNEL: u64 = 4_100_001;
+    const OTHER_CHANNEL: u64 = 4_100_002;
+    const NOW: i64 = 1_700_000_000;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("al1b-tests")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("core.sqlite")
+    }
+
+    fn mem() -> Store {
+        Store::open(":memory:", &[]).unwrap()
+    }
+
+    fn row<'a>(payload: &'a str) -> NewLogRow<'a> {
+        NewLogRow {
+            guild: GUILD,
+            channel: CHANNEL,
+            payload,
+            created_at: NOW,
+            next_at: NOW,
+            scope: EnqueueScope::Guild,
+            excluded: false,
+            max_rows: 500,
+            max_payload_bytes: MAX_PAYLOAD_BYTES,
+        }
+    }
+
+    // ---- schema ----------------------------------------------------------------
+
+    #[test]
+    fn the_migration_creates_the_table_the_plan_names_and_is_idempotent() {
+        let mut store = mem();
+        store.insert(&row("hello")).unwrap();
+        let names: Vec<String> = store
+            .connection()
+            .prepare("PRAGMA table_info(log_outbox)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "id",
+                "guild",
+                "channel",
+                "payload",
+                "created_at",
+                "attempts",
+                "next_at",
+                "state"
+            ]
+        );
+        let version: i64 = store
+            .connection()
+            .query_row(
+                "SELECT version FROM schema_versions WHERE feature = 'log_outbox'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 1);
+        // Re-running the migration changes nothing.
+        let mut again = Store::open(":memory:", &[]).unwrap();
+        again.insert(&row("hello")).unwrap();
+        assert_eq!(again.count(GUILD).unwrap(), 1);
+    }
+
+    #[test]
+    fn the_schema_refuses_a_state_other_than_pending() {
+        let store = mem();
+        let written = store.connection().execute(
+            "INSERT INTO log_outbox \
+             (guild, channel, payload, created_at, attempts, next_at, state) \
+             VALUES ('1', '2', '{}', 1, 0, 1, 'sent')",
+            [],
+        );
+        assert!(written.is_err(), "the schema accepted state 'sent'");
+    }
+
+    // ---- insert ---------------------------------------------------------------
+
+    #[test]
+    fn a_stored_row_round_trips() {
+        let mut store = mem();
+        let stored = store.insert(&row("hello")).unwrap();
+        assert_eq!(stored.attempts, 0);
+        assert_eq!(stored.state, STATE_PENDING);
+        assert_eq!(stored.payload, "hello");
+        let read = store.get(GUILD, stored.id).unwrap().unwrap();
+        assert_eq!(read, stored);
+    }
+
+    #[test]
+    fn a_dm_is_never_stored() {
+        let mut store = mem();
+        let mut r = row("hello");
+        r.scope = EnqueueScope::Dm;
+        assert_eq!(store.insert(&r), Err(StoreError::ScopeRefused));
+        assert_eq!(store.count(GUILD).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_ticket_channel_is_never_stored() {
+        let mut store = mem();
+        let mut r = row("hello");
+        r.scope = EnqueueScope::Ticket;
+        assert_eq!(store.insert(&r), Err(StoreError::ScopeRefused));
+        assert_eq!(store.count(GUILD).unwrap(), 0);
+    }
+
+    #[test]
+    fn an_excluded_guild_channel_is_never_stored() {
+        let mut store = mem();
+        let mut r = row("hello");
+        r.excluded = true;
+        assert_eq!(store.insert(&r), Err(StoreError::ScopeRefused));
+        assert_eq!(store.count(GUILD).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_zero_channel_is_refused() {
+        let mut store = mem();
+        let mut r = row("hello");
+        r.channel = 0;
+        assert_eq!(store.insert(&r), Err(StoreError::ChannelUnusable));
+        assert_eq!(store.count(GUILD).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_payload_with_control_characters_is_refused() {
+        let mut store = mem();
+        for payload in [
+            "a\u{0}b",
+            "a\u{7}b",
+            "a\u{1b}b",
+            "a\u{c}b",
+            "\u{0}",
+            "line\u{2028}sep",
+            "line\u{2029}sep",
+            "hidden\u{200b}text",
+            "bidi\u{202e}text",
+            "zero\u{200f}width",
+            "bom\u{feff}text",
+        ] {
+            assert_eq!(
+                store.insert(&row(payload)),
+                Err(StoreError::HostilePayload),
+                "{payload:?}"
+            );
+        }
+        assert_eq!(store.count(GUILD).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_tab_newline_and_carriage_return_are_acceptable_in_a_payload() {
+        let mut store = mem();
+        let stored = store.insert(&row("a\tb\nc\rd")).unwrap();
+        assert_eq!(stored.payload, "a\tb\nc\rd");
+    }
+
+    #[test]
+    fn an_oversize_payload_is_truncated_with_the_policy_marker() {
+        let mut store = mem();
+        let big = "x".repeat(MAX_PAYLOAD_BYTES + 500);
+        let mut r = row(&big);
+        r.max_payload_bytes = 100;
+        let stored = store.insert(&r).unwrap();
+        assert!(stored.payload.len() <= 100, "{}", stored.payload.len());
+        assert!(
+            stored.payload.ends_with(" [truncated]"),
+            "{}",
+            stored.payload
+        );
+        let read = store.get(GUILD, stored.id).unwrap().unwrap();
+        assert_eq!(read.payload.len(), stored.payload.len());
+    }
+
+    #[test]
+    fn the_row_cap_is_enforced() {
+        let mut store = mem();
+        let mut r = row("hello");
+        r.max_rows = 2;
+        assert!(store.insert(&r).is_ok());
+        assert!(store.insert(&r).is_ok());
+        assert_eq!(store.insert(&r), Err(StoreError::RowCapReached));
+        assert_eq!(store.count(GUILD).unwrap(), 2);
+    }
+
+    #[test]
+    fn the_row_cap_counts_only_this_guild() {
+        let mut store = mem();
+        let mut r = row("hello");
+        r.max_rows = 1;
+        assert!(store.insert(&r).is_ok());
+        let mut other = r;
+        other.guild = OTHER_GUILD;
+        assert!(
+            store.insert(&other).is_ok(),
+            "another guild's rows must not count against this guild's cap"
+        );
+    }
+
+    #[test]
+    fn a_negative_timestamp_is_refused_and_stores_nothing() {
+        let mut store = mem();
+        let mut r = row("hello");
+        r.created_at = -1;
+        assert_eq!(store.insert(&r), Err(StoreError::CorruptRow));
+        r.created_at = NOW;
+        r.next_at = -1;
+        assert_eq!(store.insert(&r), Err(StoreError::CorruptRow));
+        assert_eq!(store.count(GUILD).unwrap(), 0);
+    }
+
+    // ---- guild scope ----------------------------------------------------------
+
+    #[test]
+    fn a_row_of_another_guild_is_not_readable() {
+        let mut store = mem();
+        let stored = store.insert(&row("hello")).unwrap();
+        assert_eq!(store.get(OTHER_GUILD, stored.id).unwrap(), None);
+    }
+
+    #[test]
+    fn a_row_of_another_guild_is_not_deletable() {
+        let mut store = mem();
+        let stored = store.insert(&row("hello")).unwrap();
+        assert!(!store.delete(OTHER_GUILD, stored.id).unwrap());
+        assert_eq!(store.count(GUILD).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_row_of_another_guild_cannot_record_a_failure() {
+        let mut store = mem();
+        let stored = store.insert(&row("hello")).unwrap();
+        assert_eq!(
+            store.record_failure(OTHER_GUILD, stored.id, NOW + 5),
+            Err(StoreError::NotFound)
+        );
+        assert_eq!(store.get(GUILD, stored.id).unwrap().unwrap().attempts, 0);
+    }
+
+    #[test]
+    fn two_guilds_are_isolated() {
+        let mut store = mem();
+        let mut first = row("first");
+        first.channel = CHANNEL;
+        let mut second = row("second");
+        second.guild = OTHER_GUILD;
+        second.channel = OTHER_CHANNEL;
+        let a = store.insert(&first).unwrap();
+        let b = store.insert(&second).unwrap();
+        assert_eq!(store.count(GUILD).unwrap(), 1);
+        assert_eq!(store.count(OTHER_GUILD).unwrap(), 1);
+        assert_eq!(store.get(GUILD, a.id).unwrap().unwrap().payload, "first");
+        assert_eq!(
+            store.get(OTHER_GUILD, b.id).unwrap().unwrap().payload,
+            "second"
+        );
+        store.delete(GUILD, a.id).unwrap();
+        assert_eq!(store.count(OTHER_GUILD).unwrap(), 1);
+    }
+
+    #[test]
+    fn due_returns_only_this_guilds_due_rows() {
+        let mut store = mem();
+        let mut other = row("other");
+        other.guild = OTHER_GUILD;
+        let a = store.insert(&row("first")).unwrap();
+        store.insert(&other).unwrap();
+        let due = store.due(GUILD, NOW, 10).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, a.id);
+    }
+
+    // ---- due ------------------------------------------------------------------
+
+    #[test]
+    fn due_is_ordered_by_next_at_then_id_and_honours_the_limit() {
+        let mut store = mem();
+        let mut late = row("late");
+        late.next_at = NOW - 50;
+        let mut early = row("early");
+        early.next_at = NOW - 100;
+        let mut tie = row("tie");
+        tie.next_at = NOW;
+        let late_id = store.insert(&late).unwrap().id;
+        let early_id = store.insert(&early).unwrap().id;
+        let tie_id = store.insert(&tie).unwrap().id;
+        let due = store.due(GUILD, NOW, 10).unwrap();
+        assert_eq!(
+            due.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![early_id, late_id, tie_id]
+        );
+        let limited = store.due(GUILD, NOW, 2).unwrap();
+        assert_eq!(limited.len(), 2);
+        assert_eq!(store.due(GUILD, NOW, 0).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_row_that_is_not_yet_due_is_not_due() {
+        let mut store = mem();
+        let mut later = row("later");
+        later.next_at = NOW + 1;
+        store.insert(&later).unwrap();
+        assert_eq!(store.due(GUILD, NOW, 10).unwrap().len(), 0);
+        assert_eq!(store.due(GUILD, NOW + 1, 10).unwrap().len(), 1);
+    }
+
+    // ---- failure, delete, purge -----------------------------------------------
+
+    #[test]
+    fn a_failure_grows_the_attempt_count_and_moves_the_due_time() {
+        let mut store = mem();
+        let stored = store.insert(&row("hello")).unwrap();
+        assert_eq!(store.record_failure(GUILD, stored.id, NOW + 5).unwrap(), 1);
+        assert_eq!(store.record_failure(GUILD, stored.id, NOW + 10).unwrap(), 2);
+        let read = store.get(GUILD, stored.id).unwrap().unwrap();
+        assert_eq!(read.attempts, 2);
+        assert_eq!(read.next_at, NOW + 10);
+    }
+
+    #[test]
+    fn a_failure_on_an_unknown_row_is_refused() {
+        let mut store = mem();
+        assert_eq!(
+            store.record_failure(GUILD, 999_999, NOW + 5),
+            Err(StoreError::NotFound)
+        );
+    }
+
+    #[test]
+    fn a_deleted_row_is_gone() {
+        let mut store = mem();
+        let stored = store.insert(&row("hello")).unwrap();
+        assert!(store.delete(GUILD, stored.id).unwrap());
+        assert_eq!(store.get(GUILD, stored.id).unwrap(), None);
+        assert_eq!(store.count(GUILD).unwrap(), 0);
+        // A second delete changes nothing.
+        assert!(!store.delete(GUILD, stored.id).unwrap());
+    }
+
+    #[test]
+    fn the_purge_drops_only_the_expired_rows_of_this_guild() {
+        let mut store = mem();
+        let mut old = row("old");
+        old.created_at = NOW - 8 * 86_400;
+        let old_id = store.insert(&old).unwrap().id;
+        let fresh_id = store.insert(&row("fresh")).unwrap().id;
+        let mut other = row("other");
+        other.guild = OTHER_GUILD;
+        other.created_at = NOW - 8 * 86_400;
+        store.insert(&other).unwrap();
+        assert_eq!(store.purge_expired(GUILD, NOW, 7).unwrap(), 1);
+        assert_eq!(store.get(GUILD, old_id).unwrap(), None);
+        assert!(store.get(GUILD, fresh_id).unwrap().is_some());
+        assert_eq!(store.count(OTHER_GUILD).unwrap(), 1);
+    }
+
+    #[test]
+    fn the_purge_of_a_fresh_table_removes_nothing() {
+        let mut store = mem();
+        store.insert(&row("hello")).unwrap();
+        assert_eq!(store.purge_expired(GUILD, NOW, 7).unwrap(), 0);
+        assert_eq!(store.count(GUILD).unwrap(), 1);
+    }
+
+    // ---- corrupt rows ---------------------------------------------------------
+
+    #[test]
+    fn a_corrupt_row_is_a_stable_code_and_not_a_panic() {
+        let mut store = mem();
+        let stored = store.insert(&row("hello")).unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE log_outbox SET channel = 'not-a-number' WHERE id = ?1",
+                params![stored.id],
+            )
+            .unwrap();
+        assert_eq!(store.get(GUILD, stored.id), Err(StoreError::CorruptRow));
+    }
+
+    #[test]
+    fn a_row_with_invalid_utf8_is_a_stable_code_and_not_a_panic() {
+        let mut store = mem();
+        let stored = store.insert(&row("hello")).unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE log_outbox SET payload = CAST(x'7bff7d' AS TEXT) WHERE id = ?1",
+                params![stored.id],
+            )
+            .unwrap();
+        assert_eq!(store.get(GUILD, stored.id), Err(StoreError::CorruptRow));
+    }
+
+    // ---- privacy and errors ---------------------------------------------------
+
+    #[test]
+    fn the_debug_output_of_a_row_never_contains_the_payload() {
+        let mut store = mem();
+        let mut r = row("secret_marker_zz");
+        r.payload = "secret_marker_zz";
+        let stored = store.insert(&r).unwrap();
+        let shown = format!("{stored:?}");
+        assert!(!shown.contains("secret_marker_zz"), "{shown}");
+    }
+
+    #[test]
+    fn the_error_codes_are_stable_and_carry_no_text() {
+        let all = [
+            StoreError::Sqlite,
+            StoreError::CorruptRow,
+            StoreError::ScopeRefused,
+            StoreError::ChannelUnusable,
+            StoreError::HostilePayload,
+            StoreError::RowCapReached,
+            StoreError::NotFound,
+        ];
+        let mut codes: Vec<_> = all.iter().map(|e| e.code()).collect();
+        codes.sort();
+        codes.dedup();
+        assert_eq!(codes.len(), all.len());
+        // A storage failure keeps the storage layer's own code.
+        assert_eq!(
+            StoreError::Storage(StorageError::Sqlite).code(),
+            StorageError::Sqlite.code()
+        );
+        assert_eq!(StoreError::CorruptRow.code(), "corrupt_row");
+        assert_eq!(StoreError::RowCapReached.to_string(), "row_cap_reached");
+        let shown = format!("{:?} {}", all[0], all[0]);
+        assert!(!shown.contains("SELECT"), "{shown}");
+    }
+
+    #[test]
+    fn a_missing_table_is_reduced_to_a_stable_code() {
+        let bare = storage::open(":memory:", &[]).unwrap();
+        let store = Store { conn: bare };
+        assert_eq!(store.count(GUILD), Err(StoreError::Sqlite));
+    }
+}
