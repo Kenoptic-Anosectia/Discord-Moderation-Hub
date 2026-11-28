@@ -74,8 +74,13 @@ impl std::error::Error for PayloadError {}
 ///
 /// The status is the only thing that decides; the body is never read.
 pub fn failure_for_status(status: u16, retry_after_secs: Option<i64>) -> SendFailure {
-        unimplemented!()
+    match status {
+        429 => SendFailure::RateLimited { retry_after_secs },
+        403 => SendFailure::Forbidden,
+        404 => SendFailure::NotFound,
+        _ => SendFailure::Transient,
     }
+}
 
 /// The failure a serenity error means.
 ///
@@ -84,8 +89,11 @@ pub fn failure_for_status(status: u16, retry_after_secs: Option<i64>) -> SendFai
 /// waited for a 429 before the error surfaced. A failure that is not an HTTP response
 /// is transient.
 pub fn failure_for_serenity(error: &s::Error) -> SendFailure {
-        unimplemented!()
-    }
+    let s::Error::Http(s::http::HttpError::UnsuccessfulRequest(response)) = error else {
+        return SendFailure::Transient;
+    };
+    failure_for_status(response.status_code.as_u16(), None)
+}
 
 /// Read a string field of a JSON object.
 ///
@@ -107,8 +115,42 @@ fn string_field(
 /// Only the listed fields are read. A field of the wrong type is refused, so a
 /// payload that is not plainly valid is refused as a class.
 fn build_embed(value: &serde_json::Value) -> Result<s::builder::CreateEmbed, PayloadError> {
-        unimplemented!()
+    let object = value.as_object().ok_or(PayloadError::Invalid)?;
+    let mut embed = s::builder::CreateEmbed::new();
+    if let Some(title) = string_field(object, "title")? {
+        embed = embed.title(title);
     }
+    if let Some(description) = string_field(object, "description")? {
+        embed = embed.description(description);
+    }
+    if let Some(url) = string_field(object, "url")? {
+        embed = embed.url(url);
+    }
+    if let Some(color) = object.get("color") {
+        let color = color.as_u64().ok_or(PayloadError::Invalid)?;
+        embed = embed.color(color);
+    }
+    if let Some(footer) = string_field(object, "footer")? {
+        embed = embed.footer(s::builder::CreateEmbedFooter::new(footer));
+    }
+    if let Some(author) = string_field(object, "author")? {
+        embed = embed.author(s::builder::CreateEmbedAuthor::new(author));
+    }
+    if let Some(fields) = object.get("fields") {
+        let list = fields.as_array().ok_or(PayloadError::Invalid)?;
+        for field in list {
+            let entry = field.as_object().ok_or(PayloadError::Invalid)?;
+            let name = string_field(entry, "name")?.ok_or(PayloadError::Invalid)?;
+            let value = string_field(entry, "value")?.ok_or(PayloadError::Invalid)?;
+            let inline = match entry.get("inline") {
+                None => false,
+                Some(value) => value.as_bool().ok_or(PayloadError::Invalid)?,
+            };
+            embed = embed.field(name, value, inline);
+        }
+    }
+    Ok(embed)
+}
 
 /// Turn a stored payload into the serenity message to send.
 ///
@@ -119,8 +161,8 @@ fn build_embed(value: &serde_json::Value) -> Result<s::builder::CreateEmbed, Pay
 /// files and reports [`PayloadError::AttachmentsDropped`]. The message is still usable,
 /// so the caller can send it and record the dropped attachments.
 pub fn build_message(payload: &str) -> Result<s::builder::CreateMessage, PayloadError> {
-        unimplemented!()
-    }
+    build_message_with_note(payload).map(|(message, _)| message)
+}
 
 /// Like [`build_message`], but also says whether attachments were dropped.
 ///
@@ -129,8 +171,22 @@ pub fn build_message(payload: &str) -> Result<s::builder::CreateMessage, Payload
 pub fn build_message_with_note(
     payload: &str,
 ) -> Result<(s::builder::CreateMessage, bool), PayloadError> {
-        unimplemented!()
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return Err(PayloadError::Invalid);
     }
+    let value: serde_json::Value =
+        serde_json::from_str(payload).map_err(|_| PayloadError::Invalid)?;
+    let object = value.as_object().ok_or(PayloadError::Invalid)?;
+    let embed = build_embed(object.get("embed").ok_or(PayloadError::Invalid)?)?;
+    let mut message = s::builder::CreateMessage::new()
+        .embed(embed)
+        .allowed_mentions(s::builder::CreateAllowedMentions::new());
+    if let Some(content) = string_field(object, "content")? {
+        message = message.content(content);
+    }
+    // Attachments are never stored and never sent.
+    Ok((message, object.contains_key("files")))
+}
 
 /// Sends audit-log messages over serenity.
 ///
@@ -177,7 +233,6 @@ impl LogSender for SerenityLogSender {
         })
     }
 }
-
 
 #[cfg(test)]
 mod tests {

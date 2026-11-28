@@ -241,7 +241,51 @@ impl Store {
     /// (with the policy's marker), never refused: a long moderation record is still a
     /// record.
     pub fn insert(&mut self, row: &NewLogRow<'_>) -> Result<LogRow, StoreError> {
-        unimplemented!()
+        if !may_enqueue(row.scope, row.excluded) {
+            return Err(StoreError::ScopeRefused);
+        }
+        if !log_channel_usable(row.channel) {
+            return Err(StoreError::ChannelUnusable);
+        }
+        if !payload_is_clean(row.payload) {
+            return Err(StoreError::HostilePayload);
+        }
+        if row.created_at < 0 || row.next_at < 0 {
+            return Err(StoreError::CorruptRow);
+        }
+        let current = self.count(row.guild)?;
+        if over_row_cap(current, row.max_rows) {
+            return Err(StoreError::RowCapReached);
+        }
+        let limit = if row.max_payload_bytes == 0 {
+            MAX_PAYLOAD_BYTES
+        } else {
+            row.max_payload_bytes
+        };
+        let payload = truncate_text(row.payload, limit);
+        self.conn.execute(
+            "INSERT INTO log_outbox \
+             (guild, channel, payload, created_at, attempts, next_at, state) \
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, 'pending')",
+            params![
+                row.guild.to_string(),
+                row.channel.to_string(),
+                payload,
+                row.created_at,
+                row.next_at,
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(LogRow {
+            id,
+            guild: row.guild,
+            channel: row.channel,
+            payload,
+            created_at: row.created_at,
+            attempts: 0,
+            next_at: row.next_at,
+            state: STATE_PENDING.to_string(),
+        })
     }
 
     /// Read one row of `guild`.
@@ -249,12 +293,59 @@ impl Store {
     /// A row that cannot be read back exactly is an error, never a default row: a
     /// damaged row must not look like "nothing to send".
     pub fn get(&self, guild: u64, id: i64) -> Result<Option<LogRow>, StoreError> {
-        unimplemented!()
+        let raw: Option<RawRow> = self
+            .conn
+            .query_row(
+                "SELECT id, guild, channel, payload, created_at, attempts, next_at, state \
+                 FROM log_outbox WHERE guild = ?1 AND id = ?2",
+                params![guild.to_string(), id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        text_col(r, 1)?,
+                        text_col(r, 2)?,
+                        text_col(r, 3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        text_col(r, 7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        Ok(Some(row_from_raw(raw, guild)?))
     }
 
     /// The rows of `guild` that are due at `now`, earliest first, at most `limit` of them.
     pub fn due(&self, guild: u64, now: i64, limit: u32) -> Result<Vec<LogRow>, StoreError> {
-        unimplemented!()
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, guild, channel, payload, created_at, attempts, next_at, state \
+             FROM log_outbox WHERE guild = ?1 AND next_at <= ?2 AND state = 'pending' \
+             ORDER BY next_at, id LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![guild.to_string(), now, i64::from(limit)], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                text_col(r, 1)?,
+                text_col(r, 2)?,
+                text_col(r, 3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                text_col(r, 7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row_from_raw(row?, guild)?);
+        }
+        Ok(out)
     }
 
     /// Claim one row of `guild` for a send.
@@ -273,7 +364,28 @@ impl Store {
         now: i64,
         lease_until: i64,
     ) -> Result<bool, StoreError> {
-        unimplemented!()
+        if lease_until < 0 {
+            return Err(StoreError::CorruptRow);
+        }
+        let Some(row) = self.get(guild, id)? else {
+            return Ok(false);
+        };
+        if row.next_at > now {
+            return Ok(false);
+        }
+        let n = self.conn.execute(
+            "UPDATE log_outbox SET next_at = ?4 \
+             WHERE guild = ?1 AND id = ?2 AND attempts = ?5 AND next_at = ?3 \
+             AND state = 'pending'",
+            params![
+                guild.to_string(),
+                id,
+                row.next_at,
+                lease_until,
+                i64::from(row.attempts)
+            ],
+        )?;
+        Ok(n == 1)
     }
 
     /// Record a failed attempt: `attempts` grows by one and the row becomes due again
@@ -281,12 +393,32 @@ impl Store {
     ///
     /// Returns the new attempt count, or [`StoreError::NotFound`] when the row is gone.
     pub fn record_failure(&mut self, guild: u64, id: i64, next_at: i64) -> Result<u32, StoreError> {
-        unimplemented!()
+        if next_at < 0 {
+            return Err(StoreError::CorruptRow);
+        }
+        let n = self.conn.execute(
+            "UPDATE log_outbox SET attempts = attempts + 1, next_at = ?3 \
+             WHERE guild = ?1 AND id = ?2 AND state = 'pending'",
+            params![guild.to_string(), id, next_at],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        let attempts: i64 = self.conn.query_row(
+            "SELECT attempts FROM log_outbox WHERE guild = ?1 AND id = ?2",
+            params![guild.to_string(), id],
+            |r| r.get(0),
+        )?;
+        u32::try_from(attempts).map_err(|_| StoreError::CorruptRow)
     }
 
     /// Delete one row of `guild`. `true` when a row was deleted.
     pub fn delete(&mut self, guild: u64, id: i64) -> Result<bool, StoreError> {
-        unimplemented!()
+        let n = self.conn.execute(
+            "DELETE FROM log_outbox WHERE guild = ?1 AND id = ?2",
+            params![guild.to_string(), id],
+        )?;
+        Ok(n == 1)
     }
 
     /// Delete every row of `guild` that reached the maximum age, and return how many
@@ -299,17 +431,49 @@ impl Store {
         now: i64,
         max_age_days: u32,
     ) -> Result<u32, StoreError> {
-        unimplemented!()
+        let rows = self.due_all(guild)?;
+        let mut removed = 0u32;
+        for row in rows {
+            if is_expired(row.created_at, now, max_age_days) && self.delete(guild, row.id)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Every row of `guild`, oldest first. Used by the purge and by the reconcile.
     pub fn due_all(&self, guild: u64) -> Result<Vec<LogRow>, StoreError> {
-        unimplemented!()
+        let mut stmt = self.conn.prepare(
+            "SELECT id, guild, channel, payload, created_at, attempts, next_at, state \
+             FROM log_outbox WHERE guild = ?1 ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map(params![guild.to_string()], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                text_col(r, 1)?,
+                text_col(r, 2)?,
+                text_col(r, 3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                text_col(r, 7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row_from_raw(row?, guild)?);
+        }
+        Ok(out)
     }
 
     /// How many rows `guild` holds.
     pub fn count(&self, guild: u64) -> Result<u32, StoreError> {
-        unimplemented!()
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM log_outbox WHERE guild = ?1",
+            params![guild.to_string()],
+            |r| r.get(0),
+        )?;
+        u32::try_from(n).map_err(|_| StoreError::CorruptRow)
     }
 }
 
@@ -350,7 +514,6 @@ fn parse_id(text: Option<&str>) -> Result<u64, StoreError> {
     }
     text.parse::<u64>().map_err(|_| StoreError::CorruptRow)
 }
-
 
 #[cfg(test)]
 mod tests {

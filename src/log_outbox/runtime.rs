@@ -263,7 +263,38 @@ where
         &mut self,
         request: &EnqueueRequest<'_>,
     ) -> Result<EnqueueOutcome, RuntimeError> {
-        unimplemented!()
+        let Some(home) = self.home_guild() else {
+            return Ok(EnqueueOutcome::Refused {
+                code: RuntimeError::NoHomeGuild.code(),
+            });
+        };
+        if request.guild != home {
+            return Ok(EnqueueOutcome::Refused {
+                code: RuntimeError::WrongGuild.code(),
+            });
+        }
+        let now = self.clock.now();
+        let new_row = NewLogRow {
+            guild: home,
+            channel: request.channel,
+            payload: request.payload,
+            created_at: now,
+            next_at: now,
+            scope: request.scope,
+            excluded: request.excluded,
+            max_rows: self.max_rows,
+            max_payload_bytes: self.max_payload_bytes,
+        };
+        let stored = match self.store.insert(&new_row) {
+            Ok(stored) => stored,
+            Err(e) => return Ok(EnqueueOutcome::Refused { code: e.code() }),
+        };
+        self.scheduler.arm(&WakeRequest {
+            guild: home,
+            row_id: stored.id,
+            due_at: stored.next_at,
+        })?;
+        Ok(EnqueueOutcome::Stored { row_id: stored.id })
     }
 
     /// Handle one wake-up: the job handler of the [`KIND`] kind.
@@ -278,7 +309,65 @@ where
         &mut self,
         request: &WakeRequest,
     ) -> Result<WakeOutcome, RuntimeError> {
-        unimplemented!()
+        let Some(home) = self.home_guild() else {
+            return Ok(WakeOutcome::WrongGuild);
+        };
+        if request.guild != home {
+            return Ok(WakeOutcome::WrongGuild);
+        }
+        let now = self.clock.now();
+        let Some(row) = self.store.get(home, request.row_id)? else {
+            return Ok(WakeOutcome::NoRow);
+        };
+        if row.next_at > now {
+            // Early or stale: the row is not owed yet.
+            return Ok(WakeOutcome::NotDue);
+        }
+        if is_expired(row.created_at, now, self.max_age_days) {
+            // The row aged out: it is dropped and staff are told.
+            self.store.delete(home, row.id)?;
+            self.alert(CODE_EXPIRED);
+            return Ok(WakeOutcome::Expired);
+        }
+        // Claim the row BEFORE the side effect: the claim moves the due time to the
+        // end of the lease, so a second wake-up for the same row finds a row that is
+        // not due and does nothing.
+        let lease_until = now.saturating_add(CLAIM_LEASE_SECS);
+        if !self.store.claim(home, row.id, now, lease_until)? {
+            return Ok(WakeOutcome::AlreadyClaimed);
+        }
+        let payload = LogPayload {
+            channel: row.channel,
+            text: row.payload.clone(),
+        };
+        match self.sender.send(&payload).await {
+            Ok(()) => {
+                // Sent: the row goes at once. There is no history.
+                self.store.delete(home, row.id)?;
+                Ok(WakeOutcome::Sent)
+            }
+            Err(failure) => {
+                let disposition = classify(failure, row.attempts);
+                match disposition {
+                    Disposition::RetryIn(secs) => {
+                        let due_at = now.saturating_add(secs);
+                        self.store.record_failure(home, row.id, due_at)?;
+                        self.scheduler.arm(&WakeRequest {
+                            guild: home,
+                            row_id: row.id,
+                            due_at,
+                        })?;
+                        Ok(WakeOutcome::Retry { due_at })
+                    }
+                    Disposition::Terminal(code) => {
+                        // Given up for good: the row goes and staff are told once.
+                        self.store.delete(home, row.id)?;
+                        self.alert(code);
+                        Ok(WakeOutcome::Terminal { code })
+                    }
+                }
+            }
+        }
     }
 
     /// Drop the rows that aged out and re-arm a wake-up for every row that is still
@@ -287,7 +376,21 @@ where
     /// A repeated reconcile creates no extra work: the same row is re-armed for the
     /// same time, and the scheduler's dedupe turns that into the same wake-up.
     pub fn reconcile(&mut self, now: i64) -> Result<ReconcileReport, RuntimeError> {
-        unimplemented!()
+        let Some(home) = self.home_guild() else {
+            return Ok(ReconcileReport::default());
+        };
+        let expired = self.store.purge_expired(home, now, self.max_age_days)?;
+        let rows = self.store.due_all(home)?;
+        let mut rearmed = Vec::new();
+        for row in rows {
+            self.scheduler.arm(&WakeRequest {
+                guild: home,
+                row_id: row.id,
+                due_at: row.next_at,
+            })?;
+            rearmed.push(row.id);
+        }
+        Ok(ReconcileReport { expired, rearmed })
     }
 
     /// Raise one staff alert for a stable code.
@@ -332,7 +435,6 @@ pub struct EnqueueRequest<'a> {
 /// The row a wake-up names, as the runtime read it. Only used in tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeenRow(pub LogRow);
-
 
 #[cfg(test)]
 mod tests {
