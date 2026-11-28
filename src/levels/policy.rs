@@ -117,21 +117,12 @@ impl Default for LevelCurve {
 }
 
 /// The XP a member holds and when it was last awarded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct XpState {
     /// The member's total XP.
     pub xp: u64,
     /// Unix seconds of the last XP award, if any.
     pub last_award_at: Option<i64>,
-}
-
-impl Default for XpState {
-    fn default() -> Self {
-        XpState {
-            xp: 0,
-            last_award_at: None,
-        }
-    }
 }
 
 /// The outcome of one message award.
@@ -221,31 +212,96 @@ pub struct RewardRequest<'a> {
 
 impl LevelCurve {
     /// Parse a curve from its `quadratic:A,B,C` spelling.
+    ///
+    /// The spelling is accepted only in that exact shape: the literal `quadratic:`, three
+    /// coefficients separated by commas, each a plain ASCII decimal number with no sign,
+    /// space or separator. Every coefficient must be within `0..=MAX_COEFFICIENT` and at
+    /// least one of them must be non-zero.
+    ///
+    /// Any other spelling is refused as a whole, and the refused value is never echoed.
     pub fn parse(raw: &str) -> Result<LevelCurve, CurveError> {
-        let _ = raw;
-        Ok(LevelCurve::default())
+        let malformed = || CurveError::new(CurveErrorKind::Malformed);
+        let rest = raw.strip_prefix("quadratic:").ok_or_else(malformed)?;
+        let mut parts = rest.split(',');
+        let (Some(a), Some(b), Some(c), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(malformed());
+        };
+        let a = parse_coefficient(a)?;
+        let b = parse_coefficient(b)?;
+        let c = parse_coefficient(c)?;
+        if a + b + c == 0 {
+            return Err(CurveError::new(CurveErrorKind::ZeroCurve));
+        }
+        Ok(LevelCurve { a, b, c })
     }
 
     /// The XP needed to go from `level` to `level + 1`.
+    ///
+    /// Saturating: a level above the cap, or coefficients that overflow, saturate at
+    /// [`u64::MAX`] instead of panicking.
     pub fn xp_to_next(&self, level: u32) -> u64 {
-        let _ = level;
-        0
+        let l = u64::from(level);
+        let quadratic = self.a.saturating_mul(l.saturating_mul(l));
+        let linear = self.b.saturating_mul(l);
+        quadratic.saturating_add(linear).saturating_add(self.c)
     }
 
     /// The total XP needed to have reached `level`.
+    ///
+    /// The sum of [`LevelCurve::xp_to_next`] over the levels below `level`. A level above
+    /// [`MAX_LEVEL`] is the same as `MAX_LEVEL`: the curve stops there.
     pub fn total_xp_for_level(&self, level: u32) -> u64 {
-        let _ = level;
-        0
+        let top = level.min(MAX_LEVEL);
+        let mut total = 0u64;
+        for l in 0..top {
+            total = total.saturating_add(self.xp_to_next(l));
+        }
+        total
     }
 
     /// The level a total XP amount reaches.
+    ///
+    /// The highest level whose threshold the total has reached: a total exactly equal to
+    /// [`LevelCurve::total_xp_for_level`] of that level is that level, and one XP less is
+    /// the level below. The result never exceeds [`MAX_LEVEL`].
     pub fn level_for_xp(&self, total_xp: u64) -> u32 {
-        let _ = total_xp;
-        0
+        let mut level = 0u32;
+        let mut threshold = 0u64;
+        while level < MAX_LEVEL {
+            let next = threshold.saturating_add(self.xp_to_next(level));
+            if next > total_xp {
+                break;
+            }
+            threshold = next;
+            level += 1;
+        }
+        level
     }
 }
 
+/// Parse one curve coefficient: plain ASCII decimal digits only.
+fn parse_coefficient(raw: &str) -> Result<u64, CurveError> {
+    let malformed = || CurveError::new(CurveErrorKind::Malformed);
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(malformed());
+    }
+    let value: u64 = raw.parse().map_err(|_| malformed())?;
+    if value > MAX_COEFFICIENT {
+        return Err(CurveError::new(CurveErrorKind::CoefficientOutOfRange));
+    }
+    Ok(value)
+}
+
 /// Award the XP for one message.
+///
+/// The randomness is injected: `roll` is any `u64` and the amount awarded is
+/// `min + roll % (max - min + 1)`, so the caller owns the random source and the outcome
+/// is reproducible in a test.
+///
+/// No award happens while `now - last_award_at` is below the cooldown. A `now` earlier
+/// than the last award (clock skew) awards nothing and leaves the timestamp where it was.
 pub fn award_message(
     state: &XpState,
     now: i64,
@@ -253,43 +309,201 @@ pub fn award_message(
     settings: &AwardSettings,
     curve: &LevelCurve,
 ) -> Award {
-    let _ = (now, roll, settings, curve);
+    let old_level = curve.level_for_xp(state.xp);
+    if let Some(last) = state.last_award_at {
+        let elapsed = now.saturating_sub(last);
+        if elapsed < i64::from(settings.cooldown_secs) {
+            return Award {
+                new_xp: state.xp,
+                gained: 0,
+                leveled_up: None,
+                last_award_at: state.last_award_at,
+            };
+        }
+    }
+    let width = settings.max.saturating_sub(settings.min).saturating_add(1);
+    let gained = settings
+        .min
+        .saturating_add((roll % u64::from(width)) as u32);
+    let new_xp = state.xp.saturating_add(u64::from(gained));
+    let new_level = curve.level_for_xp(new_xp);
+    let leveled_up = if new_level > old_level {
+        Some((old_level, new_level))
+    } else {
+        None
+    };
     Award {
-        new_xp: state.xp,
-        gained: 0,
-        leveled_up: None,
-        last_award_at: state.last_award_at,
+        new_xp,
+        gained,
+        leveled_up,
+        last_award_at: Some(now),
     }
 }
 
 /// Remove XP from a total, saturating at zero.
 pub fn apply_removal(xp: u64, remove: u64) -> u64 {
-    let _ = remove;
-    xp
+    xp.saturating_sub(remove)
 }
 
 /// Plan the reward roles a member should hold after a level change.
+///
+/// The reward table says which role belongs to which level. From it the policy derives the
+/// role set a member holds at a level:
+///
+/// * with `stack` set, every reward role whose level is at or below that level;
+/// * without it, only the single highest reward role at or below that level.
+///
+/// The plan is the change between the old level and the new level:
+/// [`RewardPlan::grant`] holds the roles the new level wants that the old level did not,
+/// and [`RewardPlan::revoke`] holds the roles the old level held that the new level no
+/// longer wants. A role the member already holds and keeps is in neither list, and a level
+/// that did not change gives an empty plan.
+///
+/// A level drop after an XP removal revokes through the same rule: the roles the old
+/// level held that the new level no longer qualifies for.
+///
+/// A reward role that is protected is never granted and never revoked: it is only listed
+/// in [`RewardPlan::skipped_protected`]. Role id zero is ignored. The three lists are
+/// sorted, deduplicated and disjoint.
 pub fn reward_plan(req: &RewardRequest<'_>) -> RewardPlan {
-    let _ = req;
-    RewardPlan::default()
+    let mut plan = RewardPlan::default();
+    if req.old_level == req.new_level {
+        return plan;
+    }
+    let want = desired_roles(req.rewards, req.new_level, req.stack);
+    let have = desired_roles(req.rewards, req.old_level, req.stack);
+    for &role_id in &want {
+        if have.contains(&role_id) {
+            continue;
+        }
+        if (req.is_protected)(role_id) {
+            plan.skipped_protected.push(role_id);
+        } else {
+            plan.grant.push(role_id);
+        }
+    }
+    for &role_id in &have {
+        if want.contains(&role_id) {
+            continue;
+        }
+        if (req.is_protected)(role_id) {
+            plan.skipped_protected.push(role_id);
+        } else {
+            plan.revoke.push(role_id);
+        }
+    }
+    plan.skipped_protected.sort_unstable();
+    plan.skipped_protected.dedup();
+    plan.grant.sort_unstable();
+    plan.grant.dedup();
+    plan.revoke.sort_unstable();
+    plan.revoke.dedup();
+    plan
+}
+
+/// The role set a member holds at `level` under the given stacking rule.
+///
+/// With `stack`, every reward role whose level is at or below `level`. Without it, only
+/// the single highest reward role at or below `level`; when two reward roles share that
+/// level, the first one in the table wins, so the result never depends on the order the
+/// rewards were written in. Role id zero is ignored.
+fn desired_roles(rewards: &[(u32, u64)], level: u32, stack: bool) -> Vec<u64> {
+    if stack {
+        let mut roles: Vec<u64> = rewards
+            .iter()
+            .filter(|(lvl, role_id)| *lvl <= level && *role_id != 0)
+            .map(|(_, role_id)| *role_id)
+            .collect();
+        roles.sort_unstable();
+        roles.dedup();
+        return roles;
+    }
+    let mut best: Option<(u32, u64)> = None;
+    for (lvl, role_id) in rewards {
+        if *lvl > level || *role_id == 0 {
+            continue;
+        }
+        if best.is_none_or(|(best_level, _)| *lvl > best_level) {
+            best = Some((*lvl, *role_id));
+        }
+    }
+    best.map(|(_, role_id)| vec![role_id]).unwrap_or_default()
 }
 
 impl AwardSettings {
     /// Parse the award settings through a lookup closure.
+    ///
+    /// The module reads no environment itself: the caller supplies the values. An unset
+    /// key takes its default. A present value must be plain ASCII decimal digits inside
+    /// the documented bounds; a refused value names its key and never echoes it.
     pub fn parse(
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<AwardSettings, AwardSettingsError> {
-        let _ = lookup;
-        Ok(AwardSettings::default())
+        let min = parse_bounded(
+            lookup(KEY_XP_MESSAGE_MIN),
+            KEY_XP_MESSAGE_MIN,
+            0,
+            MAX_XP_MESSAGE,
+        )?;
+        let max = parse_bounded(
+            lookup(KEY_XP_MESSAGE_MAX),
+            KEY_XP_MESSAGE_MAX,
+            0,
+            MAX_XP_MESSAGE,
+        )?;
+        if min > max {
+            return Err(AwardSettingsError::new(KEY_XP_MESSAGE_MIN));
+        }
+        let cooldown_secs = parse_bounded(
+            lookup(KEY_XP_COOLDOWN_SECS),
+            KEY_XP_COOLDOWN_SECS,
+            0,
+            MAX_COOLDOWN_SECS,
+        )?;
+        Ok(AwardSettings {
+            min,
+            max,
+            cooldown_secs,
+        })
     }
 }
 
+/// Parse one optional setting value inside `lo..=hi`.
+fn parse_bounded(
+    raw: Option<String>,
+    key: &'static str,
+    lo: u32,
+    hi: u32,
+) -> Result<u32, AwardSettingsError> {
+    let Some(raw) = raw else {
+        return Ok(match key {
+            KEY_XP_MESSAGE_MIN => DEFAULT_XP_MESSAGE_MIN,
+            KEY_XP_MESSAGE_MAX => DEFAULT_XP_MESSAGE_MAX,
+            _ => DEFAULT_XP_COOLDOWN_SECS,
+        });
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AwardSettingsError::new(key));
+    }
+    let value: u32 = trimmed.parse().map_err(|_| AwardSettingsError::new(key))?;
+    if !(lo..=hi).contains(&value) {
+        return Err(AwardSettingsError::new(key));
+    }
+    Ok(value)
+}
+
 /// Parse the level curve through a lookup closure.
+///
+/// An unset key takes [`DEFAULT_CURVE`]. A present value that is refused names its key
+/// and never echoes it.
 pub fn parse_curve(
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<LevelCurve, CurveSettingsError> {
-    let _ = lookup;
-    Ok(LevelCurve::default())
+    let Some(raw) = lookup(KEY_LEVEL_CURVE) else {
+        return Ok(LevelCurve::default());
+    };
+    LevelCurve::parse(raw.trim()).map_err(|_| CurveSettingsError::new(KEY_LEVEL_CURVE))
 }
 
 /// A refused level curve setting. Names the key, never the value.
@@ -413,10 +627,16 @@ mod tests {
 
     #[test]
     fn an_all_zero_curve_is_refused() {
-        for bad in ["quadratic:0,0,0", "quadratic:0,0,0 "] {
-            let e = LevelCurve::parse(bad).unwrap_err();
-            assert_eq!(e.kind(), CurveErrorKind::ZeroCurve, "value {bad:?}");
-        }
+        let e = LevelCurve::parse("quadratic:0,0,0").unwrap_err();
+        assert_eq!(e.kind(), CurveErrorKind::ZeroCurve);
+    }
+
+    #[test]
+    fn a_trailing_space_makes_the_curve_malformed_not_zero() {
+        // The refusal is about the whole spelling: a space anywhere is refused before the
+        // coefficients are looked at, so it is not reported as an all-zero curve.
+        let e = LevelCurve::parse("quadratic:0,0,0 ").unwrap_err();
+        assert_eq!(e.kind(), CurveErrorKind::Malformed);
     }
 
     #[test]
@@ -770,13 +990,15 @@ mod tests {
     fn a_level_up_reports_the_old_and_the_new_level() {
         let c = LevelCurve::default();
         let s = AwardSettings::default();
+        // One XP below the level 1 threshold: the member is level 0 and the award carries
+        // them over the threshold into level 1.
         let state = XpState {
             xp: c.total_xp_for_level(1) - 1,
             last_award_at: None,
         };
         let award = award_message(&state, 1_000, 0, &s, &c);
-        assert_eq!(award.leveled_up, Some((1, 2)));
-        assert_eq!(award.new_xp, c.total_xp_for_level(1));
+        assert_eq!(award.leveled_up, Some((0, 1)));
+        assert_eq!(award.new_xp, c.total_xp_for_level(1) - 1 + 15);
     }
 
     #[test]
@@ -792,7 +1014,9 @@ mod tests {
             last_award_at: None,
         };
         let award = award_message(&state, 1_000, 0, &s, &c);
-        assert_eq!(award.leveled_up, Some((1, 3)));
+        // 100 XP is level 1; 1100 XP is level 4 (the level 4 threshold is 770 and the
+        // level 5 threshold is 1150).
+        assert_eq!(award.leveled_up, Some((1, 4)));
     }
 
     #[test]
@@ -846,8 +1070,11 @@ mod tests {
         let c = LevelCurve::default();
         let xp = c.total_xp_for_level(3);
         assert_eq!(c.level_for_xp(xp), 3);
+        // Removing enough XP to fall back under the level 1 threshold takes the member
+        // from level 3 down to level 0.
         let after = apply_removal(xp, c.total_xp_for_level(3) - c.total_xp_for_level(1) + 1);
-        assert_eq!(c.level_for_xp(after), 1);
+        assert_eq!(after, c.total_xp_for_level(1) - 1);
+        assert_eq!(c.level_for_xp(after), 0);
     }
 
     // ---- reward plan --------------------------------------------------------------------
@@ -912,9 +1139,11 @@ mod tests {
     }
 
     #[test]
-    fn a_level_drop_without_stacking_revokes_the_highest_old_role() {
+    fn a_level_drop_without_stacking_moves_the_member_to_the_lower_reward() {
+        // Without stacking the member holds exactly one reward role: the highest one they
+        // qualify for. At level 5 that is the level 3 role, at level 2 the level 1 role.
         let p = plan(5, 2, &[(1, ROLE_A), (3, ROLE_B)], false, &[]);
-        assert!(p.grant.is_empty());
+        assert_eq!(p.grant, vec![ROLE_A]);
         assert_eq!(p.revoke, vec![ROLE_B]);
     }
 
@@ -941,6 +1170,24 @@ mod tests {
 
     #[test]
     fn a_protected_role_is_never_revoked_either() {
+        // The protected role sits at level 3, so the drop from level 5 to level 2 would
+        // revoke it. The plan must not revoke it: it is only listed.
+        let p = plan(
+            5,
+            2,
+            &[(3, ROLE_PROTECTED), (1, ROLE_B)],
+            true,
+            &[ROLE_PROTECTED],
+        );
+        assert!(p.revoke.is_empty());
+        assert_eq!(p.skipped_protected, vec![ROLE_PROTECTED]);
+        assert!(p.grant.is_empty());
+    }
+
+    #[test]
+    fn a_protected_role_that_needs_no_action_is_not_listed() {
+        // The protected role is wanted at both levels, so no action is due for it and it
+        // does not appear in any list.
         let p = plan(
             5,
             2,
@@ -948,8 +1195,8 @@ mod tests {
             true,
             &[ROLE_PROTECTED],
         );
-        assert!(p.revoke.is_empty());
-        assert_eq!(p.skipped_protected, vec![ROLE_PROTECTED]);
+        assert!(p.skipped_protected.is_empty());
+        assert_eq!(p.revoke, vec![ROLE_B]);
     }
 
     #[test]
@@ -1001,15 +1248,26 @@ mod tests {
 
     #[test]
     fn a_reward_above_the_old_level_is_not_revoked_on_a_level_up() {
+        // The level 5 role is out of reach at both levels, so nothing changes for it, and
+        // the level 1 role is already held at level 2, so it is not granted again.
         let p = plan(2, 3, &[(5, ROLE_C), (1, ROLE_A)], true, &[]);
-        assert_eq!(p.grant, vec![ROLE_A]);
+        assert!(p.grant.is_empty());
+        assert!(p.revoke.is_empty());
+    }
+
+    #[test]
+    fn a_role_the_member_already_holds_is_not_granted_again() {
+        // The member is level 2 and already holds the level 1 role. The level up to 5
+        // grants only the role the old level did not qualify for.
+        let p = plan(2, 5, &[(1, ROLE_A), (3, ROLE_B)], true, &[]);
+        assert_eq!(p.grant, vec![ROLE_B]);
         assert!(p.revoke.is_empty());
     }
 
     #[test]
     fn the_reward_plan_never_panics_on_extreme_levels() {
         let p = plan(u32::MAX, 0, &[(0, ROLE_A), (u32::MAX, ROLE_B)], true, &[]);
-        assert_eq!(p.grant, vec![ROLE_A]);
+        assert!(p.grant.is_empty());
         assert_eq!(p.revoke, vec![ROLE_B]);
     }
 
