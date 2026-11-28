@@ -393,8 +393,10 @@ fn now_millis() -> i64 {
 }
 
 /// The ephemeral reply of an answer: its text, visible to the caller only.
-fn answer_reply(_answer: &Answer) -> poise::CreateReply {
+fn answer_reply(answer: &Answer) -> poise::CreateReply {
     poise::CreateReply::default()
+        .content(answer.text().to_string())
+        .ephemeral(answer.ephemeral())
 }
 
 /// Turns the interaction into a [`Caller`] and a call, runs it and replies ephemerally. The
@@ -427,12 +429,7 @@ async fn run(ctx: Context<'_>, call: Call) -> Result<(), Error> {
         }
         _ => not_running(),
     };
-    ctx.send(
-        poise::CreateReply::default()
-            .content(answer.text().to_string())
-            .ephemeral(answer.ephemeral()),
-    )
-    .await?;
+    ctx.send(answer_reply(&answer)).await?;
     Ok(())
 }
 
