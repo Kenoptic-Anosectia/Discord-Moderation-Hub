@@ -98,7 +98,9 @@ fn parse_bool(raw: &str) -> Option<bool> {
 pub fn moderation_settings(lookup: impl Fn(&str) -> Option<String>) -> ModerationSettings {
     let mut invalid: Vec<&'static str> = Vec::new();
 
-    // Mode first: an off feature must not complain about keys it will never use.
+    // The mode is read first, but every key is checked on its own: a key that is
+    // present and refused is named, whatever the mode says. An unset mode is not a
+    // refused value, so it names nothing.
     let mode_raw = read(&lookup, KEY_MODE);
     let mode = parse_mode(KEY_MODE, mode_raw.as_deref()).unwrap_or(Mode::Off);
     if mode_raw.is_some() && mode == Mode::Off {
@@ -269,6 +271,19 @@ mod tests {
             assert!(!s.reason_required, "value {raw:?}");
             assert!(s.invalid_keys.is_empty(), "value {raw:?}");
         }
+    }
+
+    #[test]
+    fn a_refused_key_is_named_whatever_the_mode_says() {
+        // The mode is read first, but every key is checked on its own: a key that
+        // is present and refused is named even when the feature is off.
+        let s = moderation_settings(env(&[(KEY_MODE, ""), (KEY_REASON_REQUIRED, "yes")]));
+        assert!(s.invalid_keys.contains(&KEY_REASON_REQUIRED));
+        assert_eq!(s.effective_mode(), Mode::Off);
+        // An unset mode is not a refused value, so it names nothing.
+        let s = moderation_settings(env(&[(KEY_MODE, "")]));
+        assert!(s.invalid_keys.is_empty());
+        assert!(s.is_usable());
     }
 
     #[test]

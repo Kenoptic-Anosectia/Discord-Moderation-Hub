@@ -42,21 +42,17 @@ pub fn classify_error(error: &s::Error) -> ActionError {
     }
 }
 
-/// The audit-log reason of a call. Fixed strings only, never user-written text.
-pub fn audit_reason(action: &str) -> &'static str {
-    match action {
-        "timeout" => "mod timeout",
-        "kick" => "mod kick",
-        "ban" => "mod ban",
-        "unban" => "mod unban",
-        _ => "mod action",
-    }
-}
-
 /// The serenity side of the moderation commands.
 ///
 /// The cache gives the member facts (roles, the guild owner, the bot's own position);
 /// the HTTP client performs the actions.
+///
+/// The facts come from the cache only: there is no HTTP fallback. A member who is
+/// not in the cache has no facts, so the actor is refused with `actor_not_staff` and
+/// the target with `target_not_found`. This fails closed, but it means a member who
+/// is not cached (a large guild, or a member the bot has not seen yet) cannot be
+/// acted on. `roles::runtime::CachedRoleSource` does the same thing with an HTTP
+/// fallback for the role list; this adapter does not.
 pub struct SerenityModeration {
     /// The HTTP client of the running bot.
     pub http: Arc<s::Http>,
@@ -214,6 +210,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::moderation::policy::Action;
 
     #[test]
     fn the_statuses_map_to_the_stable_codes() {
@@ -227,18 +224,17 @@ mod tests {
     }
 
     #[test]
-    fn the_audit_reasons_are_fixed_strings() {
-        assert_eq!(audit_reason("timeout"), "mod timeout");
-        assert_eq!(audit_reason("kick"), "mod kick");
-        assert_eq!(audit_reason("ban"), "mod ban");
-        assert_eq!(audit_reason("unban"), "mod unban");
-        assert_eq!(audit_reason("anything else"), "mod action");
-    }
-
-    #[test]
-    fn an_audit_reason_never_carries_user_text() {
-        for action in ["timeout", "kick", "ban", "unban", "anything else"] {
-            let reason = audit_reason(action);
+    fn the_adapter_never_builds_an_audit_reason_of_its_own() {
+        // The command owns the audit-log reason and passes it in; the adapter has no
+        // table of its own, so there is no second place where a reason text could
+        // creep in.
+        let reasons = [
+            super::super::command::audit_reason(Action::Timeout),
+            super::super::command::audit_reason(Action::Kick),
+            super::super::command::audit_reason(Action::Ban),
+            super::super::command::audit_reason(Action::Unban),
+        ];
+        for reason in reasons {
             // A fixed string of the shape "mod <word>": no digits, no punctuation and
             // nothing that could carry user text.
             assert!(reason.starts_with("mod "), "{reason}");

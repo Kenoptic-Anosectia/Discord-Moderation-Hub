@@ -20,6 +20,33 @@
 //!
 //! Replies and alerts carry stable codes only. The reason text is stored in the case
 //! and never echoed into a reply, an alert or a `Debug` output.
+//!
+//! What the tests cover (the counts and the mutation list are also in
+//! `docs/verification/MODERATION-COMMANDS.md`):
+//! - one case per happy path; every refusal writes nothing and calls no action;
+//! - a Discord failure writes nothing; an action that happened with a failed write is
+//!   `case_not_recorded` plus exactly one alert;
+//! - the duration table (valid, `0`, `-5m`, `29d`, `1e3m`, `10`, Unicode digits,
+//!   overflow); two-guild isolation; shadow mode;
+//! - an unban of a member who is not a member, and an unban of somebody who is not
+//!   banned (`discord_not_found`, no row, no alert);
+//! - the staff gate through every subcommand;
+//! - the Discord call names the guild, the target and the timeout end (`until`);
+//! - the facts are looked up for the actor and the target the request names;
+//! - a reason a reader cannot see (the policy's visibility rule);
+//! - the sentinel that no reason text, id or name appears in an answer, an alert or a
+//!   `Debug`, the six request structs included.
+//!
+//! Nineteen mutations were tried, and each one failed at least one test: the
+//! home-guild gate removed (2), the policy check moved after the action (9), the case
+//! written before the action (1), the read-only staff gate always passing (2), the
+//! acting path treating every actor as staff (3), shadow mode doing the real thing
+//! (1), the duration parser accepting a trailing suffix (1), the `case_not_recorded`
+//! alert raised twice (2), and eleven more: an action on the actor instead of the
+//! target, a timeout ending now instead of after the duration, an action in another
+//! guild, the actor's and the target's facts looked up with the other id, the
+//! reason-visibility rule dropped, the request `Debug` printing the reason, and a
+//! Discord `NotFound` treated as a success.
 
 use super::config::ModerationSettings;
 use super::policy::{self, Action, Member, Refusal};
@@ -315,7 +342,7 @@ pub struct Env<'a> {
 // ---------------------------------------------------------------------------
 
 /// `/mod warn <user> [reason]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WarnRequest {
     /// The guild the command was used in.
     pub guild: u64,
@@ -328,7 +355,7 @@ pub struct WarnRequest {
 }
 
 /// `/mod note <user> [reason]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NoteRequest {
     /// The guild the command was used in.
     pub guild: u64,
@@ -341,7 +368,7 @@ pub struct NoteRequest {
 }
 
 /// `/mod timeout <user> <duration> [reason]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TimeoutRequest {
     /// The guild the command was used in.
     pub guild: u64,
@@ -356,7 +383,7 @@ pub struct TimeoutRequest {
 }
 
 /// `/mod kick <user> [reason]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KickRequest {
     /// The guild the command was used in.
     pub guild: u64,
@@ -369,7 +396,7 @@ pub struct KickRequest {
 }
 
 /// `/mod ban <user> [reason]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BanRequest {
     /// The guild the command was used in.
     pub guild: u64,
@@ -382,7 +409,7 @@ pub struct BanRequest {
 }
 
 /// `/mod unban <user> [reason]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UnbanRequest {
     /// The guild the command was used in.
     pub guild: u64,
@@ -393,6 +420,32 @@ pub struct UnbanRequest {
     /// The reason, as written by the moderator.
     pub reason: String,
 }
+
+/// Writes a request with its reason redacted.
+///
+/// The reason is free text a moderator wrote. It is never printed: only its length
+/// in characters is shown, the same way [`super::repository::NewCase`] does it.
+macro_rules! redacted_debug {
+    ($name:ident) => {
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($name))
+                    .field("guild", &self.guild)
+                    .field("actor", &self.actor)
+                    .field("target", &self.target)
+                    .field("reason_chars", &self.reason.chars().count())
+                    .finish_non_exhaustive()
+            }
+        }
+    };
+}
+
+redacted_debug!(WarnRequest);
+redacted_debug!(NoteRequest);
+redacted_debug!(TimeoutRequest);
+redacted_debug!(KickRequest);
+redacted_debug!(BanRequest);
+redacted_debug!(UnbanRequest);
 
 /// `/mod case <id>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -500,8 +553,22 @@ fn refused(refusal: Refusal) -> Answer {
     Answer::with(Code::Refused, refusal.code())
 }
 
+/// A character a reader can see.
+///
+/// This is the policy's own visibility rule: whitespace and the blank-looking braille
+/// pattern (a symbol, not whitespace) do not count, so a reason made only of them is
+/// empty for a reader. The policy refuses such a reason for a kick or a ban; this
+/// rule is the same one, used when the configuration requires a reason for the other
+/// actions too.
+fn is_visible(c: char) -> bool {
+    !c.is_whitespace() && c != '\u{2800}'
+}
+
 /// The audit-log reason of an action. A fixed string; never the reason text.
-fn audit_reason(action: Action) -> &'static str {
+///
+/// The command owns this table: the adapter passes the string on, it never builds
+/// one of its own.
+pub fn audit_reason(action: Action) -> &'static str {
     match action {
         Action::Warn => "mod warn",
         Action::Note => "mod note",
@@ -594,8 +661,9 @@ fn act(env: &mut Env<'_>, request: &Act) -> Answer {
         return Answer::new(Code::TargetIsBotAccount);
     }
     // 6. A reason is required when the configuration says so. The policy has already
-    //    refused a missing reason for a kick or a ban.
-    if env.settings.reason_required && request.reason.trim().is_empty() {
+    //    refused a missing reason for a kick or a ban. The rule is the policy's own
+    //    visibility rule: a reason a reader cannot see is no reason.
+    if env.settings.reason_required && !request.reason.chars().any(is_visible) {
         return Answer::new(Code::ReasonRequired);
     }
 
@@ -889,56 +957,138 @@ mod tests {
 
     // ---- fakes ----
 
-    /// The facts of the fake world.
-    #[derive(Clone)]
-    struct Facts {
-        actor: Option<MemberInfo>,
-        target: Option<MemberInfo>,
-        bot: Option<MemberInfo>,
-        owner: u64,
+    /// One lookup the fake facts saw.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Lookup {
+        /// Which slot was asked: the actor, the target, the bot or the guild owner.
+        slot: &'static str,
+        /// The guild the caller asked in.
+        guild: u64,
+        /// The member id the caller asked for.
+        id: u64,
     }
 
-    impl Default for Facts {
-        fn default() -> Self {
-            Facts {
-                actor: Some(MemberInfo {
-                    id: STAFF,
-                    is_staff: true,
-                    top_role_position: 10,
-                    is_owner: false,
-                    is_bot: false,
-                }),
-                target: Some(MemberInfo {
-                    id: TARGET,
-                    is_staff: false,
-                    top_role_position: 5,
-                    is_owner: false,
-                    is_bot: false,
-                }),
-                bot: Some(MemberInfo {
+    /// The facts of the fake world, keyed by (guild, member id).
+    ///
+    /// The members are looked up by the id the caller passes, so a command that asks
+    /// for the wrong member gets `None` (and a command that swaps the actor and the
+    /// target gets the other member's facts, which the policy then judges).
+    #[derive(Clone, Default)]
+    struct Facts {
+        /// The members of the guild, keyed by (guild, id).
+        members: std::collections::HashMap<(u64, u64), MemberInfo>,
+        /// The bot accounts, keyed by guild.
+        bots: std::collections::HashMap<u64, MemberInfo>,
+        /// The guild owners, keyed by guild.
+        owners: std::collections::HashMap<u64, u64>,
+        /// Every lookup the command made.
+        lookups: std::cell::RefCell<Vec<Lookup>>,
+    }
+
+    impl Facts {
+        /// The default world: a staff actor, a member to act on, the bot and the owner.
+        fn standard() -> Facts {
+            let mut facts = Facts::default();
+            facts.set_member(GUILD, STAFF, 10, true);
+            facts.set_member(GUILD, TARGET, 5, false);
+            facts.set_member(GUILD, RANDO, 10, false);
+            facts.set_member(GUILD, OWNER, 1, false);
+            facts.set_member(OTHER_GUILD, STAFF, 10, true);
+            facts.set_member(OTHER_GUILD, TARGET, 5, false);
+            facts.bots.insert(
+                GUILD,
+                MemberInfo {
                     id: BOT,
                     is_staff: false,
                     top_role_position: 20,
                     is_owner: false,
                     is_bot: true,
-                }),
-                owner: OWNER,
-            }
+                },
+            );
+            facts.bots.insert(
+                OTHER_GUILD,
+                MemberInfo {
+                    id: BOT,
+                    is_staff: false,
+                    top_role_position: 20,
+                    is_owner: false,
+                    is_bot: true,
+                },
+            );
+            facts.owners.insert(GUILD, OWNER);
+            facts.owners.insert(OTHER_GUILD, OWNER);
+            facts
+        }
+
+        /// Adds (or replaces) one member of one guild.
+        fn set_member(&mut self, guild: u64, id: u64, position: i64, is_staff: bool) {
+            self.members.insert(
+                (guild, id),
+                MemberInfo {
+                    id,
+                    is_staff,
+                    top_role_position: position,
+                    is_owner: false,
+                    is_bot: false,
+                },
+            );
+        }
+
+        /// Adds (or replaces) one member with every fact given.
+        fn set(&mut self, guild: u64, info: MemberInfo) {
+            self.members.insert((guild, info.id), info);
+        }
+
+        /// Removes one member of one guild, so a lookup for it answers `None`.
+        fn remove(&mut self, guild: u64, id: u64) {
+            self.members.remove(&(guild, id));
+        }
+
+        /// The lookups of one slot.
+        fn lookups_of(&self, slot: &str) -> Vec<Lookup> {
+            self.lookups
+                .borrow()
+                .iter()
+                .copied()
+                .filter(|lookup| lookup.slot == slot)
+                .collect()
         }
     }
 
     impl MemberFacts for Facts {
-        fn actor(&self, _guild: u64, _id: u64) -> Option<MemberInfo> {
-            self.actor
+        fn actor(&self, guild: u64, id: u64) -> Option<MemberInfo> {
+            // The lookups are recorded through interior mutability: the trait takes
+            // `&self`, and the command must not be able to change its answer.
+            self.lookups.borrow_mut().push(Lookup {
+                slot: "actor",
+                guild,
+                id,
+            });
+            self.members.get(&(guild, id)).copied()
         }
-        fn target(&self, _guild: u64, _id: u64) -> Option<MemberInfo> {
-            self.target
+        fn target(&self, guild: u64, id: u64) -> Option<MemberInfo> {
+            self.lookups.borrow_mut().push(Lookup {
+                slot: "target",
+                guild,
+                id,
+            });
+            self.members.get(&(guild, id)).copied()
         }
-        fn bot(&self, _guild: u64) -> Option<MemberInfo> {
-            self.bot
+        fn bot(&self, guild: u64) -> Option<MemberInfo> {
+            self.lookups.borrow_mut().push(Lookup {
+                slot: "bot",
+                guild,
+                id: 0,
+            });
+            self.bots.get(&guild).copied()
         }
-        fn guild_owner(&self, _guild: u64) -> u64 {
-            self.owner
+        fn guild_owner(&self, guild: u64) -> u64 {
+            self.lookups.borrow_mut().push(Lookup {
+                slot: "owner",
+                guild,
+                id: 0,
+            });
+            self.owners.get(&guild).copied().unwrap_or(0)
         }
     }
 
@@ -961,6 +1111,12 @@ mod tests {
     impl Discord {
         fn calls(&self) -> &[Call] {
             &self.calls
+        }
+
+        /// The one call the fake saw, or a panic when there is not exactly one.
+        fn only_call(&self) -> Call {
+            assert_eq!(self.calls.len(), 1, "expected exactly one call");
+            self.calls[0].clone()
         }
     }
 
@@ -1078,7 +1234,7 @@ mod tests {
                     "MODERATION_MODE" => Some(mode_text(mode).to_string()),
                     _ => None,
                 }),
-                facts: Facts::default(),
+                facts: Facts::standard(),
                 discord: Discord::default(),
                 alerts: Alerts::default(),
                 repo,
@@ -1348,6 +1504,81 @@ mod tests {
     }
 
     #[test]
+    fn every_action_names_the_guild_the_target_and_the_time_it_acts_on() {
+        // The Discord call must name the guild the command was used in, the member
+        // the command acted on, and (for a timeout) the moment the timeout ends.
+        // A call that acted on the moderator, in another guild, or until now would
+        // fail here.
+        let mut world = World::live();
+        timeout(&mut world.env(), &timeout_req("10m"));
+        let call = world.discord.only_call();
+        assert_eq!(call.action, "timeout");
+        assert_eq!(call.guild, GUILD);
+        assert_eq!(call.target, TARGET);
+        assert_eq!(call.until, NOW + 600);
+
+        let mut world = World::live();
+        kick(&mut world.env(), &kick_req());
+        let call = world.discord.only_call();
+        assert_eq!(call.action, "kick");
+        assert_eq!(call.guild, GUILD);
+        assert_eq!(call.target, TARGET);
+
+        let mut world = World::live();
+        ban(&mut world.env(), &ban_req());
+        let call = world.discord.only_call();
+        assert_eq!(call.action, "ban");
+        assert_eq!(call.guild, GUILD);
+        assert_eq!(call.target, TARGET);
+
+        let mut world = World::live();
+        unban(&mut world.env(), &unban_req());
+        let call = world.discord.only_call();
+        assert_eq!(call.action, "unban");
+        assert_eq!(call.guild, GUILD);
+        assert_eq!(call.target, TARGET);
+    }
+
+    #[test]
+    fn the_facts_are_looked_up_for_the_actor_and_the_target_the_command_names() {
+        // The actor's facts and the target's facts are asked for with the ids the
+        // request carries: a command that swapped them would ask for the other
+        // member.
+        let mut world = World::live();
+        kick(&mut world.env(), &kick_req());
+        let actor_lookups = world.facts.lookups_of("actor");
+        assert_eq!(actor_lookups.len(), 1, "{actor_lookups:?}");
+        assert_eq!(actor_lookups[0].id, STAFF);
+        assert_eq!(actor_lookups[0].guild, GUILD);
+        let target_lookups = world.facts.lookups_of("target");
+        assert_eq!(target_lookups.len(), 1, "{target_lookups:?}");
+        assert_eq!(target_lookups[0].id, TARGET);
+        assert_eq!(target_lookups[0].guild, GUILD);
+        // The bot and the owner are asked for in the guild of the call.
+        for slot in ["bot", "owner"] {
+            let lookups = world.facts.lookups_of(slot);
+            assert!(!lookups.is_empty(), "{slot}");
+            assert!(lookups.iter().all(|lookup| lookup.guild == GUILD), "{slot}");
+        }
+    }
+
+    #[test]
+    fn the_facts_of_another_guild_are_never_used() {
+        // The call comes from the home guild, so every lookup is in that guild.
+        let mut world = World::live();
+        kick(&mut world.env(), &kick_req());
+        let all: Vec<Lookup> = world
+            .facts
+            .lookups_of("actor")
+            .into_iter()
+            .chain(world.facts.lookups_of("target"))
+            .chain(world.facts.lookups_of("bot"))
+            .chain(world.facts.lookups_of("owner"))
+            .collect();
+        assert!(all.iter().all(|lookup| lookup.guild == GUILD), "{all:?}");
+    }
+
+    #[test]
     fn a_written_case_holds_the_trimmed_reason_the_actor_the_target_and_the_time() {
         let mut world = World::live();
         let mut request = warn_req();
@@ -1416,13 +1647,16 @@ mod tests {
         // with a reason that would be refused too: the policy's own code wins and
         // nothing happens.
         let mut world = World::live();
-        world.facts.target = Some(MemberInfo {
-            id: TARGET,
-            is_staff: false,
-            top_role_position: 50,
-            is_owner: false,
-            is_bot: false,
-        });
+        world.facts.set(
+            GUILD,
+            MemberInfo {
+                id: TARGET,
+                is_staff: false,
+                top_role_position: 50,
+                is_owner: false,
+                is_bot: false,
+            },
+        );
         let mut request = kick_req();
         request.reason = SENTINEL.to_string();
         let answer = kick(&mut world.env(), &request);
@@ -1446,20 +1680,36 @@ mod tests {
         ];
         for (action, detail) in cases {
             let mut world = World::live();
-            world.facts.actor = Some(MemberInfo {
-                id: RANDO,
-                is_staff: false,
-                top_role_position: 10,
-                is_owner: false,
-                is_bot: false,
-            });
+            world.facts.set(
+                GUILD,
+                MemberInfo {
+                    id: RANDO,
+                    is_staff: false,
+                    top_role_position: 10,
+                    is_owner: false,
+                    is_bot: false,
+                },
+            );
+            // The acting member is the one who holds no staff role.
+            let mut warn_request = warn_req();
+            warn_request.actor = RANDO;
+            let mut note_request = note_req();
+            note_request.actor = RANDO;
+            let mut timeout_request = timeout_req("10m");
+            timeout_request.actor = RANDO;
+            let mut kick_request = kick_req();
+            kick_request.actor = RANDO;
+            let mut ban_request = ban_req();
+            ban_request.actor = RANDO;
+            let mut unban_request = unban_req();
+            unban_request.actor = RANDO;
             let answer = match action {
-                Action::Warn => warn(&mut world.env(), &warn_req()),
-                Action::Note => note(&mut world.env(), &note_req()),
-                Action::Timeout => timeout(&mut world.env(), &timeout_req("10m")),
-                Action::Kick => kick(&mut world.env(), &kick_req()),
-                Action::Ban => ban(&mut world.env(), &ban_req()),
-                Action::Unban => unban(&mut world.env(), &unban_req()),
+                Action::Warn => warn(&mut world.env(), &warn_request),
+                Action::Note => note(&mut world.env(), &note_request),
+                Action::Timeout => timeout(&mut world.env(), &timeout_request),
+                Action::Kick => kick(&mut world.env(), &kick_request),
+                Action::Ban => ban(&mut world.env(), &ban_request),
+                Action::Unban => unban(&mut world.env(), &unban_request),
             };
             assert_eq!(answer.code, Code::Refused, "{action:?}");
             assert_eq!(answer.detail, Some(detail), "{action:?}");
@@ -1517,16 +1767,22 @@ mod tests {
 
     #[test]
     fn a_non_staff_actor_is_refused_by_every_subcommand() {
+        // A member who holds no staff role and is not the guild owner.
+        fn rando() -> MemberInfo {
+            MemberInfo {
+                id: RANDO,
+                is_staff: false,
+                top_role_position: 10,
+                is_owner: false,
+                is_bot: false,
+            }
+        }
         // warn
         let mut world = World::live();
-        world.facts.actor = Some(MemberInfo {
-            id: RANDO,
-            is_staff: false,
-            top_role_position: 10,
-            is_owner: false,
-            is_bot: false,
-        });
-        let answer = warn(&mut world.env(), &warn_req());
+        world.facts.set(GUILD, rando());
+        let mut request = warn_req();
+        request.actor = RANDO;
+        let answer = warn(&mut world.env(), &request);
         assert_eq!(answer.code, Code::Refused);
         assert_eq!(answer.detail, Some("actor_not_staff"));
         assert_eq!(world.discord.calls().len(), 0);
@@ -1534,76 +1790,47 @@ mod tests {
 
         // note
         let mut world = World::live();
-        world.facts.actor = Some(MemberInfo {
-            id: RANDO,
-            is_staff: false,
-            top_role_position: 10,
-            is_owner: false,
-            is_bot: false,
-        });
-        assert_eq!(note(&mut world.env(), &note_req()).code, Code::Refused);
+        world.facts.set(GUILD, rando());
+        let mut request = note_req();
+        request.actor = RANDO;
+        assert_eq!(note(&mut world.env(), &request).code, Code::Refused);
         assert_eq!(world.all_rows().len(), 0);
 
         // timeout
         let mut world = World::live();
-        world.facts.actor = Some(MemberInfo {
-            id: RANDO,
-            is_staff: false,
-            top_role_position: 10,
-            is_owner: false,
-            is_bot: false,
-        });
-        assert_eq!(
-            timeout(&mut world.env(), &timeout_req("10m")).code,
-            Code::Refused
-        );
+        world.facts.set(GUILD, rando());
+        let mut request = timeout_req("10m");
+        request.actor = RANDO;
+        assert_eq!(timeout(&mut world.env(), &request).code, Code::Refused);
         assert_eq!(world.discord.calls().len(), 0);
 
         // kick
         let mut world = World::live();
-        world.facts.actor = Some(MemberInfo {
-            id: RANDO,
-            is_staff: false,
-            top_role_position: 10,
-            is_owner: false,
-            is_bot: false,
-        });
-        assert_eq!(kick(&mut world.env(), &kick_req()).code, Code::Refused);
+        world.facts.set(GUILD, rando());
+        let mut request = kick_req();
+        request.actor = RANDO;
+        assert_eq!(kick(&mut world.env(), &request).code, Code::Refused);
         assert_eq!(world.discord.calls().len(), 0);
 
         // ban
         let mut world = World::live();
-        world.facts.actor = Some(MemberInfo {
-            id: RANDO,
-            is_staff: false,
-            top_role_position: 10,
-            is_owner: false,
-            is_bot: false,
-        });
-        assert_eq!(ban(&mut world.env(), &ban_req()).code, Code::Refused);
+        world.facts.set(GUILD, rando());
+        let mut request = ban_req();
+        request.actor = RANDO;
+        assert_eq!(ban(&mut world.env(), &request).code, Code::Refused);
         assert_eq!(world.discord.calls().len(), 0);
 
         // unban
         let mut world = World::live();
-        world.facts.actor = Some(MemberInfo {
-            id: RANDO,
-            is_staff: false,
-            top_role_position: 10,
-            is_owner: false,
-            is_bot: false,
-        });
-        assert_eq!(unban(&mut world.env(), &unban_req()).code, Code::Refused);
+        world.facts.set(GUILD, rando());
+        let mut request = unban_req();
+        request.actor = RANDO;
+        assert_eq!(unban(&mut world.env(), &request).code, Code::Refused);
         assert_eq!(world.discord.calls().len(), 0);
 
         // case
         let mut world = World::live();
-        world.facts.actor = Some(MemberInfo {
-            id: RANDO,
-            is_staff: false,
-            top_role_position: 10,
-            is_owner: false,
-            is_bot: false,
-        });
+        world.facts.set(GUILD, rando());
         let answer = case(
             &mut world.env(),
             &CaseRequest {
@@ -1618,13 +1845,7 @@ mod tests {
 
         // history
         let mut world = World::live();
-        world.facts.actor = Some(MemberInfo {
-            id: RANDO,
-            is_staff: false,
-            top_role_position: 10,
-            is_owner: false,
-            is_bot: false,
-        });
+        world.facts.set(GUILD, rando());
         let answer = history(
             &mut world.env(),
             &HistoryRequest {
@@ -1641,14 +1862,19 @@ mod tests {
     #[test]
     fn the_guild_owner_may_act_without_the_staff_flag() {
         let mut world = World::live();
-        world.facts.actor = Some(MemberInfo {
-            id: OWNER,
-            is_staff: false,
-            top_role_position: 1,
-            is_owner: true,
-            is_bot: false,
-        });
-        let answer = warn(&mut world.env(), &warn_req());
+        world.facts.set(
+            GUILD,
+            MemberInfo {
+                id: OWNER,
+                is_staff: false,
+                top_role_position: 1,
+                is_owner: true,
+                is_bot: false,
+            },
+        );
+        let mut request = warn_req();
+        request.actor = OWNER;
+        let answer = warn(&mut world.env(), &request);
         assert_eq!(answer.code, Code::Warned);
         assert_eq!(world.all_rows().len(), 1);
     }
@@ -1656,29 +1882,40 @@ mod tests {
     #[test]
     fn the_bot_account_is_never_an_actor() {
         let mut world = World::live();
-        world.facts.actor = Some(MemberInfo {
-            id: BOT,
-            is_staff: true,
-            top_role_position: 20,
-            is_owner: false,
-            is_bot: true,
-        });
-        let answer = warn(&mut world.env(), &warn_req());
+        // The bot account asks for itself. The bot is in the guild as a member, so
+        // the lookup finds it.
+        world.facts.set(
+            GUILD,
+            MemberInfo {
+                id: BOT,
+                is_staff: true,
+                top_role_position: 20,
+                is_owner: false,
+                is_bot: true,
+            },
+        );
+        let mut request = warn_req();
+        request.actor = BOT;
+        let answer = warn(&mut world.env(), &request);
         assert_eq!(answer.code, Code::Refused);
         assert_eq!(answer.detail, Some("actor_not_staff"));
         assert_eq!(world.all_rows().len(), 0);
+        assert_eq!(world.discord.calls().len(), 0);
     }
 
     #[test]
     fn a_bot_account_is_never_a_target() {
         let mut world = World::live();
-        world.facts.target = Some(MemberInfo {
-            id: TARGET,
-            is_staff: false,
-            top_role_position: 5,
-            is_owner: false,
-            is_bot: true,
-        });
+        world.facts.set(
+            GUILD,
+            MemberInfo {
+                id: TARGET,
+                is_staff: false,
+                top_role_position: 5,
+                is_owner: false,
+                is_bot: true,
+            },
+        );
         let answer = warn(&mut world.env(), &warn_req());
         assert_eq!(answer.code, Code::TargetIsBotAccount);
         assert_eq!(world.all_rows().len(), 0);
@@ -1686,16 +1923,43 @@ mod tests {
     }
 
     #[test]
+    fn a_bot_account_is_never_a_target_of_a_kick_either() {
+        // The policy knows the bot account by its id, so it refuses a target whose id
+        // is the bot's id. The command's own `is_bot` rule is what refuses a target
+        // that is a bot account under another id: the policy has no word about it.
+        let mut world = World::live();
+        world.facts.set(
+            GUILD,
+            MemberInfo {
+                id: TARGET,
+                is_staff: false,
+                top_role_position: 5,
+                is_owner: false,
+                is_bot: true,
+            },
+        );
+        let answer = kick(&mut world.env(), &kick_req());
+        assert_eq!(answer.code, Code::TargetIsBotAccount);
+        assert_eq!(world.discord.calls().len(), 0);
+        assert_eq!(world.all_rows().len(), 0);
+    }
+
+    #[test]
     fn the_guild_owner_is_never_a_target() {
         let mut world = World::live();
-        world.facts.target = Some(MemberInfo {
-            id: OWNER,
-            is_staff: false,
-            top_role_position: 5,
-            is_owner: true,
-            is_bot: false,
-        });
-        let answer = warn(&mut world.env(), &warn_req());
+        world.facts.set(
+            GUILD,
+            MemberInfo {
+                id: OWNER,
+                is_staff: false,
+                top_role_position: 5,
+                is_owner: true,
+                is_bot: false,
+            },
+        );
+        let mut request = warn_req();
+        request.target = OWNER;
+        let answer = warn(&mut world.env(), &request);
         assert_eq!(answer.code, Code::Refused);
         assert_eq!(answer.detail, Some("target_is_guild_owner"));
         assert_eq!(world.all_rows().len(), 0);
@@ -1704,13 +1968,16 @@ mod tests {
     #[test]
     fn a_target_that_outranks_the_actor_is_refused() {
         let mut world = World::live();
-        world.facts.target = Some(MemberInfo {
-            id: TARGET,
-            is_staff: false,
-            top_role_position: 11,
-            is_owner: false,
-            is_bot: false,
-        });
+        world.facts.set(
+            GUILD,
+            MemberInfo {
+                id: TARGET,
+                is_staff: false,
+                top_role_position: 11,
+                is_owner: false,
+                is_bot: false,
+            },
+        );
         let answer = kick(&mut world.env(), &kick_req());
         assert_eq!(answer.code, Code::Refused);
         assert_eq!(answer.detail, Some("target_outranks_actor"));
@@ -1723,20 +1990,26 @@ mod tests {
         let mut world = World::live();
         // The actor is senior (30), the target is below the actor but at the bot's
         // position (20), so only the bot rule can fire.
-        world.facts.actor = Some(MemberInfo {
-            id: STAFF,
-            is_staff: true,
-            top_role_position: 30,
-            is_owner: false,
-            is_bot: false,
-        });
-        world.facts.target = Some(MemberInfo {
-            id: TARGET,
-            is_staff: false,
-            top_role_position: 20,
-            is_owner: false,
-            is_bot: false,
-        });
+        world.facts.set(
+            GUILD,
+            MemberInfo {
+                id: STAFF,
+                is_staff: true,
+                top_role_position: 30,
+                is_owner: false,
+                is_bot: false,
+            },
+        );
+        world.facts.set(
+            GUILD,
+            MemberInfo {
+                id: TARGET,
+                is_staff: false,
+                top_role_position: 20,
+                is_owner: false,
+                is_bot: false,
+            },
+        );
         let answer = ban(&mut world.env(), &ban_req());
         assert_eq!(answer.code, Code::Refused);
         assert_eq!(answer.detail, Some("target_outranks_bot"));
@@ -1749,13 +2022,16 @@ mod tests {
         let mut world = World::live();
         let mut request = warn_req();
         request.target = STAFF;
-        world.facts.target = Some(MemberInfo {
-            id: STAFF,
-            is_staff: true,
-            top_role_position: 10,
-            is_owner: false,
-            is_bot: false,
-        });
+        world.facts.set(
+            GUILD,
+            MemberInfo {
+                id: STAFF,
+                is_staff: true,
+                top_role_position: 10,
+                is_owner: false,
+                is_bot: false,
+            },
+        );
         let answer = warn(&mut world.env(), &request);
         assert_eq!(answer.code, Code::Refused);
         assert_eq!(answer.detail, Some("target_is_self"));
@@ -1765,7 +2041,7 @@ mod tests {
     #[test]
     fn a_target_that_is_not_a_member_is_refused() {
         let mut world = World::live();
-        world.facts.target = None;
+        world.facts.remove(GUILD, TARGET);
         let answer = warn(&mut world.env(), &warn_req());
         assert_eq!(answer.code, Code::TargetNotFound);
         assert_eq!(world.all_rows().len(), 0);
@@ -1774,11 +2050,42 @@ mod tests {
     #[test]
     fn an_unban_may_name_somebody_who_is_not_a_member() {
         let mut world = World::live();
-        world.facts.target = None;
+        world.facts.remove(GUILD, TARGET);
         let answer = unban(&mut world.env(), &unban_req());
         assert_eq!(answer.code, Code::Unbanned);
         assert_eq!(world.discord.calls().len(), 1);
         assert_eq!(world.all_rows().len(), 1);
+    }
+
+    #[test]
+    fn an_unban_of_somebody_who_is_not_banned_is_refused_by_discord() {
+        // Discord answers 404 (Unknown Ban) for a member who is not banned. The
+        // command writes nothing and raises no alert: the unban did not happen.
+        let mut world = World::live();
+        world.discord.fail = Some(ActionError::NotFound);
+        let answer = unban(&mut world.env(), &unban_req());
+        assert_eq!(answer.code, Code::DiscordNotFound);
+        // The call was made, and it named the member the command was about.
+        let call = world.discord.only_call();
+        assert_eq!(call.action, "unban");
+        assert_eq!(call.guild, GUILD);
+        assert_eq!(call.target, TARGET);
+        // Nothing was written and no staff alert was raised.
+        assert_eq!(world.all_rows().len(), 0);
+        assert!(world.alerts.0.is_empty());
+    }
+
+    #[test]
+    fn an_unban_of_somebody_who_is_not_banned_is_refused_even_when_they_are_not_a_member() {
+        // The member is not in the guild (the ban is what is being lifted) and
+        // Discord says there is no such ban.
+        let mut world = World::live();
+        world.facts.remove(GUILD, TARGET);
+        world.discord.fail = Some(ActionError::NotFound);
+        let answer = unban(&mut world.env(), &unban_req());
+        assert_eq!(answer.code, Code::DiscordNotFound);
+        assert_eq!(world.all_rows().len(), 0);
+        assert!(world.alerts.0.is_empty());
     }
 
     // ---- the guild scope ----
@@ -1944,14 +2251,19 @@ mod tests {
     #[test]
     fn a_shadow_run_still_refuses_what_the_policy_refuses() {
         let mut world = World::shadow();
-        world.facts.actor = Some(MemberInfo {
-            id: RANDO,
-            is_staff: false,
-            top_role_position: 10,
-            is_owner: false,
-            is_bot: false,
-        });
-        let answer = ban(&mut world.env(), &ban_req());
+        world.facts.set(
+            GUILD,
+            MemberInfo {
+                id: RANDO,
+                is_staff: false,
+                top_role_position: 10,
+                is_owner: false,
+                is_bot: false,
+            },
+        );
+        let mut request = ban_req();
+        request.actor = RANDO;
+        let answer = ban(&mut world.env(), &request);
         assert_eq!(answer.code, Code::Refused);
         assert_eq!(world.discord.calls().len(), 0);
     }
@@ -1967,6 +2279,84 @@ mod tests {
         assert_eq!(answer.code, Code::ReasonRequired);
         assert_eq!(world.all_rows().len(), 0);
         assert_eq!(world.discord.calls().len(), 0);
+    }
+
+    #[test]
+    fn a_reason_a_reader_cannot_see_is_no_reason() {
+        // The policy's own visibility rule: whitespace and the blank-looking
+        // braille pattern are not a visible character, so a reason made only of them
+        // is empty for a reader.
+        let mut world = World::live();
+        for blank in ["\u{2800}", "\u{2800}\u{2800}", " \u{2800} "] {
+            let mut request = warn_req();
+            request.reason = blank.to_string();
+            let answer = warn(&mut world.env(), &request);
+            assert_eq!(answer.code, Code::ReasonRequired, "reason {blank:?}");
+            assert_eq!(world.all_rows().len(), 0, "reason {blank:?}");
+            assert_eq!(world.discord.calls().len(), 0, "reason {blank:?}");
+        }
+    }
+
+    #[test]
+    fn a_reason_of_control_characters_is_refused_by_the_policy_first() {
+        // A tab or a control character is a hostile character, so the policy refuses
+        // it with its own code before the command's own "is there a visible reason"
+        // rule is asked.
+        let mut world = World::live();
+        let mut request = warn_req();
+        request.reason = "\t\n".to_string();
+        let answer = warn(&mut world.env(), &request);
+        assert_eq!(answer.code, Code::Refused);
+        assert_eq!(answer.detail, Some("reason_invalid"));
+        assert_eq!(world.all_rows().len(), 0);
+        assert_eq!(world.discord.calls().len(), 0);
+    }
+
+    #[test]
+    fn a_reason_a_reader_cannot_see_is_no_reason_for_every_subcommand() {
+        let mut world = World::live();
+        let mut warn_request = warn_req();
+        warn_request.reason = "\u{2800}".to_string();
+        assert_eq!(
+            warn(&mut world.env(), &warn_request).code,
+            Code::ReasonRequired
+        );
+
+        let mut world = World::live();
+        let mut note_request = note_req();
+        note_request.reason = "\u{2800}".to_string();
+        assert_eq!(
+            note(&mut world.env(), &note_request).code,
+            Code::ReasonRequired
+        );
+
+        let mut world = World::live();
+        let mut timeout_request = timeout_req("10m");
+        timeout_request.reason = "\u{2800}".to_string();
+        assert_eq!(
+            timeout(&mut world.env(), &timeout_request).code,
+            Code::ReasonRequired
+        );
+        assert_eq!(world.discord.calls().len(), 0);
+
+        let mut world = World::live();
+        let mut unban_request = unban_req();
+        unban_request.reason = "\u{2800}".to_string();
+        assert_eq!(
+            unban(&mut world.env(), &unban_request).code,
+            Code::ReasonRequired
+        );
+        assert_eq!(world.discord.calls().len(), 0);
+    }
+
+    #[test]
+    fn a_reason_with_one_visible_character_is_a_reason() {
+        let mut world = World::live();
+        let mut request = warn_req();
+        request.reason = " \u{2800}x\u{2800} ".to_string();
+        let answer = warn(&mut world.env(), &request);
+        assert_eq!(answer.code, Code::Warned);
+        assert_eq!(world.all_rows().len(), 1);
     }
 
     #[test]
@@ -2166,17 +2556,75 @@ mod tests {
     }
 
     #[test]
+    fn no_request_debug_carries_the_reason() {
+        // Every request struct prints its reason as a character count only. A
+        // `Debug` of a request may reach a log line, so the text may not be in it.
+        let warn_request = WarnRequest {
+            guild: GUILD,
+            actor: STAFF,
+            target: TARGET,
+            reason: SENTINEL.to_string(),
+        };
+        let note_request = NoteRequest {
+            guild: GUILD,
+            actor: STAFF,
+            target: TARGET,
+            reason: SENTINEL.to_string(),
+        };
+        let timeout_request = TimeoutRequest {
+            guild: GUILD,
+            actor: STAFF,
+            target: TARGET,
+            reason: SENTINEL.to_string(),
+            duration: "10m".to_string(),
+        };
+        let kick_request = KickRequest {
+            guild: GUILD,
+            actor: STAFF,
+            target: TARGET,
+            reason: SENTINEL.to_string(),
+        };
+        let ban_request = BanRequest {
+            guild: GUILD,
+            actor: STAFF,
+            target: TARGET,
+            reason: SENTINEL.to_string(),
+        };
+        let unban_request = UnbanRequest {
+            guild: GUILD,
+            actor: STAFF,
+            target: TARGET,
+            reason: SENTINEL.to_string(),
+        };
+        let shown = format!(
+            "{warn_request:?} {note_request:?} {timeout_request:?} \
+             {kick_request:?} {ban_request:?} {unban_request:?}"
+        );
+        assert!(!shown.contains(SENTINEL), "{shown}");
+        // The length is shown instead, so a log line says how much text there was.
+        assert!(shown.contains("reason_chars"), "{shown}");
+        assert!(
+            shown.contains(&SENTINEL.chars().count().to_string()),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn a_refusal_never_carries_the_reason_or_an_id() {
         let mut world = World::live();
         let mut request = ban_req();
         request.reason = SENTINEL.to_string();
-        world.facts.actor = Some(MemberInfo {
-            id: RANDO,
-            is_staff: false,
-            top_role_position: 10,
-            is_owner: false,
-            is_bot: false,
-        });
+        world.facts.set(
+            GUILD,
+            MemberInfo {
+                id: RANDO,
+                is_staff: false,
+                top_role_position: 10,
+                is_owner: false,
+                is_bot: false,
+            },
+        );
+        request.actor = RANDO;
         let answer = ban(&mut world.env(), &request);
         let shown = format!("{answer:?} {}", answer.text);
         assert!(!shown.contains(SENTINEL), "{shown}");
