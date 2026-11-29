@@ -1688,3 +1688,106 @@ mod welcome_wiring_tests;
 
 #[cfg(test)]
 mod w3b_tests;
+
+#[cfg(test)]
+mod w3c_tests {
+    use super::*;
+
+    // Synthetic IDs, intentionally distinct from the confirmation message ID.
+    const GUILD: u64 = 910_001;
+    const CHANNEL: u64 = 910_002;
+    const ROLE: u64 = 910_003;
+    const BOT: u64 = 910_004;
+
+    fn config() -> Config {
+        Config {
+            discord_token: "synthetic-token".into(),
+            log_channel_id: 910_007,
+            age_role_1: 1,
+            age_role_2: 2,
+            reaction_role_db_path: "reaction-test.sqlite".into(),
+            staff_role_id: Some(910_005),
+            tickets: None,
+            ticket_archive_retention: crate::tickets::retention::RetentionPolicy::Disabled,
+            ticket_privacy_lockdown: false,
+            core_db_path: Some("core.sqlite".into()),
+            guild_id: Some(GUILD),
+            staff_alert_channel_id: Some(910_006),
+            log_excluded_channel_ids: vec![],
+            log_excluded_category_ids: vec![],
+            protected_role_ids: vec![],
+            invalid_core_keys: vec![],
+        }
+    }
+
+    fn plan(config: &Config, overrides: &[(&str, &str)]) -> FeaturePlan {
+        plan_features(
+            &|key| {
+                overrides
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.to_string())
+                    .or_else(|| match key {
+                        "BUMP_MODE" => Some("live".into()),
+                        "BUMP_CHANNEL_ID" => Some(CHANNEL.to_string()),
+                        "BUMP_ROLE_ID" => Some(ROLE.to_string()),
+                        "BUMP_BOT_ID" => Some(BOT.to_string()),
+                        _ => None,
+                    })
+            },
+            config,
+        )
+    }
+
+    #[test]
+    fn bump_requests_only_its_channel_and_role() {
+        for mode in ["live", "shadow"] {
+            let p = plan(&config(), &[("BUMP_MODE", mode)]);
+            let requests = preflight_requests(&p);
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].feature, preflight::Feature::Bump);
+            assert_eq!(requests[0].channels, [CHANNEL]);
+            assert_eq!(requests[0].roles, [ROLE]);
+        }
+    }
+
+    #[test]
+    fn bump_needs_a_nonzero_home_guild() {
+        for home in [None, Some(0)] {
+            let mut cfg = config();
+            cfg.guild_id = home;
+            let p = plan(&cfg, &[]);
+            assert!(preflight_requests(&p).is_empty());
+            assert!(p.lines.join("\n").contains("home_guild_missing"));
+        }
+    }
+
+    #[test]
+    fn bump_refusals_name_the_key_and_code_without_the_value() {
+        for key in [
+            "BUMP_MODE",
+            "BUMP_CHANNEL_ID",
+            "BUMP_ROLE_ID",
+            "BUMP_BOT_ID",
+            "BUMP_INTERVAL_SECS",
+            "BUMP_SUCCESS_MARKER",
+        ] {
+            let sentinel = "HOSTILE-SETTING\n".repeat(100);
+            let p = plan(&config(), &[(key, &sentinel)]);
+            let lines = p.lines.join("\n");
+            assert!(preflight_requests(&p).is_empty());
+            assert!(lines.contains(&format!("{key}: invalid_setting")), "{key}");
+            assert!(!lines.contains("HOSTILE-SETTING"));
+            for id in [GUILD, CHANNEL, ROLE, BOT] {
+                assert!(!lines.contains(&id.to_string()));
+            }
+        }
+    }
+
+    #[test]
+    fn off_bump_is_silent_even_with_invalid_unused_settings() {
+        let p = plan(&config(), &[("BUMP_MODE", "off"), ("BUMP_ROLE_ID", "!")]);
+        assert!(p.lines.is_empty());
+        assert!(preflight_requests(&p).is_empty());
+    }
+}
