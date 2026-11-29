@@ -10,5 +10,8 @@
 // with the MO2 commands) removes this allow once the commands call the policy and repository.
 #![allow(dead_code)]
 
+pub mod command;
+pub mod config;
+pub mod discord;
 pub mod policy;
 pub mod repository;
