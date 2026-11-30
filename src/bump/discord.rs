@@ -700,7 +700,8 @@ mod tests {
     impl Rig {
         fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/w3c-bump-wiring-tests");
+            let root =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/w3c-bump-wiring-tests");
             std::fs::create_dir_all(&root).unwrap();
             let nonce = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -882,6 +883,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reset_denies_missing_unrelated_and_everyone_roles_without_writes() {
+        for (configured, held) in [(STAFF, None), (STAFF, Some(ROLE)), (GUILD, Some(GUILD))] {
+            let rig = Rig::new();
+            let runtime = rig.runtime("live", Some(configured));
+            let registry = rig.start(&runtime, &Parked).await;
+            let held: Vec<_> = held.into_iter().map(s::RoleId::new).collect();
+            assert_eq!(
+                reply(Some(&runtime), Some(GUILD), &held, Call::Reset).await,
+                super::super::runtime::reset_reply_not_staff(),
+                "configured={configured}, held={held:?}"
+            );
+            let cycles: i64 = rig
+                .inspect()
+                .query_row("SELECT COUNT(*) FROM bump_state", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(cycles, 0);
+            assert_eq!(rig.job_count(), 0);
+            registry.stop().await;
+        }
+    }
+
+    #[tokio::test]
     async fn shadow_through_feature_handles_observe_and_truthful_reset_without_effects() {
         let rig = Rig::new();
         let runtime = rig.runtime("shadow", Some(STAFF));
@@ -1032,6 +1055,8 @@ mod tests {
         let registry = rig.start(&runtime, &Parked).await;
         let conn = rig.inspect();
         conn.execute_batch("CREATE TRIGGER refuse_wake BEFORE INSERT ON jobs BEGIN SELECT RAISE(FAIL, 'synthetic-only'); END").unwrap();
+        // Let the worker park on Notify with no retry deadline before the first refusal.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         registry.dispatch(&(), &home_event(), &()).await;
         assert_eq!(rig.job_count(), 0);
         assert_eq!(
@@ -1044,7 +1069,6 @@ mod tests {
             now + 1
         );
         rig.clock.0.store(now + 1, SeqCst);
-        runtime.retry_signal.notify_one();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if runtime
@@ -1061,17 +1085,48 @@ mod tests {
             }
         })
         .await
-        .unwrap();
+        .expect("queue refusal did not wake the idle retry worker");
         conn.execute_batch("DROP TRIGGER refuse_wake").unwrap();
         rig.clock.0.store(now + 2, SeqCst);
-        runtime.retry_signal.notify_one();
         assert_eq!(rig.job_count(), 0);
         rig.clock.0.store(now + 3, SeqCst);
-        runtime.retry_signal.notify_one();
         rig.eventually(|| rig.job_count() == 1).await;
         assert_eq!(rig.outbox.alerts.lock().unwrap().len(), 1);
         assert!(runtime.home.lock().await.retry.is_none());
         registry.stop().await;
+    }
+
+    #[tokio::test]
+    async fn repeated_queue_refusals_cap_backoff_at_five_minutes() {
+        let rig = Rig::new();
+        let runtime = rig.runtime("live", Some(STAFF));
+        // Drive real rearm attempts at their deadlines ourselves, without starting the timer.
+        runtime.open().await.unwrap();
+        let mut conn = rig.inspect();
+        queue::init(&mut conn).unwrap();
+        conn.execute_batch("CREATE TRIGGER refuse_wake BEFORE INSERT ON jobs BEGIN SELECT RAISE(FAIL, 'synthetic-only'); END").unwrap();
+        assert_eq!(
+            reply(
+                Some(&runtime),
+                Some(GUILD),
+                &[s::RoleId::new(STAFF)],
+                Call::Reset,
+            )
+            .await,
+            "queue_refused"
+        );
+        for delay in [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300] {
+            let deadline = rig.clock.now() + delay;
+            {
+                let home = runtime.home.lock().await;
+                let retry = home.retry.as_ref().unwrap();
+                assert_eq!(retry.delay, delay);
+                assert_eq!(retry.at, deadline);
+            }
+            rig.clock.0.store(deadline, SeqCst);
+            runtime.rearm().await;
+        }
+        assert_eq!(rig.job_count(), 0);
     }
 
     #[tokio::test]

@@ -859,6 +859,71 @@ fn reaction_roles_still_start_when_the_safeword_is_off_or_running() {
 }
 
 // ---- the pure start-up wiring ------------------------------------------------
+#[tokio::test]
+async fn start_gated_builds_and_registers_bump_only_with_preflight_permissions() {
+    use crate::preflight_wiring::fakes::{FakeFacts, FakeRoles};
+    use ::serenity::all::Permissions;
+
+    let plan = plan_for(
+        &[
+            ("BUMP_MODE", "live"),
+            ("BUMP_CHANNEL_ID", "760405"),
+            ("BUMP_ROLE_ID", "760404"),
+            ("BUMP_BOT_ID", "760401"),
+        ],
+        &config(),
+    );
+    let roles = FakeRoles::new(Source.roles(GUILD).await.unwrap(), vec![BOT]);
+    let required = Permissions::VIEW_CHANNEL
+        | Permissions::READ_MESSAGE_HISTORY
+        | Permissions::MENTION_EVERYONE;
+    for send in [false, true] {
+        let permissions = if send {
+            required | Permissions::SEND_MESSAGES
+        } else {
+            required
+        };
+        let facts = FakeFacts {
+            guild: Some(permissions.bits()),
+            channels: [(CHANNEL, Some(permissions.bits()))].into_iter().collect(),
+            ..FakeFacts::default()
+        };
+        let gated = start_gated::<(), ()>(GatedStart {
+            plan: &plan,
+            bot_user_id: BOT,
+            http: Arc::new(serenity::Http::new("synthetic-token")),
+            cache: Arc::new(serenity::Cache::new()),
+            facts: &facts,
+            roles: &roles,
+            store: StoreSpec {
+                path: None,
+                reserved: vec![],
+            },
+            protected_role_ids: vec![],
+            reaction: &|_| Arc::new(Recorder::default()),
+            read_template: &|_| None,
+        })
+        .await;
+        assert_eq!(
+            gated.bump.is_some(),
+            send,
+            "bump runtime must follow preflight"
+        );
+        let hooks = gated
+            .features
+            .iter()
+            .filter(|feature| feature.name() == bump_discord::FEATURE_NAME && feature.enabled())
+            .count();
+        assert_eq!(hooks, usize::from(send), "bump hook must follow preflight");
+        if !send {
+            assert_eq!(
+                gated.lines,
+                ["Preflight bump: disabled (missing_send_messages)"]
+            );
+        }
+    }
+}
+
 fn on(names: &'static [&'static str]) -> impl Fn(&str) -> bool {
     move |name| names.contains(&name)
 }
