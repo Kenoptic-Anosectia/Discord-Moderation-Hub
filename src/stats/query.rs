@@ -1,9 +1,16 @@
 //! Read-only aggregations over `activity_daily`.
 //!
 //! Counts only: the table has no message content, and neither do these types.
-//! Callers pass a guild id and a day-number range. This module never writes.
+//! Callers pass a guild id and a day-number range. Queries are SELECT only.
 
-use rusqlite::Connection;
+use rusqlite::types::Value;
+use rusqlite::{params, Connection};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Inclusive range longer than this is `range_too_large` (`to - from` max 365).
+const MAX_SPAN: i64 = 365;
+const MAX_CHANNELS: u32 = 10;
+const MAX_MEMBERS: u32 = 25;
 
 /// One UTC day of summed counts. `day` is whole days since the Unix epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,16 +86,34 @@ impl From<rusqlite::Error> for StatsError {
     }
 }
 
-/// Strict `YYYY-MM-DD` in 1970..=9999, or `None`.
+/// Strict `YYYY-MM-DD` in 1970..=9999, or `None`. Integer arithmetic only.
 pub fn parse_day(text: &str) -> Option<i64> {
-    let _ = text;
-    None
+    let bytes = text.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year = parse_digits(&bytes[0..4])?;
+    let month = parse_digits(&bytes[5..7])?;
+    let day = parse_digits(&bytes[8..10])?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let max_day = days_in_month(year, month)?;
+    if day < 1 || day > max_day {
+        return None;
+    }
+    Some(days_from_civil(year, month, day))
 }
 
 /// Inverse of [`parse_day`]. `None` outside 1970-01-01..=9999-12-31.
 pub fn day_text(day: i64) -> Option<String> {
-    let _ = day;
-    None
+    let text = format_civil(day)?;
+    let year = text.get(0..4)?.parse::<u32>().ok()?;
+    if (1970..=9999).contains(&year) {
+        Some(text)
+    } else {
+        None
+    }
 }
 
 /// One row per day with stored data, oldest first. Inclusive range, max 366 days.
@@ -99,8 +124,7 @@ pub fn member_daily(
     from_day: i64,
     to_day: i64,
 ) -> Result<Vec<DayTotals>, StatsError> {
-    let _ = (conn, guild, user, from_day, to_day);
-    Ok(Vec::new())
+    Ok(daily_of(&load(conn, guild, Some(user), from_day, to_day)?))
 }
 
 /// Messages, voice seconds, and the number of days that had a row.
@@ -111,12 +135,7 @@ pub fn member_totals(
     from_day: i64,
     to_day: i64,
 ) -> Result<Totals, StatsError> {
-    let _ = (conn, guild, user, from_day, to_day);
-    Ok(Totals {
-        messages: 0,
-        voice_secs: 0,
-        active_days: 0,
-    })
+    Ok(totals_of(&load(conn, guild, Some(user), from_day, to_day)?))
 }
 
 /// Up to `limit` channels (clamped to 1..=10), messages then voice descending.
@@ -128,8 +147,10 @@ pub fn member_top_channels(
     to_day: i64,
     limit: u32,
 ) -> Result<Vec<ChannelTotals>, StatsError> {
-    let _ = (conn, guild, user, from_day, to_day, limit);
-    Ok(Vec::new())
+    Ok(rank_channels(
+        &load(conn, guild, Some(user), from_day, to_day)?,
+        limit,
+    ))
 }
 
 /// One row per day for every member of the guild.
@@ -139,8 +160,7 @@ pub fn server_daily(
     from_day: i64,
     to_day: i64,
 ) -> Result<Vec<DayTotals>, StatsError> {
-    let _ = (conn, guild, from_day, to_day);
-    Ok(Vec::new())
+    Ok(daily_of(&load(conn, guild, None, from_day, to_day)?))
 }
 
 /// Up to `limit` members (clamped to 1..=25). Ties break by user id ascending.
@@ -151,8 +171,10 @@ pub fn server_top_members(
     to_day: i64,
     limit: u32,
 ) -> Result<Vec<UserTotals>, StatsError> {
-    let _ = (conn, guild, from_day, to_day, limit);
-    Ok(Vec::new())
+    Ok(rank_users(
+        &load(conn, guild, None, from_day, to_day)?,
+        limit,
+    ))
 }
 
 /// Up to `limit` channels (clamped to 1..=10) across the guild.
@@ -163,8 +185,283 @@ pub fn server_top_channels(
     to_day: i64,
     limit: u32,
 ) -> Result<Vec<ChannelTotals>, StatsError> {
-    let _ = (conn, guild, from_day, to_day, limit);
-    Ok(Vec::new())
+    Ok(rank_channels(
+        &load(conn, guild, None, from_day, to_day)?,
+        limit,
+    ))
+}
+
+struct RawRow {
+    day: i64,
+    user: u64,
+    channel: u64,
+    messages: u64,
+    voice_secs: u64,
+}
+
+fn parse_digits(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0_u32;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))?;
+    }
+    Some(value)
+}
+
+fn days_in_month(year: u32, month: u32) -> Option<u32> {
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    Some(match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    })
+}
+
+/// Howard Hinnant's `days_from_civil`. Called only for a real date in 1970..=9999.
+fn days_from_civil(year: u32, month: u32, day: u32) -> i64 {
+    let mut y = i64::from(year);
+    let m = i64::from(month);
+    let d = i64::from(day);
+    if m <= 2 {
+        y -= 1;
+    }
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Howard Hinnant's `civil_from_days`. `None` if the arithmetic would overflow.
+fn civil_from_days(days: i64) -> Option<(i64, u32, u32)> {
+    let z = days.checked_add(719_468)?;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = era.checked_mul(400)?.checked_add(yoe)?;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year = year.checked_add(1)?;
+    }
+    Some((year, u32::try_from(month).ok()?, u32::try_from(day).ok()?))
+}
+
+/// `YYYY-MM-DD` for a proleptic year in 0..=9999. Wider than the public day range.
+fn format_civil(day: i64) -> Option<String> {
+    let (year, month, day_of_month) = civil_from_days(day)?;
+    if !(0..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day_of_month)
+    {
+        return None;
+    }
+    Some(format!("{year:04}-{month:02}-{day_of_month:02}"))
+}
+
+fn bounds(from: i64, to: i64) -> Result<Option<(String, String)>, StatsError> {
+    if from > to {
+        return Err(StatsError::RangeInvalid);
+    }
+    let span = to.checked_sub(from).ok_or(StatsError::RangeTooLarge)?;
+    if span > MAX_SPAN {
+        return Err(StatsError::RangeTooLarge);
+    }
+    let from_text = match format_civil(from) {
+        Some(text) => text,
+        None if from < 0 => {
+            if to < 0 && format_civil(to).is_none() {
+                return Ok(None);
+            }
+            "0000-01-01".to_string()
+        }
+        None => return Ok(None),
+    };
+    let to_text = match format_civil(to) {
+        Some(text) => text,
+        None if to >= 0 => "9999-12-31".to_string(),
+        None => return Ok(None),
+    };
+    if from_text > to_text {
+        return Ok(None);
+    }
+    Ok(Some((from_text, to_text)))
+}
+
+fn load(
+    conn: &Connection,
+    guild: u64,
+    user: Option<u64>,
+    from_day: i64,
+    to_day: i64,
+) -> Result<Vec<RawRow>, StatsError> {
+    if guild == 0 || user == Some(0) {
+        return Err(StatsError::InvalidId);
+    }
+    let Some((from_text, to_text)) = bounds(from_day, to_day)? else {
+        return Ok(Vec::new());
+    };
+    if let Some(user) = user {
+        let mut stmt = conn.prepare(
+            "SELECT day, user, channel, messages, voice_secs FROM activity_daily \
+             WHERE guild = ?1 AND user = ?2 AND day >= ?3 AND day <= ?4",
+        )?;
+        let mut rows = stmt.query(params![
+            guild.to_string(),
+            user.to_string(),
+            from_text,
+            to_text
+        ])?;
+        collect(&mut rows)
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT day, user, channel, messages, voice_secs FROM activity_daily \
+             WHERE guild = ?1 AND day >= ?2 AND day <= ?3",
+        )?;
+        let mut rows = stmt.query(params![guild.to_string(), from_text, to_text])?;
+        collect(&mut rows)
+    }
+}
+
+fn collect(rows: &mut rusqlite::Rows<'_>) -> Result<Vec<RawRow>, StatsError> {
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(RawRow {
+            day: read_day(row.get(0)?)?,
+            user: read_id(row.get(1)?)?,
+            channel: read_id(row.get(2)?)?,
+            messages: read_count(row.get(3)?)?,
+            voice_secs: read_count(row.get(4)?)?,
+        });
+    }
+    Ok(out)
+}
+
+fn read_day(value: Value) -> Result<i64, StatsError> {
+    match value {
+        Value::Text(text) => parse_day(&text).ok_or(StatsError::CorruptRow),
+        _ => Err(StatsError::CorruptRow),
+    }
+}
+
+fn read_id(value: Value) -> Result<u64, StatsError> {
+    let Value::Text(text) = value else {
+        return Err(StatsError::CorruptRow);
+    };
+    if text.is_empty() || text.len() > 20 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(StatsError::CorruptRow);
+    }
+    if text.as_bytes()[0] == b'0' {
+        return Err(StatsError::CorruptRow);
+    }
+    match text.parse::<u64>() {
+        Ok(id) if id != 0 => Ok(id),
+        _ => Err(StatsError::CorruptRow),
+    }
+}
+
+fn read_count(value: Value) -> Result<u64, StatsError> {
+    match value {
+        Value::Integer(n) => u64::try_from(n).map_err(|_| StatsError::CorruptRow),
+        _ => Err(StatsError::CorruptRow),
+    }
+}
+
+fn daily_of(rows: &[RawRow]) -> Vec<DayTotals> {
+    let mut map: BTreeMap<i64, (u64, u64)> = BTreeMap::new();
+    for row in rows {
+        let slot = map.entry(row.day).or_insert((0, 0));
+        slot.0 = slot.0.saturating_add(row.messages);
+        slot.1 = slot.1.saturating_add(row.voice_secs);
+    }
+    map.into_iter()
+        .map(|(day, (messages, voice_secs))| DayTotals {
+            day,
+            messages,
+            voice_secs,
+        })
+        .collect()
+}
+
+fn totals_of(rows: &[RawRow]) -> Totals {
+    let mut messages = 0_u64;
+    let mut voice_secs = 0_u64;
+    let mut days = BTreeSet::new();
+    for row in rows {
+        messages = messages.saturating_add(row.messages);
+        voice_secs = voice_secs.saturating_add(row.voice_secs);
+        days.insert(row.day);
+    }
+    Totals {
+        messages,
+        voice_secs,
+        active_days: u64::try_from(days.len()).unwrap_or(u64::MAX),
+    }
+}
+
+fn clamped(limit: u32, max_limit: u32) -> usize {
+    usize::try_from(limit.clamp(1, max_limit)).unwrap_or(1)
+}
+
+fn rank_channels(rows: &[RawRow], limit: u32) -> Vec<ChannelTotals> {
+    let mut map: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    for row in rows {
+        let slot = map.entry(row.channel).or_insert((0, 0));
+        slot.0 = slot.0.saturating_add(row.messages);
+        slot.1 = slot.1.saturating_add(row.voice_secs);
+    }
+    let mut totals: Vec<ChannelTotals> = map
+        .into_iter()
+        .map(|(channel, (messages, voice_secs))| ChannelTotals {
+            channel,
+            messages,
+            voice_secs,
+        })
+        .collect();
+    totals.sort_by(|left, right| {
+        right
+            .messages
+            .cmp(&left.messages)
+            .then(right.voice_secs.cmp(&left.voice_secs))
+            .then(left.channel.cmp(&right.channel))
+    });
+    totals.truncate(clamped(limit, MAX_CHANNELS));
+    totals
+}
+
+fn rank_users(rows: &[RawRow], limit: u32) -> Vec<UserTotals> {
+    let mut map: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    for row in rows {
+        let slot = map.entry(row.user).or_insert((0, 0));
+        slot.0 = slot.0.saturating_add(row.messages);
+        slot.1 = slot.1.saturating_add(row.voice_secs);
+    }
+    let mut totals: Vec<UserTotals> = map
+        .into_iter()
+        .map(|(user, (messages, voice_secs))| UserTotals {
+            user,
+            messages,
+            voice_secs,
+        })
+        .collect();
+    totals.sort_by(|left, right| {
+        right
+            .messages
+            .cmp(&left.messages)
+            .then(right.voice_secs.cmp(&left.voice_secs))
+            .then(left.user.cmp(&right.user))
+    });
+    totals.truncate(clamped(limit, MAX_MEMBERS));
+    totals
 }
 
 #[cfg(test)]
@@ -313,7 +610,7 @@ mod tests {
             "2024-01-01\n",
             "2024-01-01\0",
             "2024-02-2\0",
-            "\02024-01-01",
+            "\x002024-01-01",
             "2024\0-01-01",
             "+1970-01-01",
             "-1970-01-01",
@@ -630,8 +927,26 @@ mod tests {
             ]
         );
         let channels = server_top_channels(&conn, G2, D0, D4, 10).expect("g2 channels");
-        assert!(channels.iter().all(|row| row.messages == 1000));
-        assert_eq!(channels.len(), 3);
+        assert_eq!(
+            channels,
+            vec![
+                ChannelTotals {
+                    channel: C2,
+                    messages: 2000,
+                    voice_secs: 10_000
+                },
+                ChannelTotals {
+                    channel: C1,
+                    messages: 1000,
+                    voice_secs: 5000
+                },
+                ChannelTotals {
+                    channel: C3,
+                    messages: 1000,
+                    voice_secs: 5000
+                },
+            ]
+        );
         let home = member_totals(&conn, G1, U1, D0, D4).expect("home");
         assert_eq!(home.messages, 23);
         assert_ne!(home.messages, 2000);
@@ -1011,9 +1326,14 @@ mod tests {
         insert(&conn, "2024-02-29", G1, U1, C3, huge, huge);
         let three = member_totals(&conn, G1, U1, D1, D1).expect("three");
         assert_eq!(three.messages, u64::MAX);
-        assert_eq!(three.voice_secs, u64::MAX);
+        // Two i64::MAX voice values fit (u64::MAX - 1). A third saturates.
+        assert_eq!(three.voice_secs, u64::MAX - 1);
+        insert(&conn, "2024-02-29", G1, U1, 204, 0, huge);
+        let saturated = member_totals(&conn, G1, U1, D1, D1).expect("voice");
+        assert_eq!(saturated.voice_secs, u64::MAX);
         let server = server_daily(&conn, G1, D1, D1).expect("server");
         assert_eq!(server[0].messages, u64::MAX);
+        assert_eq!(server[0].voice_secs, u64::MAX);
     }
 
     #[test]
