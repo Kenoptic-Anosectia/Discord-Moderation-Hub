@@ -1081,6 +1081,85 @@ async fn main_destination_helper_uses_the_production_event_scope() {
     assert_eq!(*broken.outcomes.lock().unwrap(), [Ok(())]);
 }
 
+#[tokio::test]
+async fn main_destination_helper_uses_guild_of_non_emoji_events() {
+    let disk = Disk::new();
+    let time = Arc::new(Time::default());
+    let effects = Arc::new(Effects::default());
+    let handle = make_handle(&disk, "live", &time, &effects).await;
+    let _features = disk
+        .start(handle.clone(), &Starter { time, claims: false })
+        .await;
+    let broken = AuditIo::default();
+
+    let events = |guild: u64| {
+        let guild_id = serenity::GuildId::new(guild);
+        [
+            (
+                "ban",
+                serenity::FullEvent::GuildBanAddition {
+                    guild_id,
+                    banned_user: serenity::User::default(),
+                },
+            ),
+            (
+                "member",
+                serenity::FullEvent::GuildMemberRemoval {
+                    guild_id,
+                    user: serenity::User::default(),
+                    member_data_if_available: None,
+                },
+            ),
+            (
+                "role",
+                serenity::FullEvent::GuildRoleDelete {
+                    guild_id,
+                    removed_role_id: serenity::RoleId::new(900_013),
+                    removed_role_data_if_available: None,
+                },
+            ),
+            (
+                "voice",
+                serenity::FullEvent::VoiceStateUpdate {
+                    old: None,
+                    new: serde_json::from_value(serde_json::json!({
+                        "guild_id": guild.to_string(), "user_id": "900014",
+                        "session_id": "synthetic", "deaf": false, "mute": false,
+                        "self_deaf": false, "self_mute": false, "self_video": false,
+                        "suppress": false,
+                    }))
+                    .unwrap(),
+                },
+            ),
+        ]
+    };
+    let send = |title| crate::log_to_channel(&broken, CHANNEL, CreateEmbed::new().title(title));
+    for (title, event) in events(GUILD + 1) {
+        assert_original_failure(
+            crate::with_audit_scope(&event, Some(&handle), || send(title))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(disk.count("log_outbox"), 0, "foreign {title}");
+        assert_eq!(disk.count("jobs"), 0, "foreign {title}");
+        assert_eq!(
+            broken.outcomes.lock().unwrap().pop(),
+            Some(Err("wrong_guild")),
+            "foreign {title}"
+        );
+    }
+    for (i, (title, event)) in events(GUILD).into_iter().enumerate() {
+        assert_original_failure(
+            crate::with_audit_scope(&event, Some(&handle), || send(title))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(disk.count("log_outbox"), i + 1, "home {title}");
+        assert_eq!(disk.count("jobs"), i + 1, "home {title}");
+        assert_eq!(broken.outcomes.lock().unwrap().pop(), Some(Ok(())));
+    }
+}
+
 #[test]
 fn home_lookup_rejects_foreign_channel_facts() {
     let found = |guild| {
