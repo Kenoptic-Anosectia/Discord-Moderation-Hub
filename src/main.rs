@@ -18,6 +18,7 @@ mod role_menus;
 mod roles;
 mod safeword;
 mod settings;
+mod starboard;
 mod stats;
 mod storage;
 mod text_helpers;
