@@ -195,10 +195,71 @@ impl VerificationSettings {
     /// A missing or blank value uses that key's default. A bad value refuses the
     /// whole parse and names the key only. An unrecognised mode is `off`.
     pub fn parse(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, SettingsError> {
-        let _ = lookup;
-        Err(SettingsError {
-            key: KEY_MODE,
-            kind: SettingsErrorKind::Malformed,
+        let mode = parse_mode_value(lookup(KEY_MODE));
+        let established_account_days = parse_u32(
+            KEY_ESTABLISHED_ACCOUNT_DAYS,
+            lookup(KEY_ESTABLISHED_ACCOUNT_DAYS),
+            DEFAULT_ESTABLISHED_ACCOUNT_DAYS,
+            MIN_ESTABLISHED_ACCOUNT_DAYS,
+            MAX_ESTABLISHED_ACCOUNT_DAYS,
+        )?;
+        let young_account_days = parse_u32(
+            KEY_YOUNG_ACCOUNT_DAYS,
+            lookup(KEY_YOUNG_ACCOUNT_DAYS),
+            DEFAULT_YOUNG_ACCOUNT_DAYS,
+            MIN_YOUNG_ACCOUNT_DAYS,
+            MAX_YOUNG_ACCOUNT_DAYS,
+        )?;
+        let pending_timeout_hours = parse_u32(
+            KEY_PENDING_TIMEOUT_HOURS,
+            lookup(KEY_PENDING_TIMEOUT_HOURS),
+            DEFAULT_PENDING_TIMEOUT_HOURS,
+            MIN_PENDING_TIMEOUT_HOURS,
+            MAX_PENDING_TIMEOUT_HOURS,
+        )?;
+        let max_attempts_per_user_hour = parse_u32(
+            KEY_MAX_ATTEMPTS_PER_USER_HOUR,
+            lookup(KEY_MAX_ATTEMPTS_PER_USER_HOUR),
+            DEFAULT_MAX_ATTEMPTS_PER_USER_HOUR,
+            MIN_MAX_ATTEMPTS_PER_USER_HOUR,
+            MAX_MAX_ATTEMPTS_PER_USER_HOUR,
+        )?;
+        let max_attempts_per_network_hour = parse_u32(
+            KEY_MAX_ATTEMPTS_PER_NETWORK_HOUR,
+            lookup(KEY_MAX_ATTEMPTS_PER_NETWORK_HOUR),
+            DEFAULT_MAX_ATTEMPTS_PER_NETWORK_HOUR,
+            MIN_MAX_ATTEMPTS_PER_NETWORK_HOUR,
+            MAX_MAX_ATTEMPTS_PER_NETWORK_HOUR,
+        )?;
+        let cooldown_secs = parse_u32(
+            KEY_COOLDOWN_SECS,
+            lookup(KEY_COOLDOWN_SECS),
+            DEFAULT_COOLDOWN_SECS,
+            MIN_COOLDOWN_SECS,
+            MAX_COOLDOWN_SECS,
+        )?;
+        let alert_min = parse_u32(
+            KEY_ALERT_MIN_LINKED_SIGNALS,
+            lookup(KEY_ALERT_MIN_LINKED_SIGNALS),
+            u32::from(DEFAULT_ALERT_MIN_LINKED_SIGNALS),
+            u32::from(MIN_ALERT_MIN_LINKED_SIGNALS),
+            u32::from(MAX_ALERT_MIN_LINKED_SIGNALS),
+        )?;
+        if young_account_days >= established_account_days {
+            return Err(SettingsError {
+                key: KEY_YOUNG_ACCOUNT_DAYS,
+                kind: SettingsErrorKind::Inconsistent,
+            });
+        }
+        Ok(Self {
+            mode,
+            established_account_days,
+            young_account_days,
+            pending_timeout_hours,
+            max_attempts_per_user_hour,
+            max_attempts_per_network_hour,
+            cooldown_secs,
+            alert_min_linked_signals: alert_min as u8,
         })
     }
 
@@ -727,19 +788,222 @@ fn alert_code(alert: Option<AlertCode>) -> &'static str {
 
 /// Decides one attempt from validated settings and plain facts.
 ///
-/// `off` is inert. `shadow` returns the same decision as `live`; the runtime
-/// applies nothing in shadow.
+/// `off` is inert. `shadow` and `live` share one path and return the same
+/// decision. This module does not apply or record the decision.
 pub fn decide(settings: &VerificationSettings, facts: &AttemptFacts) -> Decision {
-    let _ = (settings, facts);
-    Decision {
-        tier: Tier::T0,
-        reasons: Vec::new(),
-        challenge: Challenge::Normal,
-        cooldown_secs: 0,
-        action: Action::Deny(DenyReason::BotAccount),
-        review_item: true,
-        alert: Some(AlertCode::LinkedToBanned),
+    if settings.mode == Mode::Off {
+        return Decision {
+            tier: Tier::T0,
+            reasons: vec![Reason::ModeOff],
+            challenge: Challenge::Normal,
+            cooldown_secs: 0,
+            action: Action::Pass,
+            review_item: false,
+            alert: None,
+        };
     }
+
+    let age = classify_age(
+        facts.at,
+        facts.account_created_at,
+        settings.young_account_days,
+        settings.established_account_days,
+    );
+    let signals = facts.linked_banned_signals.min(3);
+    let confirmed = facts.vpn == Tri::Yes || facts.datacenter == Tri::Yes;
+    let any_flag = facts.vpn != Tri::No || facts.datacenter != Tri::No;
+    let is_young = matches!(age, AgeKind::Young | AgeKind::Unknown);
+    let mut tier = if signals >= settings.alert_min_linked_signals {
+        Tier::T3
+    } else if signals >= 1 || (confirmed && is_young) {
+        Tier::T2
+    } else if any_flag {
+        Tier::T1
+    } else {
+        Tier::T0
+    };
+    // Wallet proof downgrades only a tier-2 caused by a confirmed network flag
+    // plus a young account, with no banned-account signal. Datacenter counts as
+    // that network flag so adding vpn cannot lower the tier.
+    if facts.wallet_age_proof && tier == Tier::T2 && signals == 0 && confirmed && is_young {
+        tier = Tier::T1;
+    }
+
+    let over_user = u32::from(facts.attempts_user_last_hour) > settings.max_attempts_per_user_hour;
+    let over_network =
+        u32::from(facts.attempts_network_last_hour) > settings.max_attempts_per_network_hour;
+    let cooled = in_cooldown(facts.at, facts.last_attempt_at, settings.cooldown_secs);
+    let action = if facts.is_bot {
+        Action::Deny(DenyReason::BotAccount)
+    } else if over_user || over_network {
+        Action::Deny(DenyReason::AttemptCap)
+    } else if cooled {
+        Action::Deny(DenyReason::Cooldown)
+    } else if tier >= Tier::T2 {
+        Action::PassPending {
+            expires_after_hours: settings.pending_timeout_hours,
+        }
+    } else {
+        Action::Pass
+    };
+    let challenge = if tier >= Tier::T1 {
+        Challenge::Hard
+    } else {
+        Challenge::Normal
+    };
+    let cooldown_secs = if matches!(action, Action::Deny(_)) || tier >= Tier::T1 {
+        settings.cooldown_secs
+    } else {
+        0
+    };
+
+    let mut reasons = Vec::new();
+    if facts.is_bot {
+        reasons.push(Reason::BotAccount);
+    }
+    if over_user {
+        reasons.push(Reason::AttemptCapUser);
+    }
+    if over_network {
+        reasons.push(Reason::AttemptCapNetwork);
+    }
+    if cooled {
+        reasons.push(Reason::Cooldown);
+    }
+    if facts.vpn != Tri::No {
+        reasons.push(Reason::Vpn);
+    }
+    if facts.datacenter != Tri::No {
+        reasons.push(Reason::Datacenter);
+    }
+    if is_young && (any_flag || matches!(age, AgeKind::Unknown)) {
+        reasons.push(Reason::YoungAccount);
+    }
+    if matches!(age, AgeKind::Unknown) {
+        reasons.push(Reason::AccountAgeUnknown);
+    }
+    if matches!(age, AgeKind::Middle) && any_flag {
+        reasons.push(Reason::MiddleBand);
+    }
+    if matches!(age, AgeKind::Established) && any_flag {
+        reasons.push(Reason::EstablishedAccount);
+    }
+    if signals == 1 {
+        reasons.push(Reason::LinkedBanned1);
+    }
+    if signals >= 2 {
+        reasons.push(Reason::LinkedBanned2Plus);
+    }
+    if facts.linked_other_accounts > 0 {
+        reasons.push(Reason::LinkedOther);
+    }
+    if facts.wallet_age_proof {
+        reasons.push(Reason::WalletProof);
+    }
+
+    Decision {
+        tier,
+        reasons,
+        challenge,
+        cooldown_secs,
+        action,
+        review_item: tier >= Tier::T2,
+        alert: if tier == Tier::T3 {
+            Some(AlertCode::LinkedToBanned)
+        } else {
+            None
+        },
+    }
+}
+
+enum AgeKind {
+    Young,
+    Middle,
+    Established,
+    Unknown,
+}
+
+fn parse_mode_value(raw: Option<String>) -> Mode {
+    let Some(raw) = raw else {
+        return Mode::Off;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Mode::Off,
+        "shadow" => Mode::Shadow,
+        "live" => Mode::Live,
+        _ => Mode::Off,
+    }
+}
+
+fn parse_u32(
+    key: &'static str,
+    raw: Option<String>,
+    default: u32,
+    min: u32,
+    max: u32,
+) -> Result<u32, SettingsError> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(default);
+    }
+    if !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(SettingsError {
+            key,
+            kind: SettingsErrorKind::Malformed,
+        });
+    }
+    let value: u64 = match trimmed.parse() {
+        Ok(value) => value,
+        Err(_) => {
+            return Err(SettingsError {
+                key,
+                kind: SettingsErrorKind::Overflow,
+            });
+        }
+    };
+    if value > u64::from(u32::MAX) {
+        return Err(SettingsError {
+            key,
+            kind: SettingsErrorKind::Overflow,
+        });
+    }
+    let value = value as u32;
+    if value < min || value > max {
+        return Err(SettingsError {
+            key,
+            kind: SettingsErrorKind::OutOfRange,
+        });
+    }
+    Ok(value)
+}
+
+fn classify_age(at: i64, created: Option<i64>, young_days: u32, established_days: u32) -> AgeKind {
+    let Some(created) = created else {
+        return AgeKind::Unknown;
+    };
+    let elapsed = i128::from(at) - i128::from(created);
+    if elapsed < 0 {
+        return AgeKind::Unknown;
+    }
+    let days = elapsed / i128::from(SECONDS_PER_DAY);
+    if days < i128::from(young_days) {
+        AgeKind::Young
+    } else if days >= i128::from(established_days) {
+        AgeKind::Established
+    } else {
+        AgeKind::Middle
+    }
+}
+
+fn in_cooldown(at: i64, last: Option<i64>, cooldown_secs: u32) -> bool {
+    let Some(last) = last else {
+        return false;
+    };
+    let elapsed = i128::from(at) - i128::from(last);
+    elapsed < i128::from(cooldown_secs)
 }
 
 #[cfg(test)]
@@ -1347,7 +1611,12 @@ mod tests {
         assert_eq!(denied.action, Action::Deny(DenyReason::BotAccount));
         assert_eq!(
             denied.reasons,
-            vec![Reason::BotAccount, Reason::AttemptCapUser, Reason::Vpn]
+            vec![
+                Reason::BotAccount,
+                Reason::AttemptCapUser,
+                Reason::Vpn,
+                Reason::EstablishedAccount
+            ]
         );
     }
 
