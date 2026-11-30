@@ -15,6 +15,8 @@
 //! every feature off the registry opens no database, starts no runner and
 //! `dispatch` returns at once.
 
+use crate::bump::config::{self as bump_config, BumpSettings};
+use crate::bump::discord::{self as bump_discord, BumpHook, BumpRuntime};
 use crate::config::{
     Config, CORE_DB_PATH_KEY, GUILD_ID_KEY, LOG_EXCLUDED_CATEGORY_IDS_KEY,
     LOG_EXCLUDED_CHANNEL_IDS_KEY, PROTECTED_ROLE_IDS_KEY,
@@ -490,6 +492,11 @@ pub trait Feature<X, D>: Send + Sync {
     /// Called once after the runner started, with a callback that wakes it.
     /// Call it after every job you schedule.
     fn jobs_started(&self, _wake: JobSignal) {}
+    fn jobs_stopping(&self) {}
+    /// Called after reconciliation and before the first worker claim.
+    fn before_claims(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     /// Called once with the shared core database, after it opened and before the job runner
     /// starts, for a feature that `needs_core_db`. A feature that must prepare its tables does it
     /// here; an `Err` is a stable code and drops the feature (with a line that names the code).
@@ -532,6 +539,18 @@ pub trait JobStarter: Send + Sync {
         db: tokio_rusqlite::Connection,
         registry: Registry,
     ) -> BoxFuture<'_, Result<StartedJobs, RunnerError>>;
+
+    fn start_with_hook<'a>(
+        &'a self,
+        db: tokio_rusqlite::Connection,
+        registry: Registry,
+        before_claims: BoxFuture<'a, ()>,
+    ) -> BoxFuture<'a, Result<StartedJobs, RunnerError>> {
+        Box::pin(async move {
+            before_claims.await;
+            self.start(db, registry).await
+        })
+    }
 }
 
 /// Everything `Features::start` needs.
@@ -562,18 +581,25 @@ pub struct ReactionRolesPlan {
 
 /// Which optional features are on, read from the environment and `Config`. Pure: no Discord,
 /// no I/O. With every `*_MODE` key unset it is empty and `lines` is empty.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FeaturePlan {
     pub flash: Option<FlashSettings>,
     pub safeword: Option<CommandConfig>,
     pub reaction_roles: Option<ReactionRolesPlan>,
     pub welcome: Option<WelcomePlan>,
     pub embeds: Option<EmbedPlan>,
+    pub bump: Option<BumpPlan>,
     pub staff_alert_channel: Option<u64>,
     /// The home guild (`GUILD_ID`) when it is usable; every optional feature works there only.
     pub home_guild: Option<u64>,
     /// Start-up lines: states, counts and stable codes. Never an id, a path or a value.
     pub lines: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BumpPlan {
+    pub settings: BumpSettings,
+    pub staff_role: Option<u64>,
 }
 
 /// The welcome feature, as planned from the settings (W3a, `docs/verification/WIRING-C1.md`).
@@ -604,6 +630,10 @@ pub struct EmbedPlan {
 }
 
 impl FeaturePlan {
+    pub fn bump_command(&self) -> bool {
+        self.bump.is_some()
+    }
+
     /// True when the `/embed` command is part of the command list.
     pub fn embeds_command(&self) -> bool {
         self.embeds.is_some()
@@ -804,21 +834,74 @@ pub fn plan_features(lookup: &dyn Fn(&str) -> Option<String>, config: &Config) -
         GuildFilter::Any | GuildFilter::Closed => None,
     };
     let mut plan = FeaturePlan {
-        flash: None,
-        safeword: None,
-        reaction_roles: None,
-        welcome: None,
-        embeds: None,
         staff_alert_channel: config.staff_alert_channel_id,
         home_guild: home,
-        lines: Vec::new(),
+        ..FeaturePlan::default()
     };
     plan_flash(&mut plan, lookup, home);
     plan_safeword(&mut plan, lookup, config, home);
     plan_reaction_roles(&mut plan, lookup, config, home);
     plan_welcome(&mut plan, lookup, config, home);
     plan_embeds(&mut plan, lookup, config, home);
+    plan_bump(&mut plan, lookup, config.staff_role_id);
     plan
+}
+
+fn plan_bump(
+    plan: &mut FeaturePlan,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    staff_role: Option<u64>,
+) {
+    let mode = lookup(bump_config::KEY_MODE);
+    if mode
+        .as_deref()
+        .is_none_or(|raw| raw.trim().is_empty() || raw.trim().eq_ignore_ascii_case("off"))
+    {
+        return;
+    }
+    let home = plan.home_guild.filter(|id| *id != 0);
+    let settings = bump_config::bump_settings(
+        |key| {
+            if key == bump_config::KEY_MODE {
+                mode.clone()
+            } else {
+                lookup(key).map(|value| {
+                    if matches!(
+                        key,
+                        bump_config::KEY_CHANNEL_ID
+                            | bump_config::KEY_ROLE_ID
+                            | crate::bump::policy::KEY_BOT_ID
+                    ) && value.contains(',')
+                    {
+                        // ID-list parsing deduplicates; these keys name exactly one ID.
+                        "\0".into()
+                    } else {
+                        value
+                    }
+                })
+            }
+        },
+        home,
+    );
+    if settings.mode != Mode::Off && home.is_none() {
+        plan.lines.push(stays_off("bump", "home_guild_missing"));
+        return;
+    }
+    if !settings.is_usable() {
+        for key in settings.invalid_keys {
+            plan.lines
+                .push(stays_off("bump", &format!("{key}: invalid_setting")));
+        }
+        return;
+    }
+    plan.lines.push(format!(
+        "Feature bump planned: mode={}.",
+        mode_word(settings.mode)
+    ));
+    plan.bump = Some(BumpPlan {
+        settings,
+        staff_role,
+    });
 }
 
 /// Plans the managed embed posts (`docs/verification/WIRING-C2.md`).
@@ -1015,6 +1098,13 @@ pub fn preflight_requests(plan: &FeaturePlan) -> Vec<preflight::FeatureRequest> 
         request.roles = welcome.config.join_role_ids.clone();
         requests.push(request);
     }
+    if let Some(bump) = &plan.bump {
+        let mut request =
+            preflight::FeatureRequest::new(preflight::Feature::Bump, bump.settings.mode);
+        request.channels.extend(bump.settings.channel_id);
+        request.roles.extend(bump.settings.role_id);
+        requests.push(request);
+    }
     requests
 }
 
@@ -1109,6 +1199,12 @@ pub fn gate_plan(plan: &FeaturePlan, input: &preflight::PreflightInput) -> Gated
                     ));
                 }
             }
+        }
+    }
+    if gated.bump.is_some() {
+        if let Some(why) = not_ready(&report, preflight::Feature::Bump) {
+            gated.bump = None;
+            lines.push(stays_off("bump", &format!("preflight disabled ({why})")));
         }
     }
     Gated { plan: gated, lines }
@@ -1281,6 +1377,7 @@ pub struct GatedFeatures<X, D> {
     pub safeword: Option<Arc<SafewordRuntime>>,
     /// The `/embed` runtime, present exactly when embeds were planned.
     pub embeds: Option<Arc<EmbedRuntime>>,
+    pub bump: Option<Arc<BumpRuntime>>,
     /// Preflight lines and the line of a welcome that could not be built. No id, path or value.
     pub lines: Vec<String>,
 }
@@ -1300,6 +1397,7 @@ pub async fn start_gated<X: Send + Sync + 'static, D: Send + Sync + 'static>(
     .await;
     let mut lines = gated.lines;
     let built_plan = gated.plan;
+    let bump = bump_discord::build(&built_plan, request.store.clone(), request.http.clone());
     let safeword = safeword_runtime(
         &built_plan,
         SafewordParts {
@@ -1344,17 +1442,21 @@ pub async fn start_gated<X: Send + Sync + 'static, D: Send + Sync + 'static>(
             Err(line) => lines.push(line),
         }
     }
+    if let Some(runtime) = &bump {
+        features.push(Box::new(BumpHook::new(runtime.clone())));
+    }
     GatedFeatures {
         features,
         safeword,
         embeds,
+        bump,
         lines,
     }
 }
 
 /// The start-up decisions that depend on which planned features really started. Production
 /// `setup` and `main` take these values from [`wire`] and from nowhere else.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Wiring {
     /// The new reaction-role feature owns the reaction events (the legacy arms stand down).
     pub reaction_roles_owned: bool,
@@ -1362,6 +1464,7 @@ pub struct Wiring {
     pub safeword_active: bool,
     /// The `/embed` command has a running feature behind it.
     pub embeds_active: bool,
+    pub bump_active: bool,
     /// Channel ids the logger must never record (flash).
     pub flash_log_excluded: Vec<u64>,
 }
@@ -1374,6 +1477,7 @@ pub fn wire(plan: &FeaturePlan, is_active: &dyn Fn(&str) -> bool) -> Wiring {
         reaction_roles_owned: plan.reaction_roles_owned() && is_active(reactions::FEATURE_NAME),
         safeword_active: plan.safeword_command() && is_active(SAFEWORD_FEATURE_NAME),
         embeds_active: plan.embeds_command() && is_active(embed_discord::FEATURE_NAME),
+        bump_active: plan.bump_command() && is_active(bump_discord::FEATURE_NAME),
         flash_log_excluded: plan.log_excluded_channels(),
     }
 }
@@ -1532,7 +1636,18 @@ impl<X: Sync + 'static, D: Sync + 'static> Features<X, D> {
                         if registry.is_empty() {
                             core_db = Some(conn);
                         } else {
-                            match starter.start(conn.clone(), registry).await {
+                            let started = starter
+                                .start_with_hook(
+                                    conn.clone(),
+                                    registry,
+                                    Box::pin(async {
+                                        for feature in &active {
+                                            feature.before_claims().await;
+                                        }
+                                    }),
+                                )
+                                .await;
+                            match started {
                                 Ok(started) => {
                                     lines.push(started.counts.line());
                                     for feature in active.iter().filter(|f| f.needs_core_db()) {
@@ -1619,6 +1734,9 @@ impl<X: Sync + 'static, D: Sync + 'static> Features<X, D> {
         let Some(JobControl { shutdown, finished }) = control else {
             return;
         };
+        for feature in &self.active {
+            feature.jobs_stopping();
+        }
         shutdown();
         if tokio::time::timeout(RunnerConfig::DEFAULT.shutdown_grace + STOP_MARGIN, finished)
             .await
@@ -1642,12 +1760,22 @@ impl JobStarter for TokioJobStarter {
         db: tokio_rusqlite::Connection,
         registry: Registry,
     ) -> BoxFuture<'_, Result<StartedJobs, RunnerError>> {
+        self.start_with_hook(db, registry, Box::pin(async {}))
+    }
+
+    fn start_with_hook<'a>(
+        &'a self,
+        db: tokio_rusqlite::Connection,
+        registry: Registry,
+        before_claims: BoxFuture<'a, ()>,
+    ) -> BoxFuture<'a, Result<StartedJobs, RunnerError>> {
         Box::pin(async move {
             let runner = Runner::new(db, Arc::new(SystemClock), registry, RunnerConfig::DEFAULT)?;
             let wake = runner.wake_handle();
             let shutdown = runner.shutdown_handle();
             let started = runner.start().await?;
             let counts = report_counts(started.report());
+            before_claims.await;
             let task = tokio::spawn(async move {
                 match started.run().await {
                     Ok(summary) => println!(
@@ -1789,5 +1917,92 @@ mod w3c_tests {
         let p = plan(&config(), &[("BUMP_MODE", "off"), ("BUMP_ROLE_ID", "!")]);
         assert!(p.lines.is_empty());
         assert!(preflight_requests(&p).is_empty());
+    }
+
+    #[test]
+    fn duplicate_id_spellings_are_not_single_ids() {
+        for key in ["BUMP_CHANNEL_ID", "BUMP_ROLE_ID", "BUMP_BOT_ID"] {
+            let p = plan(&config(), &[(key, "910002,910002")]);
+            assert!(p.bump.is_none());
+            assert!(p
+                .lines
+                .join("\n")
+                .contains(&format!("{key}: invalid_setting")));
+        }
+    }
+
+    struct Facts(Option<serenity::Permissions>, Option<bool>);
+
+    #[::serenity::async_trait]
+    impl FactSource for Facts {
+        async fn guild_permissions(&self, _: u64, _: u64) -> Option<u64> {
+            Some(0)
+        }
+
+        async fn channel_permissions(&self, guild: u64, _: u64, channel: u64) -> Option<u64> {
+            assert_eq!((guild, channel), (GUILD, CHANNEL));
+            self.0.map(|bits| bits.bits())
+        }
+
+        async fn role_mentionable(&self, guild: u64, role: u64) -> Option<bool> {
+            assert_eq!((guild, role), (GUILD, ROLE));
+            self.1
+        }
+    }
+
+    #[tokio::test]
+    async fn bump_preflight_checks_effective_permissions_position_and_mentionability() {
+        use crate::preflight_wiring::fakes::FakeRoles;
+        use crate::roles::runtime::RoleEntry;
+        use poise::serenity_prelude::Permissions as P;
+        let cfg = config();
+        let ready = P::VIEW_CHANNEL | P::SEND_MESSAGES | P::READ_MESSAGE_HISTORY;
+        let plan = plan(&cfg, &[]);
+        let role = |id, position| RoleEntry {
+            id,
+            position,
+            managed: false,
+            permissions: 0,
+        };
+        let bot_role = 910_008;
+        for (facts, position, expected) in [
+            (Facts(Some(ready), Some(true)), 2, "ready"),
+            (Facts(Some(ready | P::MENTION_EVERYONE), None), 2, "ready"),
+            (Facts(None, Some(true)), 2, "permissions_unknown"),
+            (Facts(Some(ready), None), 2, "permissions_unknown"),
+            (Facts(Some(ready), Some(true)), 3, "bump_role_position"),
+            (
+                Facts(Some(ready), Some(false)),
+                2,
+                "bump_role_not_mentionable",
+            ),
+            (
+                Facts(Some(ready - P::VIEW_CHANNEL), Some(true)),
+                2,
+                "missing_view_channel",
+            ),
+            (
+                Facts(Some(ready - P::SEND_MESSAGES), Some(true)),
+                2,
+                "missing_send_messages",
+            ),
+            (
+                Facts(Some(ready - P::READ_MESSAGE_HISTORY), Some(true)),
+                2,
+                "missing_read_message_history",
+            ),
+        ] {
+            let roles = FakeRoles::new(
+                vec![role(ROLE, position), role(bot_role, 3)],
+                vec![bot_role],
+            );
+            let gated = startup_preflight(&plan, BOT, &facts, &roles).await;
+            assert_eq!(gated.plan.bump.is_some(), expected == "ready");
+            let text = gated.lines.join("\n");
+            assert!(text.contains(expected), "{text} should contain {expected}");
+            for id in [GUILD, CHANNEL, ROLE, BOT] {
+                assert!(!text.contains(&id.to_string()));
+            }
+        }
     }
 }

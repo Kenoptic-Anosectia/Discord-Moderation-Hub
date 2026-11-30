@@ -79,6 +79,7 @@ struct WiredFeatures {
     safeword: Option<Arc<safeword::discord::SafewordRuntime>>,
     /// The running `/embed` runtime. `None` when embeds are off or were dropped at start-up.
     embeds: Option<Arc<embeds::discord::EmbedRuntime>>,
+    bump: Option<Arc<bump::discord::BumpRuntime>>,
 }
 
 /// The feature registry as the running bot uses it.
@@ -1298,6 +1299,7 @@ mod tests {
                     &|name| running.contains(&name),
                     w2_runtime(plan),
                     None,
+                    None,
                 ),
             },
         )
@@ -1338,6 +1340,53 @@ mod tests {
         ("EMBED_MODE", "live"),
         ("EMBED_TEMPLATE_DIR", "synthetic-templates"),
     ];
+
+    #[tokio::test]
+    async fn bump_commands_are_planned_but_unavailable_without_a_running_handle() {
+        let plan = w2_plan(&[
+            ("BUMP_MODE", "live"),
+            ("BUMP_CHANNEL_ID", "910102"),
+            ("BUMP_ROLE_ID", "910103"),
+            ("BUMP_BOT_ID", "910104"),
+        ]);
+        for tickets in [false, true] {
+            let mut names = command_names(&configured_commands(tickets));
+            let refused = w2_plan(&[("BUMP_MODE", "live")]);
+            assert_eq!(command_names(&framework_commands(tickets, &refused)), names);
+            names.push("bump".into());
+            let commands = framework_commands(tickets, &plan);
+            assert_eq!(command_names(&commands), names);
+            let bump = commands.last().unwrap();
+            assert_eq!(command_names(&bump.subcommands), ["status", "reset"]);
+            assert!(bump.guild_only && bump.slash_action.is_some());
+        }
+        let runtime = bump::discord::build(
+            &plan,
+            safeword::discord::StoreSpec {
+                path: None,
+                reserved: Vec::new(),
+            },
+            Arc::new(serenity::Http::new("synthetic-token")),
+        )
+        .unwrap();
+        assert!(app_wiring(
+            &plan,
+            &|name| name == "bump",
+            None,
+            None,
+            Some(runtime.clone())
+        )
+        .wired
+        .bump
+        .is_some());
+        let wired = app_wiring(&plan, &|_| false, None, None, Some(runtime)).wired;
+        for call in [bump::discord::Call::Status, bump::discord::Call::Reset] {
+            assert_eq!(
+                bump::discord::reply(wired.bump.as_ref(), plan.home_guild, &[], call).await,
+                "bump_unavailable"
+            );
+        }
+    }
 
     #[test]
     fn with_embeds_off_the_command_list_is_byte_identical_to_today() {
@@ -1407,12 +1456,12 @@ mod tests {
             embeds::discord::embed_runtime(&plan, Arc::new(serenity::Http::new("synthetic-token")))
         };
         assert!(runtime().is_some());
-        let running = app_wiring(&plan, &|name| name == "embeds", None, runtime());
+        let running = app_wiring(&plan, &|name| name == "embeds", None, runtime(), None);
         assert!(running.wired.embeds.is_some());
-        let dropped = app_wiring(&plan, &|_| false, None, runtime());
+        let dropped = app_wiring(&plan, &|_| false, None, runtime(), None);
         assert!(dropped.wired.embeds.is_none(), "planned but not running");
         let off = w2_plan(&[]);
-        let never = app_wiring(&off, &|_| true, None, runtime());
+        let never = app_wiring(&off, &|_| true, None, runtime(), None);
         assert!(never.wired.embeds.is_none(), "running but never planned");
         // Nothing else changes.
         assert!(!running.wired.reaction_roles_owned && running.wired.safeword.is_none());
@@ -1434,7 +1483,7 @@ mod tests {
                 "welcome adds no command (tickets={tickets})"
             );
         }
-        let wiring = app_wiring(&welcome, &|_| true, None, None);
+        let wiring = app_wiring(&welcome, &|_| true, None, None, None);
         assert!(wiring.flash_log_excluded.is_empty());
         assert!(!wiring.wired.reaction_roles_owned);
         assert!(wiring.wired.safeword.is_none());
@@ -1443,7 +1492,7 @@ mod tests {
     #[test]
     fn app_wiring_from_an_empty_plan_is_all_off_even_if_every_feature_name_reports_running() {
         let plan = w2_plan(&[]);
-        let wiring = app_wiring(&plan, &|_| true, None, None);
+        let wiring = app_wiring(&plan, &|_| true, None, None, None);
         assert!(wiring.flash_log_excluded.is_empty());
         assert!(!wiring.wired.reaction_roles_owned);
         assert!(wiring.wired.safeword.is_none());
@@ -2549,6 +2598,7 @@ fn app_wiring(
     is_active: &dyn Fn(&str) -> bool,
     safeword: Option<Arc<safeword::discord::SafewordRuntime>>,
     embeds: Option<Arc<embeds::discord::EmbedRuntime>>,
+    bump: Option<Arc<bump::discord::BumpRuntime>>,
 ) -> AppWiring {
     let decided = features::wire(plan, is_active);
     AppWiring {
@@ -2557,24 +2607,27 @@ fn app_wiring(
             reaction_roles_owned: decided.reaction_roles_owned,
             safeword: safeword.filter(|_| decided.safeword_active),
             embeds: embeds.filter(|_| decided.embeds_active),
+            bump: bump.filter(|_| decided.bump_active),
         },
     }
 }
 
-/// The slash commands the framework is built with: today's list, plus `/safeword` only when
-/// the plan has the safeword and `/embed` only when the plan has embeds. `main` calls this and
-/// nothing else to decide the list.
+/// The slash commands the framework is built with: the baseline plus planned optional commands.
 fn framework_commands(
     tickets_enabled: bool,
     plan: &features::FeaturePlan,
 ) -> Vec<poise::Command<Data, Error>> {
-    with_embed_command(
+    let mut commands = with_embed_command(
         with_optional_commands(
             configured_commands(tickets_enabled),
             plan.safeword_command(),
         ),
         plan.embeds_command(),
-    )
+    );
+    if plan.bump_command() {
+        commands.push(bump::discord::bump());
+    }
+    commands
 }
 
 /// Builds the shared bot state. `setup` is the only production caller, so the
@@ -4107,7 +4160,11 @@ async fn main() -> Result<(), Error> {
     // The optional features that are on, read once from the environment (W2). With every
     // `*_MODE` key unset the plan is empty.
     let plan = Arc::new(features::plan_features(
-        &|key| std::env::var(key).ok(),
+        &|key| match std::env::var(key) {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotUnicode(_)) if key.starts_with("BUMP_") => Some("\0".into()),
+            Err(_) => None,
+        },
         &config,
     ));
     // Filled by `setup` once the feature registry is built, so shutdown can stop its runner.
@@ -4220,6 +4277,7 @@ async fn main() -> Result<(), Error> {
                     let optional = composed.features;
                     let safeword = composed.safeword;
                     let embeds = composed.embeds;
+                    let bump = composed.bump;
                     let features = Arc::new(
                         AppFeatures::start(
                             features::StartRequest {
@@ -4239,6 +4297,7 @@ async fn main() -> Result<(), Error> {
                         &|name| features.is_active(name),
                         safeword,
                         embeds,
+                        bump,
                     );
 
                     Ok(build_data(

@@ -874,6 +874,7 @@ fn wiring_from_an_empty_environment_changes_nothing() {
             reaction_roles_owned: false,
             safeword_active: false,
             embeds_active: false,
+            bump_active: false,
             flash_log_excluded: vec![],
         }
     );
