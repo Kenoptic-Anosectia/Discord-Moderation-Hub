@@ -3687,6 +3687,70 @@ mod tests {
         assert_eq!(fired, 1, "the real burst of four joins is reported");
     }
 
+    #[test]
+    fn one_user_flooding_pairs_keeps_the_reported_list_bounded_without_a_prune() {
+        // Every pair of messages shares a hash and completes a run of two, so every
+        // pair adds one reported run. The list must be trimmed on the event path.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "2")]);
+        let mut detector = Detector::new(settings);
+        for index in 0..100_000u64 {
+            detector.on_message(message(T + index as i64, index / 2));
+        }
+        let state = &detector.users[&(GUILD, USER)];
+        assert!(state.observations.len() <= MAX_REPEAT_OBSERVATIONS_PER_USER);
+        assert!(
+            state.reported.len() <= MAX_REPEAT_OBSERVATIONS_PER_USER,
+            "reported list holds {} entries",
+            state.reported.len()
+        );
+        // Every reported run still has an observation: no stale entry is kept.
+        for (hash, _) in &state.reported {
+            assert!(state.observations.iter().any(|(_, seen)| seen == hash));
+        }
+    }
+
+    #[test]
+    fn a_future_message_stamp_does_not_keep_the_run_report_after_the_prune() {
+        let mut detector = Detector::new(observe_settings());
+        let mut fired = 0;
+        for index in 0..5i64 {
+            fired += count_code(&detector.on_message(message(T + index, 7)), "repeat_spam");
+        }
+        assert_eq!(fired, 1);
+        for index in 0..5i64 {
+            detector.on_message(message(T + 86_400 + index, 7));
+        }
+        detector.prune(T + 6);
+        let mut later = 0;
+        later += count_code(&detector.on_message(message(T + 7, 7)), "repeat_spam");
+        for index in 40..45i64 {
+            later += count_code(&detector.on_message(message(T + index, 7)), "repeat_spam");
+        }
+        assert_eq!(later, 1, "the real run after the prune is reported");
+    }
+
+    #[test]
+    fn a_late_cluster_that_reaches_the_threshold_does_not_move_the_join_anchor_back() {
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "3"), (KEY_JOIN_BURST_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        let mut fired = 0;
+        for offset in [10, 11, 12, -20, -19, -18, 5, 13] {
+            fired += count_code(&detector.on_join(join(T + offset)), "join_burst");
+        }
+        assert_eq!(fired, 1, "a late cluster must not re-arm the burst");
+    }
+
+    #[test]
+    fn a_late_cluster_that_reaches_the_threshold_does_not_move_the_run_anchor_back() {
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "3"), (KEY_REPEAT_WINDOW_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        let mut fired = 0;
+        for offset in [10, 11, 12, -20, -19, -18, 5, 13] {
+            fired += count_code(&detector.on_message(message(T + offset, 7)), "repeat_spam");
+        }
+        assert_eq!(fired, 1, "a late cluster must not re-arm the run");
+    }
+
     // -----------------------------------------------------------------------
     // Mutation evidence.
     //
