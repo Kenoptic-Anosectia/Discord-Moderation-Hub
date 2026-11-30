@@ -125,8 +125,9 @@ pub const MAX_REPEAT_OBSERVATIONS_PER_USER: usize = 256;
 
 /// The operating mode of the raid detectors.
 ///
-/// The mode is fail-closed: only these two values are recognised and anything else,
-/// including an unset key, is [`RaidMode::Off`].
+/// The mode is fail-closed: only `shadow` is recognised and anything else, including
+/// an unset key, is [`RaidMode::Off`]. The token is the one the consolidation plan
+/// gives every feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RaidMode {
     /// The detectors do nothing at all.
@@ -141,7 +142,7 @@ impl RaidMode {
     pub fn code(self) -> &'static str {
         match self {
             Self::Off => "off",
-            Self::Observe => "observe",
+            Self::Observe => "shadow",
         }
     }
 }
@@ -319,27 +320,23 @@ impl RaidSettings {
     }
 }
 
-/// Parses the mode key. Anything that is not `observe` or `shadow` is off.
+/// Parses the mode key. Anything that is not `shadow` is off.
 ///
 /// The mode is fail-closed: a typo, an empty value or a value that names a future
 /// enforcement mode all leave the detectors off.
 ///
-/// Two tokens turn the detectors on, and they mean the same thing: the detectors
-/// decide and report, and nothing acts. `observe` is the token this card names;
-/// `shadow` is the token the consolidation plan gives every feature mode and the
-/// one the plan names for M02 (`RAID_MODE` accepts only `off|shadow` until X02).
-/// Both are accepted so the wiring card can stage either one, and both keep the
-/// "anything unrecognised is off" rule.
+/// The consolidation plan wins over this card's wording, because the card says THE
+/// DOCS WIN. PLAN.md:141 says every feature reads `<FEATURE>_MODE=off|shadow|live`
+/// and that "any other value means off", and PLAN.md:83 says M02 "accepts only
+/// `off|shadow` until X02". The AM2 slice repeats it: "RAID_MODE=live rejected
+/// (only off|shadow)". So `shadow` is the one token that turns the detectors on and
+/// every other value, `observe` included, leaves them off.
 fn parse_mode(raw: Option<String>) -> RaidMode {
     match raw {
         // The token is matched exactly, apart from the case of the ASCII letters. No
-        // surrounding whitespace is tolerated: a value that is not plainly one of the
-        // two on-tokens leaves the detectors off, which is the safe failure.
-        Some(value)
-            if value.eq_ignore_ascii_case("observe") || value.eq_ignore_ascii_case("shadow") =>
-        {
-            RaidMode::Observe
-        }
+        // surrounding whitespace is tolerated: a value that is not plainly `shadow`
+        // leaves the detectors off, which is the safe failure.
+        Some(value) if value.eq_ignore_ascii_case("shadow") => RaidMode::Observe,
         _ => RaidMode::Off,
     }
 }
@@ -378,7 +375,7 @@ fn parse_bounded(
 ///
 /// The account creation time is the caller's fact about the account, in seconds since
 /// the Unix epoch. The detector never reads a clock itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct JoinEvent {
     /// Guild the member joined.
     pub guild_id: u64,
@@ -394,12 +391,30 @@ pub struct JoinEvent {
     pub account_created_at: i64,
 }
 
+/// A redacted Debug for the join event.
+///
+/// The derived Debug would print the guild id, the user id and the channel id. No id
+/// may reach a Debug output, so every value is replaced by a marker and only the
+/// shape of the event is printed.
+impl fmt::Debug for JoinEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JoinEvent")
+            .field("guild_id", &"<redacted>")
+            .field("user_id", &"<redacted>")
+            .field("channel_id", &"<redacted>")
+            .field("is_bot", &self.is_bot)
+            .field("at", &"<redacted>")
+            .field("account_created_at", &"<redacted>")
+            .finish()
+    }
+}
+
 /// The plain facts about one message.
 ///
 /// The content of the message is deliberately absent: the detector counts mentions and
 /// compares hashes, so no text can reach a finding, a counter or a log. The caller
 /// computes the hash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MessageEvent {
     /// Guild the message was sent in.
     pub guild_id: u64,
@@ -416,6 +431,25 @@ pub struct MessageEvent {
     pub mention_count: u32,
     /// A 64-bit hash of the message content, computed by the caller.
     pub content_hash: u64,
+}
+
+/// A redacted Debug for the message event.
+///
+/// The derived Debug would print the guild id, the user id and the content hash. No
+/// id and no hash may reach a Debug output, so every value is replaced by a marker
+/// and only the shape of the event is printed.
+impl fmt::Debug for MessageEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageEvent")
+            .field("guild_id", &"<redacted>")
+            .field("user_id", &"<redacted>")
+            .field("channel_id", &"<redacted>")
+            .field("is_bot", &self.is_bot)
+            .field("at", &"<redacted>")
+            .field("mention_count", &self.mention_count)
+            .field("content_hash", &"<redacted>")
+            .finish()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -485,7 +519,7 @@ impl fmt::Display for Finding {
 // ---------------------------------------------------------------------------
 
 /// The state one guild keeps.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct GuildState {
     /// The times of the recent joins inside the join-burst window, oldest first.
     joins: Vec<i64>,
@@ -504,7 +538,7 @@ struct GuildState {
 /// One tracked user.
 ///
 /// The observations are the recent message hashes of this user, oldest first.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct UserState {
     /// The recent message times and their hashes, oldest first.
     observations: Vec<(i64, u64)>,
@@ -513,27 +547,96 @@ struct UserState {
     /// The window is anchored on this time, so it only moves forward: an out-of-order
     /// message never moves the window backwards.
     anchor: Option<i64>,
-    /// True while the repeat spam has NOT yet been reported for the current run of
-    /// identical messages.
-    spam_reported: bool,
+    /// The hashes whose run is currently reported.
+    ///
+    /// The one-finding rule belongs to the RUN of one hash, not to the user: a run is
+    /// reported once when it reaches the threshold and stays reported until that run
+    /// drops below the threshold again. A different hash is a different run, and a
+    /// filler hash in between must not re-arm a run that is still above the
+    /// threshold.
+    reported: Vec<u64>,
+}
+
+impl UserState {
+    /// True when the run of this hash is currently reported.
+    fn is_reported(&self, hash: u64) -> bool {
+        self.reported.contains(&hash)
+    }
+
+    /// Marks the run of this hash as reported.
+    fn mark_reported(&mut self, hash: u64) {
+        if !self.reported.contains(&hash) {
+            self.reported.push(hash);
+        }
+    }
+
+    /// The number of remembered observations with this hash.
+    fn run_length(&self, hash: u64) -> u32 {
+        self.observations
+            .iter()
+            .filter(|(_, observed)| *observed == hash)
+            .count() as u32
+    }
+
+    /// Drops the runs that dropped below the threshold, so they are armed again.
+    fn rearm_dropped_runs(&mut self, threshold: u32) {
+        let still_reported: Vec<u64> = self
+            .reported
+            .iter()
+            .copied()
+            .filter(|hash| self.run_length(*hash) >= threshold)
+            .collect();
+        self.reported = still_reported;
+    }
 }
 
 /// The in-memory detector.
 ///
 /// The detector holds the state it needs and nothing else. It is bounded: the number of
-/// tracked users, the number of recent joins per guild and the number of observations
-/// per user all have hard caps, and the oldest entry is dropped first when a cap is
-/// reached.
+/// tracked guilds, the number of tracked users, the number of recent joins per guild
+/// and the number of observations per user all have hard caps, and the oldest entry is
+/// dropped first when a cap is reached.
 ///
 /// The detector is deterministic: the same events in the same order always produce the
 /// same findings.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Detector {
     settings: RaidSettings,
     /// One state per guild, keyed by guild id.
     guilds: BTreeMap<u64, GuildState>,
     /// One state per tracked user, keyed by guild id and user id.
     users: BTreeMap<(u64, u64), UserState>,
+}
+
+/// A redacted Debug for the detector.
+///
+/// The derived Debug would print every guild id, every user id and every content
+/// hash. Nothing of that may reach a log line, so the Debug prints the shape of the
+/// state and nothing else.
+impl fmt::Debug for Detector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Detector")
+            .field("mode", &self.settings.mode().code())
+            .field("tracked_guilds", &self.guilds.len())
+            .field("tracked_users", &self.users.len())
+            .field(
+                "recent_joins",
+                &self
+                    .guilds
+                    .values()
+                    .map(|state| state.joins.len())
+                    .sum::<usize>(),
+            )
+            .field(
+                "observations",
+                &self
+                    .users
+                    .values()
+                    .map(|state| state.observations.len())
+                    .sum::<usize>(),
+            )
+            .finish()
+    }
 }
 
 impl Detector {
@@ -624,23 +727,43 @@ impl Detector {
     /// A join older than the join-burst window and a message older than the
     /// repeat-spam window are dropped, and a user with no observations left is dropped
     /// too. The call is optional: the detector prunes on its own while it works.
+    ///
+    /// `now` is the caller's clock, and it is the only trustworthy time the detector
+    /// ever sees. A join or a message stamped LATER than `now` is dropped and the
+    /// anchor is reset, because otherwise one bad timestamp would stretch the window
+    /// of its guild or user forward and silence that detector for good.
+    ///
+    /// A guild whose window emptied is dropped too, so the guild table cannot grow
+    /// without limit.
     pub fn prune(&mut self, now: i64) {
         if self.settings.is_off() {
             return;
         }
         let join_cutoff = now.saturating_sub(i64::from(self.settings.join_burst_secs));
         for state in self.guilds.values_mut() {
-            state.joins.retain(|at| *at >= join_cutoff);
+            state.joins.retain(|at| *at >= join_cutoff && *at <= now);
+            // The anchor is the newest join that is still trusted. A join stamped
+            // after `now` is not trusted, so it must not anchor the window.
+            state.anchor = state.joins.last().copied();
             if state.joins.is_empty() {
                 // The window is empty, so the detector is armed again.
                 state.burst_reported = false;
             }
         }
+        // A guild that holds no join left is dropped, so its state does not stay in
+        // the table for ever.
+        self.guilds.retain(|_, state| !state.joins.is_empty());
         let spam_cutoff = now.saturating_sub(i64::from(self.settings.repeat_window_secs));
+        let threshold = self.settings.repeat_count;
         for state in self.users.values_mut() {
-            state.observations.retain(|(at, _)| *at >= spam_cutoff);
+            state
+                .observations
+                .retain(|(at, _)| *at >= spam_cutoff && *at <= now);
+            state.anchor = state.observations.last().map(|(at, _)| *at);
+            // A run that dropped below the threshold is armed again.
+            state.rearm_dropped_runs(threshold);
         }
-        // A user with no observation left is dropped, so its reported flag goes with
+        // A user with no observation left is dropped, so its reported runs go with
         // it and the detector is armed again for that user.
         self.users.retain(|_, state| !state.observations.is_empty());
     }
@@ -702,11 +825,22 @@ impl Detector {
 
     /// True when the repeat spam of one user is armed to report a finding.
     ///
-    /// A user that is not tracked at all is armed.
+    /// A user that is not tracked at all is armed. A user whose every run has dropped
+    /// below the threshold is armed again.
     pub fn spam_is_armed(&self, guild_id: u64, user_id: u64) -> bool {
         self.users
             .get(&(guild_id, user_id))
-            .is_none_or(|state| !state.spam_reported)
+            .is_none_or(|state| state.reported.is_empty())
+    }
+
+    /// True when the run of one hash is currently reported for one user.
+    ///
+    /// This is the per-hash view of the one-finding rule: the run of one hash is
+    /// reported on its own, so a different hash of the same user can still fire.
+    pub fn spam_run_is_reported(&self, guild_id: u64, user_id: u64, content_hash: u64) -> bool {
+        self.users
+            .get(&(guild_id, user_id))
+            .is_some_and(|state| state.is_reported(content_hash))
     }
 
     /// Records one join and reports a burst when the threshold is reached.
@@ -717,6 +851,16 @@ impl Detector {
     fn record_join(&mut self, event: JoinEvent) -> Option<u32> {
         let window = i64::from(self.settings.join_burst_secs);
         let threshold = self.settings.join_burst_count;
+
+        // The guild table is bounded. When it is full the oldest guild is dropped
+        // first, so a hostile stream that carries a different guild id on every event
+        // cannot grow the table without limit.
+        if !self.guilds.contains_key(&event.guild_id) && self.guilds.len() >= MAX_TRACKED_GUILDS {
+            if let Some(oldest) = self.oldest_guild() {
+                self.guilds.remove(&oldest);
+            }
+        }
+
         let state = self.guilds.entry(event.guild_id).or_default();
 
         // The anchor is the latest join time known for this guild. It only moves
@@ -762,6 +906,11 @@ impl Detector {
     /// out-of-order event cannot move the window backwards. The count is the number of
     /// messages with the SAME hash inside that window, so a different message never
     /// counts towards the run.
+    ///
+    /// The one-finding rule belongs to the RUN of one hash: the run is reported once
+    /// when it reaches the threshold and stays reported until that run drops below the
+    /// threshold again. A filler hash in between therefore does not re-arm a run that
+    /// is still above the threshold, and a second hash has its own run.
     fn record_message(&mut self, event: MessageEvent) -> Option<u32> {
         let window = i64::from(self.settings.repeat_window_secs);
         let threshold = self.settings.repeat_count;
@@ -785,16 +934,15 @@ impl Detector {
         // The window is the closed interval `[anchor - window, anchor]`: a message
         // that was sent exactly `window` seconds ago is still inside it.
         state.observations.retain(|(at, _)| *at >= cutoff);
+        // A run that dropped below the threshold because of the pruning above is
+        // armed again. This happens BEFORE the new message is counted, so the run of
+        // the new hash is judged on the state that is left.
+        state.rearm_dropped_runs(threshold);
         // A message that arrived out of order and falls outside the window is not part
         // of the window, so it is neither remembered nor counted.
         if event.at < cutoff {
             return None;
         }
-        let same_hash = state
-            .observations
-            .iter()
-            .filter(|(_, hash)| *hash == event.content_hash)
-            .count() as u32;
         state.observations.push((event.at, event.content_hash));
         state.observations.sort_unstable();
         if state.observations.len() > MAX_REPEAT_OBSERVATIONS_PER_USER {
@@ -802,16 +950,17 @@ impl Detector {
             state.observations.drain(0..excess);
         }
 
-        let count = same_hash + 1;
+        let count = state.run_length(event.content_hash);
         if count < threshold {
-            // The run of identical messages ended, so the detector is armed again.
-            state.spam_reported = false;
+            // The run of this hash is below the threshold, so nothing is reported.
             return None;
         }
-        if state.spam_reported {
+        if state.is_reported(event.content_hash) {
+            // This run is already reported, so the detector stays silent until the run
+            // drops below the threshold again.
             return None;
         }
-        state.spam_reported = true;
+        state.mark_reported(event.content_hash);
         Some(count)
     }
 
@@ -822,6 +971,17 @@ impl Detector {
             .min_by_key(|(_, state)| state.observations.first().map(|(at, _)| *at))
             .map(|(key, _)| *key)
     }
+
+    /// The tracked guild whose newest join is the oldest of all.
+    ///
+    /// A guild that holds no join is the oldest of all, because it is the state that
+    /// matters least.
+    fn oldest_guild(&self) -> Option<u64> {
+        self.guilds
+            .iter()
+            .min_by_key(|(_, state)| state.joins.last().copied())
+            .map(|(guild_id, _)| *guild_id)
+    }
 }
 
 /// The age of a joining account in whole days.
@@ -831,13 +991,16 @@ impl Detector {
 ///
 /// An account that was created in the future (clock skew) has no age at all and is
 /// never reported. The subtraction is checked, so a timestamp at either edge of the
-/// `i64` range cannot overflow.
+/// `i64` range cannot overflow. The conversion to days saturates: an account older
+/// than the whole `u32` range of days is simply very old, and a wrapped age would
+/// make it look young.
 fn account_age_days(event: JoinEvent) -> Option<u32> {
     let age_seconds = event.at.checked_sub(event.account_created_at)?;
     if age_seconds < 0 {
         return None;
     }
-    Some((age_seconds / SECONDS_PER_DAY) as u32)
+    let age_days = age_seconds / SECONDS_PER_DAY;
+    Some(u32::try_from(age_days).unwrap_or(u32::MAX))
 }
 
 // ---------------------------------------------------------------------------
@@ -886,7 +1049,7 @@ mod tests {
 
     /// Settings with every detector switched on and the given overrides.
     fn observe_with(table: &[(&str, &str)]) -> RaidSettings {
-        let mut rows: Vec<(&str, &str)> = vec![(KEY_MODE, "observe")];
+        let mut rows: Vec<(&str, &str)> = vec![(KEY_MODE, "shadow")];
         rows.extend_from_slice(table);
         RaidSettings::parse(with_keys(&rows)).expect("valid settings")
     }
@@ -949,7 +1112,7 @@ mod tests {
 
     #[test]
     fn the_mode_key_is_read_through_the_lookup() {
-        let on = RaidSettings::parse(|key| (key == KEY_MODE).then(|| "observe".to_string()))
+        let on = RaidSettings::parse(|key| (key == KEY_MODE).then(|| "shadow".to_string()))
             .expect("valid settings");
         assert_eq!(on.mode(), RaidMode::Observe);
         assert!(!on.is_off());
@@ -967,27 +1130,9 @@ mod tests {
         // X02". The AM2 slice repeats it ("RAID_MODE=live rejected (only
         // off|shadow)"). So `observe` is an unrecognised value and means off.
         for value in [
-            "",
-            " ",
-            "on",
-            "live",
-            "observe",
-            "shadoww",
-            "shadows",
-            "shadow ",
-            " shadow",
-            "enabled",
-            "true",
-            "1",
-            "yes",
-            "observ",
-            "observe ",
-            " observe",
-            "OBSERV3",
-            "off ",
-            "Off",
-            "shadow\t",
-            "\nshadow",
+            "", " ", "on", "live", "observe", "shadoww", "shadows", "shadow ", " shadow",
+            "enabled", "true", "1", "yes", "observ", "observe ", " observe", "OBSERV3", "off ",
+            "Off", "shadow\t", "\nshadow",
         ] {
             let settings = RaidSettings::parse(|key| (key == KEY_MODE).then(|| value.to_string()))
                 .expect("the mode never fails the parse");
@@ -2395,14 +2540,15 @@ mod tests {
         // identical messages produces a stream of findings.
         let settings = observe_with(&[(KEY_REPEAT_COUNT, "5"), (KEY_REPEAT_WINDOW_SECS, "20")]);
         let mut detector = Detector::new(settings);
-        for index in 0..5 {
+        // The first four messages are below the threshold, the fifth reaches it.
+        for index in 0..4 {
             assert!(
                 detector.on_message(message(T + index, 77)).is_empty(),
                 "the run is below the threshold"
             );
         }
         assert_eq!(
-            codes(&detector.on_message(message(T + 5, 77))),
+            codes(&detector.on_message(message(T + 4, 77))),
             vec!["repeat_spam"],
             "the run reaches the threshold"
         );
@@ -2410,7 +2556,7 @@ mod tests {
         // hash 77 never dropped below the threshold, so nothing more may fire.
         for index in 0..6 {
             let hash = if index % 2 == 0 { 88 } else { 77 };
-            let findings = detector.on_message(message(T + 6 + index, hash));
+            let findings = detector.on_message(message(T + 5 + index, hash));
             assert!(
                 findings.is_empty(),
                 "the filler hash must not re-arm the run: {findings:?}"
@@ -2426,7 +2572,10 @@ mod tests {
         let mut detector = Detector::new(settings);
         assert!(detector.on_message(message(T, 77)).is_empty());
         assert!(detector.on_message(message(T + 1, 77)).is_empty());
-        assert_eq!(codes(&detector.on_message(message(T + 2, 77))), vec!["repeat_spam"]);
+        assert_eq!(
+            codes(&detector.on_message(message(T + 2, 77))),
+            vec!["repeat_spam"]
+        );
         // The window slides far enough that the run of hash 77 empties.
         assert!(detector.on_message(message(T + 30, 77)).is_empty());
         assert!(detector.on_message(message(T + 31, 77)).is_empty());
@@ -2443,7 +2592,10 @@ mod tests {
         let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_REPEAT_WINDOW_SECS, "10")]);
         let mut detector = Detector::new(settings);
         assert!(detector.on_message(message(T, 11)).is_empty());
-        assert_eq!(codes(&detector.on_message(message(T + 1, 11))), vec!["repeat_spam"]);
+        assert_eq!(
+            codes(&detector.on_message(message(T + 1, 11))),
+            vec!["repeat_spam"]
+        );
         assert!(detector.on_message(message(T + 2, 22)).is_empty());
         assert_eq!(
             codes(&detector.on_message(message(T + 3, 22))),
