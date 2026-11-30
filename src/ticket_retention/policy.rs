@@ -1489,6 +1489,20 @@ mod tests {
                 reason: KeepReason::NotDueYet
             }
         );
+        // A blocked ticket stays blocked even long after the tiering clock: the
+        // doubtful data is refused before anything else is decided.
+        let moderation = facts(Category::Moderation);
+        let h = MemberHistory {
+            last_sanction_at: Some(T0_Y5 + 1),
+            last_event_at: Some(T0),
+            ..history()
+        };
+        assert_eq!(
+            decide(&moderation, &h, T0_Y5, &settings()),
+            Verdict::Blocked {
+                code: BlockedCode::Clock
+            }
+        );
     }
 
     #[test]
