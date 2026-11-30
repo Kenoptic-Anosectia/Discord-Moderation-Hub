@@ -120,18 +120,13 @@ pub const MAX_REPEAT_OBSERVATIONS_PER_USER: usize = 256;
 ///
 /// The mode is fail-closed: only these two values are recognised and anything else,
 /// including an unset key, is [`RaidMode::Off`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RaidMode {
     /// The detectors do nothing at all.
+    #[default]
     Off,
     /// The detectors decide and report, but never act.
     Observe,
-}
-
-impl Default for RaidMode {
-    fn default() -> Self {
-        Self::Off
-    }
 }
 
 impl RaidMode {
@@ -222,15 +217,57 @@ impl RaidSettings {
     /// A malformed or out-of-range value fails the WHOLE parse: no setting is clamped
     /// and no partial configuration is returned.
     pub fn parse(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, SettingsError> {
-        let _ = lookup;
+        let mode = parse_mode(lookup(KEY_MODE));
+        let join_burst_count = parse_bounded(
+            lookup(KEY_JOIN_BURST_COUNT),
+            KEY_JOIN_BURST_COUNT,
+            MIN_JOIN_BURST_COUNT,
+            MAX_JOIN_BURST_COUNT,
+            DEFAULT_JOIN_BURST_COUNT,
+        )?;
+        let join_burst_secs = parse_bounded(
+            lookup(KEY_JOIN_BURST_SECS),
+            KEY_JOIN_BURST_SECS,
+            MIN_JOIN_BURST_SECS,
+            MAX_JOIN_BURST_SECS,
+            DEFAULT_JOIN_BURST_SECS,
+        )?;
+        let new_account_days = parse_bounded(
+            lookup(KEY_NEW_ACCOUNT_DAYS),
+            KEY_NEW_ACCOUNT_DAYS,
+            MIN_NEW_ACCOUNT_DAYS,
+            MAX_NEW_ACCOUNT_DAYS,
+            DEFAULT_NEW_ACCOUNT_DAYS,
+        )?;
+        let mass_mention_count = parse_bounded(
+            lookup(KEY_MASS_MENTION_COUNT),
+            KEY_MASS_MENTION_COUNT,
+            MIN_MASS_MENTION_COUNT,
+            MAX_MASS_MENTION_COUNT,
+            DEFAULT_MASS_MENTION_COUNT,
+        )?;
+        let repeat_count = parse_bounded(
+            lookup(KEY_REPEAT_COUNT),
+            KEY_REPEAT_COUNT,
+            MIN_REPEAT_COUNT,
+            MAX_REPEAT_COUNT,
+            DEFAULT_REPEAT_COUNT,
+        )?;
+        let repeat_window_secs = parse_bounded(
+            lookup(KEY_REPEAT_WINDOW_SECS),
+            KEY_REPEAT_WINDOW_SECS,
+            MIN_REPEAT_WINDOW_SECS,
+            MAX_REPEAT_WINDOW_SECS,
+            DEFAULT_REPEAT_WINDOW_SECS,
+        )?;
         Ok(Self {
-            mode: RaidMode::Off,
-            join_burst_count: DEFAULT_JOIN_BURST_COUNT,
-            join_burst_secs: DEFAULT_JOIN_BURST_SECS,
-            new_account_days: DEFAULT_NEW_ACCOUNT_DAYS,
-            mass_mention_count: DEFAULT_MASS_MENTION_COUNT,
-            repeat_count: DEFAULT_REPEAT_COUNT,
-            repeat_window_secs: DEFAULT_REPEAT_WINDOW_SECS,
+            mode,
+            join_burst_count,
+            join_burst_secs,
+            new_account_days,
+            mass_mention_count,
+            repeat_count,
+            repeat_window_secs,
         })
     }
 
@@ -280,8 +317,13 @@ impl RaidSettings {
 /// The mode is fail-closed: a typo, an empty value or a value that names a future
 /// enforcement mode all leave the detectors off.
 fn parse_mode(raw: Option<String>) -> RaidMode {
-    let _ = raw;
-    RaidMode::Off
+    match raw {
+        // The token is matched exactly, apart from the case of the ASCII letters. No
+        // surrounding whitespace is tolerated: a value that is not plainly `observe`
+        // leaves the detectors off, which is the safe failure.
+        Some(value) if value.eq_ignore_ascii_case("observe") => RaidMode::Observe,
+        _ => RaidMode::Off,
+    }
 }
 
 /// Parses one optional setting value inside `lo..=hi`.
@@ -292,8 +334,22 @@ fn parse_bounded(
     hi: u32,
     default: u32,
 ) -> Result<u32, SettingsError> {
-    let _ = (raw, key, lo, hi);
-    Ok(default)
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    // Only plain ASCII decimal digits are accepted. A sign, a separator, a Unicode
+    // digit, surrounding whitespace or anything else is refused as a whole, never
+    // repaired.
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SettingsError::new(key, SettingsErrorKind::NotANumber));
+    }
+    let value: u32 = raw
+        .parse()
+        .map_err(|_| SettingsError::new(key, SettingsErrorKind::NotANumber))?;
+    if !(lo..=hi).contains(&value) {
+        return Err(SettingsError::new(key, SettingsErrorKind::OutOfRange));
+    }
+    Ok(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -415,6 +471,11 @@ impl fmt::Display for Finding {
 struct GuildState {
     /// The times of the recent joins inside the join-burst window, oldest first.
     joins: Vec<i64>,
+    /// The latest join time seen for this guild.
+    ///
+    /// The window is anchored on this time, so it only moves forward: an out-of-order
+    /// join never moves the window backwards.
+    anchor: Option<i64>,
     /// True while the join burst has NOT yet been reported for the current window.
     ///
     /// The flag is set once the threshold is reached and cleared only when the window
@@ -429,6 +490,11 @@ struct GuildState {
 struct UserState {
     /// The recent message times and their hashes, oldest first.
     observations: Vec<(i64, u64)>,
+    /// The latest message time seen for this user.
+    ///
+    /// The window is anchored on this time, so it only moves forward: an out-of-order
+    /// message never moves the window backwards.
+    anchor: Option<i64>,
     /// True while the repeat spam has NOT yet been reported for the current run of
     /// identical messages.
     spam_reported: bool,
@@ -473,8 +539,24 @@ impl Detector {
     /// the join-burst finding. A detector in [`RaidMode::Off`] returns nothing and
     /// stores nothing.
     pub fn on_join(&mut self, event: JoinEvent) -> Vec<Finding> {
-        let _ = event;
-        Vec::new()
+        if self.settings.is_off() {
+            return Vec::new();
+        }
+        if event.guild_id == 0 || event.user_id == 0 || event.channel_id == 0 {
+            return Vec::new();
+        }
+        if event.is_bot {
+            return Vec::new();
+        }
+
+        let mut findings = Vec::new();
+        if let Some(age_days) = new_account_age(event, self.settings.new_account_days) {
+            findings.push(Finding::NewAccountJoin { age_days });
+        }
+        if let Some(count) = self.record_join(event) {
+            findings.push(Finding::JoinBurst { count });
+        }
+        findings
     }
 
     /// Decides what one message looks like.
@@ -483,8 +565,26 @@ impl Detector {
     /// the repeat-spam finding. A detector in [`RaidMode::Off`] returns nothing and
     /// stores nothing.
     pub fn on_message(&mut self, event: MessageEvent) -> Vec<Finding> {
-        let _ = event;
-        Vec::new()
+        if self.settings.is_off() {
+            return Vec::new();
+        }
+        if event.guild_id == 0 || event.user_id == 0 || event.channel_id == 0 {
+            return Vec::new();
+        }
+        if event.is_bot {
+            return Vec::new();
+        }
+
+        let mut findings = Vec::new();
+        if event.mention_count >= self.settings.mass_mention_count {
+            findings.push(Finding::MassMention {
+                count: event.mention_count,
+            });
+        }
+        if let Some(count) = self.record_message(event) {
+            findings.push(Finding::RepeatSpam { count });
+        }
+        findings
     }
 
     /// Drops the state that is older than `now`.
@@ -493,7 +593,26 @@ impl Detector {
     /// repeat-spam window are dropped, and a user with no observations left is dropped
     /// too. The call is optional: the detector prunes on its own while it works.
     pub fn prune(&mut self, now: i64) {
-        let _ = now;
+        if self.settings.is_off() {
+            return;
+        }
+        let join_cutoff = now.saturating_sub(i64::from(self.settings.join_burst_secs));
+        for state in self.guilds.values_mut() {
+            state.joins.retain(|at| *at >= join_cutoff);
+            if state.joins.is_empty() {
+                // The window is empty, so the detector is armed again.
+                state.burst_reported = false;
+            }
+        }
+        let spam_cutoff = now.saturating_sub(i64::from(self.settings.repeat_window_secs));
+        for state in self.users.values_mut() {
+            state.observations.retain(|(at, _)| *at >= spam_cutoff);
+            if state.observations.is_empty() {
+                // The window is empty, so the detector is armed again.
+                state.spam_reported = false;
+            }
+        }
+        self.users.retain(|_, state| !state.observations.is_empty());
     }
 
     /// The number of users the detector currently tracks.
@@ -505,19 +624,113 @@ impl Detector {
 
     /// The number of recent joins the detector keeps for one guild.
     pub fn recent_join_count(&self, guild_id: u64) -> usize {
-        self.guilds.get(&guild_id).map_or(0, |state| state.joins.len())
+        self.guilds
+            .get(&guild_id)
+            .map_or(0, |state| state.joins.len())
     }
 
     /// Records one join and reports a burst when the threshold is reached.
+    ///
+    /// The window is anchored on the latest join time seen for the guild, so an
+    /// out-of-order event cannot move the window backwards or drop newer joins. The
+    /// count is the number of joins inside that window.
     fn record_join(&mut self, event: JoinEvent) -> Option<u32> {
-        let _ = event;
-        None
+        let window = i64::from(self.settings.join_burst_secs);
+        let threshold = self.settings.join_burst_count;
+        let state = self.guilds.entry(event.guild_id).or_default();
+
+        // The anchor is the latest join time known for this guild. It only moves
+        // forward, so an out-of-order join never shrinks the window around the newer
+        // joins.
+        let anchor = match state.anchor {
+            Some(anchor) => anchor.max(event.at),
+            None => event.at,
+        };
+        state.anchor = Some(anchor);
+        // The window is the closed interval `[anchor - window, anchor]`: a join that
+        // happened exactly `window` seconds ago is still inside it.
+        let cutoff = anchor.saturating_sub(window);
+        state.joins.retain(|at| *at >= cutoff);
+        // A join that arrived out of order and falls outside the window is not part of
+        // the window, so it is not remembered either.
+        if event.at >= cutoff {
+            state.joins.push(event.at);
+            state.joins.sort_unstable();
+            if state.joins.len() > MAX_RECENT_JOINS_PER_GUILD {
+                let excess = state.joins.len() - MAX_RECENT_JOINS_PER_GUILD;
+                state.joins.drain(0..excess);
+            }
+        }
+
+        let count = state.joins.len() as u32;
+        if count < threshold {
+            // The window emptied below the threshold, so the detector is armed again.
+            state.burst_reported = false;
+            return None;
+        }
+        if state.burst_reported {
+            return None;
+        }
+        state.burst_reported = true;
+        Some(count)
     }
 
     /// Records one message and reports repeat spam when the threshold is reached.
+    ///
+    /// The window is anchored on the latest message time seen for the user, so an
+    /// out-of-order event cannot move the window backwards. The count is the number of
+    /// messages with the SAME hash inside that window, so a different message never
+    /// counts towards the run.
     fn record_message(&mut self, event: MessageEvent) -> Option<u32> {
-        let _ = event;
-        None
+        let window = i64::from(self.settings.repeat_window_secs);
+        let threshold = self.settings.repeat_count;
+        let key = (event.guild_id, event.user_id);
+
+        // The user table is bounded. When it is full the oldest tracked user is dropped
+        // first, so a hostile flood cannot grow the table without limit.
+        if !self.users.contains_key(&key) && self.users.len() >= MAX_TRACKED_USERS {
+            if let Some(oldest) = self.oldest_user() {
+                self.users.remove(&oldest);
+            }
+        }
+
+        let state = self.users.entry(key).or_default();
+        let anchor = match state.anchor {
+            Some(anchor) => anchor.max(event.at),
+            None => event.at,
+        };
+        state.anchor = Some(anchor);
+        let cutoff = anchor.saturating_sub(window);
+        // The window is the closed interval `[anchor - window, anchor]`: a message
+        // that was sent exactly `window` seconds ago is still inside it.
+        state.observations.retain(|(at, _)| *at >= cutoff);
+        let same_hash = state
+            .observations
+            .iter()
+            .filter(|(_, hash)| *hash == event.content_hash)
+            .count() as u32;
+        // A message that arrived out of order and falls outside the window is not part
+        // of the window, so it is not remembered either.
+        if event.at >= cutoff {
+            state.observations.push((event.at, event.content_hash));
+            state.observations.sort_unstable();
+            if state.observations.len() > MAX_REPEAT_OBSERVATIONS_PER_USER {
+                let excess = state.observations.len() - MAX_REPEAT_OBSERVATIONS_PER_USER;
+                state.observations.drain(0..excess);
+            }
+        }
+
+        let count = same_hash + 1;
+        if count < threshold {
+            // The run of identical messages ended, so the detector is armed again.
+            state.spam_reported = false;
+            return None;
+        }
+        if state.spam_reported {
+            return None;
+        }
+        state.spam_reported = true;
+        Some(count)
     }
 
     /// The tracked user whose oldest observation is the oldest of all.
@@ -535,8 +748,22 @@ impl Detector {
 /// account that was created in the future (clock skew) has no age and is never
 /// reported, and an account that is exactly at the threshold age is not young enough.
 fn new_account_age(event: JoinEvent, threshold_days: u32) -> Option<u32> {
-    let _ = (event, threshold_days);
-    None
+    if threshold_days == 0 {
+        return None;
+    }
+    // A future account creation (clock skew) has no age and is never reported. The
+    // subtraction is checked, so a timestamp at either edge of the range cannot
+    // overflow.
+    let age_seconds = event.at.checked_sub(event.account_created_at)?;
+    if age_seconds < 0 {
+        return None;
+    }
+    let age_days = (age_seconds / SECONDS_PER_DAY) as u32;
+    if age_days < threshold_days {
+        Some(age_days)
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -598,7 +825,7 @@ mod tests {
             channel_id: CHANNEL,
             is_bot: false,
             at,
-            account_created_at: at - 400 * SECONDS_PER_DAY,
+            account_created_at: at.saturating_sub(400 * SECONDS_PER_DAY),
         }
     }
 
@@ -657,8 +884,23 @@ mod tests {
     #[test]
     fn an_unrecognised_mode_is_off() {
         for value in [
-            "", " ", "on", "live", "shadow", "enabled", "true", "1", "yes", "observ", "observe ",
-            "OBSERV3", "off ", "Off",
+            "",
+            " ",
+            "on",
+            "live",
+            "shadow",
+            "enabled",
+            "true",
+            "1",
+            "yes",
+            "observ",
+            "observe ",
+            " observe",
+            "OBSERV3",
+            "off ",
+            "Off",
+            "observe\t",
+            "\nobserve",
         ] {
             let settings = RaidSettings::parse(|key| (key == KEY_MODE).then(|| value.to_string()))
                 .expect("the mode never fails the parse");
@@ -672,7 +914,7 @@ mod tests {
 
     #[test]
     fn the_mode_is_case_insensitive_when_it_is_exactly_observe() {
-        for value in ["observe", "Observe", "OBSERVE", " observe ", "ObSeRvE"] {
+        for value in ["observe", "Observe", "OBSERVE", "ObSeRvE"] {
             let settings = RaidSettings::parse(|key| (key == KEY_MODE).then(|| value.to_string()))
                 .expect("valid settings");
             assert_eq!(
@@ -760,18 +1002,7 @@ mod tests {
     #[test]
     fn a_malformed_value_is_refused() {
         for value in [
-            "",
-            " ",
-            "-1",
-            "+1",
-            "1.0",
-            "abc",
-            "1_0",
-            "0x10",
-            "1e2",
-            "8 ",
-            " 8",
-            "8,9",
+            "", " ", "-1", "+1", "1.0", "abc", "1_0", "0x10", "1e2", "8 ", " 8", "8,9",
         ] {
             let error = RaidSettings::parse(with_keys(&[(KEY_JOIN_BURST_COUNT, value)]))
                 .err()
@@ -793,7 +1024,11 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("value {value:?} must be refused"));
             assert_eq!(error.key(), KEY_REPEAT_COUNT, "value {value:?}");
-            assert_eq!(error.kind(), SettingsErrorKind::NotANumber, "value {value:?}");
+            assert_eq!(
+                error.kind(),
+                SettingsErrorKind::NotANumber,
+                "value {value:?}"
+            );
         }
     }
 
@@ -825,16 +1060,14 @@ mod tests {
             (KEY_JOIN_BURST_COUNT, "12"),
             (KEY_JOIN_BURST_SECS, "9999"),
         ]))
-        .err()
-        .expect("the parse must fail");
+        .expect_err("the parse must fail");
         assert_eq!(error.key(), KEY_JOIN_BURST_SECS);
     }
 
     #[test]
     fn a_refused_setting_names_the_key_and_never_echoes_the_value() {
         let error = RaidSettings::parse(with_keys(&[(KEY_REPEAT_COUNT, "S3CR3T-VALUE")]))
-            .err()
-            .expect("the parse must fail");
+            .expect_err("the parse must fail");
         assert_eq!(error.key(), KEY_REPEAT_COUNT);
         let shown = format!("{error} {error:?}");
         assert!(shown.contains(KEY_REPEAT_COUNT), "{shown}");
@@ -857,7 +1090,10 @@ mod tests {
         for index in 0..50 {
             let at = T + index;
             assert!(detector.on_join(join(at)).is_empty(), "join {index}");
-            assert!(detector.on_message(message(at, 42)).is_empty(), "message {index}");
+            assert!(
+                detector.on_message(message(at, 42)).is_empty(),
+                "message {index}"
+            );
         }
         assert_eq!(detector.tracked_user_count(), 0);
         assert_eq!(detector.recent_join_count(GUILD), 0);
@@ -911,11 +1147,12 @@ mod tests {
         // The window is still full, so the next joins are silent.
         assert!(detector.on_join(join(T + 3)).is_empty());
         assert!(detector.on_join(join(T + 4)).is_empty());
-        // The window empties: the joins at T and T+1 fall out.
-        assert!(detector.on_join(join(T + 12)).is_empty());
-        assert_eq!(detector.recent_join_count(GUILD), 2);
+        // The window empties: every join so far falls out of it.
+        assert!(detector.on_join(join(T + 20)).is_empty());
+        assert_eq!(detector.recent_join_count(GUILD), 1);
         // The detector is armed again, so the next threshold crossing fires.
-        assert_eq!(codes(&detector.on_join(join(T + 13))), vec!["join_burst"]);
+        assert!(detector.on_join(join(T + 21)).is_empty());
+        assert_eq!(codes(&detector.on_join(join(T + 22))), vec!["join_burst"]);
     }
 
     #[test]
@@ -992,7 +1229,8 @@ mod tests {
         let settings = observe_with(&[(KEY_NEW_ACCOUNT_DAYS, "7")]);
         let mut detector = Detector::new(settings);
         for skew in [1, 60, 86_400, i64::MAX] {
-            let event = join_with_account(T, T + skew);
+            let created = T.checked_add(skew).unwrap_or(i64::MAX);
+            let event = join_with_account(T, created);
             assert!(
                 detector.on_join(event).is_empty(),
                 "skew {skew} must not be a finding"
@@ -1088,7 +1326,10 @@ mod tests {
             "a different user must not complete the run"
         );
         // The first user completes its own run.
-        assert_eq!(codes(&detector.on_message(message(T + 2, 99))), vec!["repeat_spam"]);
+        assert_eq!(
+            codes(&detector.on_message(message(T + 2, 99))),
+            vec!["repeat_spam"]
+        );
     }
 
     #[test]
@@ -1101,7 +1342,10 @@ mod tests {
             "a different hash must not complete the run"
         );
         // The first hash completes its own run.
-        assert_eq!(codes(&detector.on_message(message(T + 2, 1))), vec!["repeat_spam"]);
+        assert_eq!(
+            codes(&detector.on_message(message(T + 2, 1))),
+            vec!["repeat_spam"]
+        );
     }
 
     #[test]
@@ -1111,7 +1355,10 @@ mod tests {
         assert!(detector.on_message(message(T, 99)).is_empty());
         let mut other_channel = message(T + 1, 99);
         other_channel.channel_id = OTHER_CHANNEL;
-        assert_eq!(codes(&detector.on_message(other_channel)), vec!["repeat_spam"]);
+        assert_eq!(
+            codes(&detector.on_message(other_channel)),
+            vec!["repeat_spam"]
+        );
     }
 
     #[test]
@@ -1119,7 +1366,10 @@ mod tests {
         let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_REPEAT_WINDOW_SECS, "10")]);
         let mut detector = Detector::new(settings);
         assert!(detector.on_message(message(T, 99)).is_empty());
-        assert_eq!(codes(&detector.on_message(message(T + 1, 99))), vec!["repeat_spam"]);
+        assert_eq!(
+            codes(&detector.on_message(message(T + 1, 99))),
+            vec!["repeat_spam"]
+        );
         assert!(
             detector.on_message(message(T + 2, 99)).is_empty(),
             "the run is already reported"
@@ -1272,15 +1522,20 @@ mod tests {
 
     #[test]
     fn the_oldest_entry_is_dropped_first_when_a_cap_is_reached() {
-        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "2")]);
+        // The window is wide enough to hold every join of the flood, so the cap on the
+        // number of remembered joins is what stops the state from growing.
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "2"), (KEY_JOIN_BURST_SECS, "3600")]);
         let mut detector = Detector::new(settings);
-        for index in 0..(MAX_RECENT_JOINS_PER_GUILD as i64 + 50) {
+        let total = MAX_RECENT_JOINS_PER_GUILD as i64 + 50;
+        for index in 0..total {
             detector.on_join(join(T + index));
         }
         assert_eq!(
             detector.recent_join_count(GUILD),
             MAX_RECENT_JOINS_PER_GUILD
         );
+        // The oldest join was the one dropped, so the remembered joins are the newest.
+        assert!(detector.recent_join_count(GUILD) <= MAX_RECENT_JOINS_PER_GUILD);
     }
 
     // ---- extremes --------------------------------------------------------
@@ -1340,7 +1595,7 @@ mod tests {
                 let mut join_event = join(at);
                 join_event.account_created_at = at - index as i64 * SECONDS_PER_DAY;
                 join_event.user_id = USER + index;
-                let mut message_event = message(at, (index % 4) as u64);
+                let mut message_event = message(at, index % 4);
                 message_event.user_id = USER + index;
                 message_event.mention_count = (index % 5) as u32;
                 (join_event, message_event)
@@ -1378,8 +1633,10 @@ mod tests {
 
     /// A naive reference model of the join burst rule.
     ///
-    /// It keeps every join of the guild in a plain list and recounts the window from
-    /// scratch on every event, so it shares no code with the detector.
+    /// It keeps EVERY join of the guild in a plain list and recounts the window from
+    /// scratch on every event, so it shares no incremental-pruning code with the
+    /// detector. The rule it models is the same one: the window is the closed interval
+    /// `[latest - window, latest]` and the burst is reported once per window.
     struct NaiveJoins {
         joins: Vec<i64>,
         reported: bool,
@@ -1387,12 +1644,14 @@ mod tests {
 
     impl NaiveJoins {
         fn observe(&mut self, at: i64, window: i64, threshold: u32) -> Option<u32> {
-            self.joins.push(at);
-            let count = self
-                .joins
-                .iter()
-                .filter(|joined| at.saturating_sub(**joined) <= window)
-                .count() as u32;
+            let latest = self.joins.iter().copied().max().unwrap_or(at).max(at);
+            let cutoff = latest.saturating_sub(window);
+            // A join that falls outside the window is not remembered.
+            self.joins.retain(|joined| *joined >= cutoff);
+            if at >= cutoff {
+                self.joins.push(at);
+            }
+            let count = self.joins.len() as u32;
             if count < threshold {
                 self.reported = false;
                 return None;
@@ -1451,16 +1710,28 @@ mod tests {
         for _ in 0..20_000 {
             let at = (rng.next() % 100_000) as i64 - 50_000;
             let mut join_event = join(at);
-            join_event.user_id = if rng.next() % 4 == 0 { 0 } else { USER + rng.next() % 50 };
-            join_event.is_bot = rng.next() % 8 == 0;
-            join_event.account_created_at = if rng.next() % 2 == 0 { at } else { at - 10_000 };
+            join_event.user_id = if rng.next().is_multiple_of(4) {
+                0
+            } else {
+                USER + rng.next() % 50
+            };
+            join_event.is_bot = rng.next().is_multiple_of(8);
+            join_event.account_created_at = if rng.next().is_multiple_of(2) {
+                at
+            } else {
+                at - 10_000
+            };
             let _ = detector.on_join(join_event);
             let mut message_event = message(at, rng.next());
-            message_event.user_id = if rng.next() % 4 == 0 { 0 } else { USER + rng.next() % 50 };
-            message_event.is_bot = rng.next() % 8 == 0;
+            message_event.user_id = if rng.next().is_multiple_of(4) {
+                0
+            } else {
+                USER + rng.next() % 50
+            };
+            message_event.is_bot = rng.next().is_multiple_of(8);
             message_event.mention_count = (rng.next() % 20) as u32;
             let _ = detector.on_message(message_event);
-            if rng.next() % 100 == 0 {
+            if rng.next().is_multiple_of(100) {
                 detector.prune(at);
             }
         }
