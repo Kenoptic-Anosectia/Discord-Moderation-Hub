@@ -550,13 +550,27 @@ impl Detector {
         }
 
         let mut findings = Vec::new();
-        if let Some(age_days) = new_account_age(event, self.settings.new_account_days) {
+        if let Some(age_days) = self.new_account_age(event) {
             findings.push(Finding::NewAccountJoin { age_days });
         }
         if let Some(count) = self.record_join(event) {
             findings.push(Finding::JoinBurst { count });
         }
         findings
+    }
+
+    /// The age of the joining account, when the account is young enough to report.
+    ///
+    /// A threshold of zero days disables the rule: no account is younger than zero
+    /// days, so nothing is ever reported. An account exactly at the threshold age is
+    /// not young enough either.
+    fn new_account_age(&self, event: JoinEvent) -> Option<u32> {
+        let age_days = account_age_days(event)?;
+        if age_days < self.settings.new_account_days {
+            Some(age_days)
+        } else {
+            None
+        }
     }
 
     /// Decides what one message looks like.
@@ -607,11 +621,9 @@ impl Detector {
         let spam_cutoff = now.saturating_sub(i64::from(self.settings.repeat_window_secs));
         for state in self.users.values_mut() {
             state.observations.retain(|(at, _)| *at >= spam_cutoff);
-            if state.observations.is_empty() {
-                // The window is empty, so the detector is armed again.
-                state.spam_reported = false;
-            }
         }
+        // A user with no observation left is dropped, so its reported flag goes with
+        // it and the detector is armed again for that user.
         self.users.retain(|_, state| !state.observations.is_empty());
     }
 
@@ -627,6 +639,49 @@ impl Detector {
         self.guilds
             .get(&guild_id)
             .map_or(0, |state| state.joins.len())
+    }
+
+    /// The oldest join time the detector still remembers for one guild.
+    ///
+    /// The detector drops the oldest join first when the cap on the number of
+    /// remembered joins is reached, so this time moves forward as the flood grows.
+    pub fn oldest_recent_join(&self, guild_id: u64) -> Option<i64> {
+        self.guilds
+            .get(&guild_id)
+            .and_then(|state| state.joins.first().copied())
+    }
+
+    /// The newest join time the detector still remembers for one guild.
+    pub fn newest_recent_join(&self, guild_id: u64) -> Option<i64> {
+        self.guilds
+            .get(&guild_id)
+            .and_then(|state| state.joins.last().copied())
+    }
+
+    /// The number of recent message observations the detector keeps for one user.
+    pub fn observation_count(&self, guild_id: u64, user_id: u64) -> usize {
+        self.users
+            .get(&(guild_id, user_id))
+            .map_or(0, |state| state.observations.len())
+    }
+
+    /// True when the join burst of one guild is armed to report a finding.
+    ///
+    /// A guild that has never seen a join is armed. A guild whose window is still
+    /// above the threshold is not armed, because its burst has already been reported.
+    pub fn burst_is_armed(&self, guild_id: u64) -> bool {
+        self.guilds
+            .get(&guild_id)
+            .is_none_or(|state| !state.burst_reported)
+    }
+
+    /// True when the repeat spam of one user is armed to report a finding.
+    ///
+    /// A user that is not tracked at all is armed.
+    pub fn spam_is_armed(&self, guild_id: u64, user_id: u64) -> bool {
+        self.users
+            .get(&(guild_id, user_id))
+            .is_none_or(|state| !state.spam_reported)
     }
 
     /// Records one join and reports a burst when the threshold is reached.
@@ -652,14 +707,15 @@ impl Detector {
         let cutoff = anchor.saturating_sub(window);
         state.joins.retain(|at| *at >= cutoff);
         // A join that arrived out of order and falls outside the window is not part of
-        // the window, so it is not remembered either.
-        if event.at >= cutoff {
-            state.joins.push(event.at);
-            state.joins.sort_unstable();
-            if state.joins.len() > MAX_RECENT_JOINS_PER_GUILD {
-                let excess = state.joins.len() - MAX_RECENT_JOINS_PER_GUILD;
-                state.joins.drain(0..excess);
-            }
+        // the window, so it is neither remembered nor counted.
+        if event.at < cutoff {
+            return None;
+        }
+        state.joins.push(event.at);
+        state.joins.sort_unstable();
+        if state.joins.len() > MAX_RECENT_JOINS_PER_GUILD {
+            let excess = state.joins.len() - MAX_RECENT_JOINS_PER_GUILD;
+            state.joins.drain(0..excess);
         }
 
         let count = state.joins.len() as u32;
@@ -704,20 +760,21 @@ impl Detector {
         // The window is the closed interval `[anchor - window, anchor]`: a message
         // that was sent exactly `window` seconds ago is still inside it.
         state.observations.retain(|(at, _)| *at >= cutoff);
+        // A message that arrived out of order and falls outside the window is not part
+        // of the window, so it is neither remembered nor counted.
+        if event.at < cutoff {
+            return None;
+        }
         let same_hash = state
             .observations
             .iter()
             .filter(|(_, hash)| *hash == event.content_hash)
             .count() as u32;
-        // A message that arrived out of order and falls outside the window is not part
-        // of the window, so it is not remembered either.
-        if event.at >= cutoff {
-            state.observations.push((event.at, event.content_hash));
-            state.observations.sort_unstable();
-            if state.observations.len() > MAX_REPEAT_OBSERVATIONS_PER_USER {
-                let excess = state.observations.len() - MAX_REPEAT_OBSERVATIONS_PER_USER;
-                state.observations.drain(0..excess);
-            }
+        state.observations.push((event.at, event.content_hash));
+        state.observations.sort_unstable();
+        if state.observations.len() > MAX_REPEAT_OBSERVATIONS_PER_USER {
+            let excess = state.observations.len() - MAX_REPEAT_OBSERVATIONS_PER_USER;
+            state.observations.drain(0..excess);
         }
 
         let count = same_hash + 1;
@@ -742,28 +799,20 @@ impl Detector {
     }
 }
 
-/// The age of a joining account in whole days, when the account is young enough.
+/// The age of a joining account in whole days.
 ///
-/// The age is the number of whole days between the account creation and the join. An
-/// account that was created in the future (clock skew) has no age and is never
-/// reported, and an account that is exactly at the threshold age is not young enough.
-fn new_account_age(event: JoinEvent, threshold_days: u32) -> Option<u32> {
-    if threshold_days == 0 {
-        return None;
-    }
-    // A future account creation (clock skew) has no age and is never reported. The
-    // subtraction is checked, so a timestamp at either edge of the range cannot
-    // overflow.
+/// The age is the number of whole days between the account creation and the join, and
+/// it is a floor: an account 6 days and 23 hours old is 6 days old.
+///
+/// An account that was created in the future (clock skew) has no age at all and is
+/// never reported. The subtraction is checked, so a timestamp at either edge of the
+/// `i64` range cannot overflow.
+fn account_age_days(event: JoinEvent) -> Option<u32> {
     let age_seconds = event.at.checked_sub(event.account_created_at)?;
     if age_seconds < 0 {
         return None;
     }
-    let age_days = (age_seconds / SECONDS_PER_DAY) as u32;
-    if age_days < threshold_days {
-        Some(age_days)
-    } else {
-        None
-    }
+    Some((age_seconds / SECONDS_PER_DAY) as u32)
 }
 
 // ---------------------------------------------------------------------------
@@ -1383,6 +1432,104 @@ mod tests {
     }
 
     #[test]
+    fn a_message_exactly_at_the_window_edge_still_counts() {
+        // The window is the closed interval `[latest - width, latest]`, so a message
+        // that was sent exactly `width` seconds ago is still inside it.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_REPEAT_WINDOW_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        assert!(detector.on_message(message(T, 99)).is_empty());
+        // The second message is exactly 10 seconds later, so the first one is still
+        // inside the window and the run completes.
+        assert_eq!(
+            codes(&detector.on_message(message(T + 10, 99))),
+            vec!["repeat_spam"]
+        );
+    }
+
+    #[test]
+    fn a_message_one_second_past_the_window_edge_does_not_count() {
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_REPEAT_WINDOW_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        assert!(detector.on_message(message(T, 99)).is_empty());
+        // The second message is 11 seconds later, so the first one has fallen out.
+        assert!(
+            detector.on_message(message(T + 11, 99)).is_empty(),
+            "a message past the window edge must not complete the run"
+        );
+    }
+
+    #[test]
+    fn an_out_of_order_message_outside_the_window_is_not_remembered() {
+        // The message at T+100 moves the window forward. The message at T arrives
+        // afterwards and falls outside that window, so it is not remembered and it
+        // does not complete a run.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_REPEAT_WINDOW_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        assert!(detector.on_message(message(T + 100, 99)).is_empty());
+        assert!(detector.on_message(message(T, 99)).is_empty());
+        assert_eq!(detector.observation_count(GUILD, USER), 1);
+    }
+
+    #[test]
+    fn an_out_of_order_message_inside_the_window_is_remembered() {
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "3"), (KEY_REPEAT_WINDOW_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        assert!(detector.on_message(message(T + 100, 99)).is_empty());
+        // The message at T+95 is inside the window `[T+90, T+100]`, so it is
+        // remembered.
+        assert!(detector.on_message(message(T + 95, 99)).is_empty());
+        assert_eq!(detector.observation_count(GUILD, USER), 2);
+    }
+
+    #[test]
+    fn the_new_account_rule_is_off_when_the_threshold_is_zero_days() {
+        // A threshold of zero days disables the rule: no account is younger than zero
+        // days, so a brand new account is never reported.
+        let settings = observe_with(&[(KEY_NEW_ACCOUNT_DAYS, "0")]);
+        let mut detector = Detector::new(settings);
+        for age in [0, 1, 7, 365] {
+            let event = join_with_account(T, T - age * SECONDS_PER_DAY);
+            assert!(
+                detector.on_join(event).is_empty(),
+                "an account {age} day(s) old must not be reported"
+            );
+        }
+    }
+
+    #[test]
+    fn the_observation_cap_is_reached_and_the_oldest_is_dropped() {
+        // The window is wide enough to hold every observation of the flood, so the cap
+        // on the number of remembered observations is what stops the state growing.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_REPEAT_WINDOW_SECS, "600")]);
+        let mut detector = Detector::new(settings);
+        let total = MAX_REPEAT_OBSERVATIONS_PER_USER as i64 + 20;
+        for index in 0..total {
+            detector.on_message(message(T + index, index as u64));
+        }
+        assert_eq!(
+            detector.observation_count(GUILD, USER),
+            MAX_REPEAT_OBSERVATIONS_PER_USER
+        );
+    }
+
+    #[test]
+    fn the_observation_cap_keeps_the_newest_observations() {
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_REPEAT_WINDOW_SECS, "600")]);
+        let mut detector = Detector::new(settings);
+        let total = MAX_REPEAT_OBSERVATIONS_PER_USER as i64 + 20;
+        for index in 0..total {
+            detector.on_message(message(T + index, index as u64));
+        }
+        // The newest observation is still there, so the run of the newest hash is
+        // remembered and a repeat of it is reported.
+        let newest = (total - 1) as u64;
+        assert_eq!(
+            codes(&detector.on_message(message(T + total, newest))),
+            vec!["repeat_spam"]
+        );
+    }
+
+    #[test]
     fn two_guilds_never_count_each_others_messages() {
         let settings = observe_with(&[(KEY_REPEAT_COUNT, "2")]);
         let mut detector = Detector::new(settings);
@@ -1521,6 +1668,239 @@ mod tests {
     }
 
     #[test]
+    fn a_prune_keeps_a_join_exactly_at_the_window_edge() {
+        // The prune uses the same closed window as the detector, so a join that is
+        // exactly `join_burst_secs` old is still remembered.
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "2"), (KEY_JOIN_BURST_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        detector.on_join(join(T));
+        detector.prune(T + 10);
+        assert_eq!(detector.recent_join_count(GUILD), 1);
+    }
+
+    #[test]
+    fn a_prune_drops_a_join_past_the_window_edge() {
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "2"), (KEY_JOIN_BURST_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        detector.on_join(join(T));
+        detector.prune(T + 11);
+        assert_eq!(detector.recent_join_count(GUILD), 0);
+    }
+
+    #[test]
+    fn a_prune_keeps_a_message_exactly_at_the_window_edge() {
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_REPEAT_WINDOW_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        detector.on_message(message(T, 99));
+        detector.prune(T + 10);
+        assert_eq!(detector.observation_count(GUILD, USER), 1);
+    }
+
+    #[test]
+    fn a_prune_drops_a_message_past_the_window_edge() {
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_REPEAT_WINDOW_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        detector.on_message(message(T, 99));
+        detector.prune(T + 11);
+        assert_eq!(detector.observation_count(GUILD, USER), 0);
+    }
+
+    #[test]
+    fn a_prune_lets_the_burst_fire_again_after_the_window_emptied() {
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "3"), (KEY_JOIN_BURST_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        assert!(detector.on_join(join(T)).is_empty());
+        assert!(detector.on_join(join(T + 1)).is_empty());
+        assert_eq!(codes(&detector.on_join(join(T + 2))), vec!["join_burst"]);
+        // The prune empties the window, so the detector is armed again.
+        detector.prune(T + 100);
+        assert_eq!(detector.recent_join_count(GUILD), 0);
+        assert!(detector.on_join(join(T + 101)).is_empty());
+        assert!(detector.on_join(join(T + 102)).is_empty());
+        assert_eq!(codes(&detector.on_join(join(T + 103))), vec!["join_burst"]);
+    }
+
+    #[test]
+    fn a_prune_arms_the_spam_detector_again_after_the_window_emptied() {
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_REPEAT_WINDOW_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        assert!(detector.on_message(message(T, 99)).is_empty());
+        assert_eq!(
+            codes(&detector.on_message(message(T + 1, 99))),
+            vec!["repeat_spam"]
+        );
+        // The prune empties the window, so the detector is armed again.
+        detector.prune(T + 100);
+        assert_eq!(detector.observation_count(GUILD, USER), 0);
+        assert!(detector.on_message(message(T + 101, 99)).is_empty());
+        assert_eq!(
+            codes(&detector.on_message(message(T + 102, 99))),
+            vec!["repeat_spam"]
+        );
+    }
+
+    #[test]
+    fn a_prune_arms_the_burst_detector_again_after_the_window_emptied() {
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "3"), (KEY_JOIN_BURST_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        assert!(detector.on_join(join(T)).is_empty());
+        assert!(detector.on_join(join(T + 1)).is_empty());
+        assert_eq!(codes(&detector.on_join(join(T + 2))), vec!["join_burst"]);
+        assert!(!detector.burst_is_armed(GUILD), "the burst was reported");
+        // The prune empties the window, so the detector is armed again.
+        detector.prune(T + 100);
+        assert!(
+            detector.burst_is_armed(GUILD),
+            "the prune must arm the detector"
+        );
+    }
+
+    #[test]
+    fn a_prune_arms_the_spam_detector_state_again_after_the_window_emptied() {
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_REPEAT_WINDOW_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        assert!(detector.on_message(message(T, 99)).is_empty());
+        assert_eq!(
+            codes(&detector.on_message(message(T + 1, 99))),
+            vec!["repeat_spam"]
+        );
+        assert!(!detector.spam_is_armed(GUILD, USER), "the run was reported");
+        // The prune empties the window, so the detector is armed again.
+        detector.prune(T + 100);
+        assert!(
+            detector.spam_is_armed(GUILD, USER),
+            "the prune must arm the detector"
+        );
+    }
+
+    #[test]
+    fn a_prune_drops_a_user_whose_window_emptied() {
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_REPEAT_WINDOW_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        detector.on_message(message(T, 99));
+        assert_eq!(detector.tracked_user_count(), 1);
+        detector.prune(T + 100);
+        assert_eq!(
+            detector.tracked_user_count(),
+            0,
+            "a user with no observations left is dropped"
+        );
+    }
+
+    #[test]
+    fn a_prune_keeps_a_user_whose_window_is_not_empty() {
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_REPEAT_WINDOW_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        detector.on_message(message(T, 99));
+        detector.prune(T + 10);
+        assert_eq!(detector.tracked_user_count(), 1);
+    }
+
+    #[test]
+    fn a_mass_mention_and_a_repeat_spam_fire_together_in_a_fixed_order() {
+        let settings = observe_with(&[(KEY_MASS_MENTION_COUNT, "2"), (KEY_REPEAT_COUNT, "2")]);
+        let mut detector = Detector::new(settings);
+        assert!(detector.on_message(message(T, 99)).is_empty());
+        let mut event = message(T + 1, 99);
+        event.mention_count = 7;
+        let findings = detector.on_message(event);
+        assert_eq!(codes(&findings), vec!["mass_mention", "repeat_spam"]);
+        assert_eq!(findings[0].count(), 7);
+        assert_eq!(findings[1].count(), 2);
+    }
+
+    #[test]
+    fn the_account_age_is_measured_in_whole_days() {
+        // The age is a floor of whole days, so an account 6 days and 23 hours old is
+        // 6 days old, and an account 7 days old is 7 days old. An account just under
+        // seven days old is therefore still younger than seven days.
+        let settings = observe_with(&[(KEY_NEW_ACCOUNT_DAYS, "7")]);
+        let mut detector = Detector::new(settings);
+        let almost_seven = join_with_account(T, T - (7 * SECONDS_PER_DAY - 3_600));
+        let findings = detector.on_join(almost_seven);
+        assert_eq!(codes(&findings), vec!["new_account_join"]);
+        assert_eq!(findings[0].count(), 6, "the age is six whole days");
+        // Six days and one hour old is also six whole days.
+        let six_days = join_with_account(T, T - (6 * SECONDS_PER_DAY + 3_600));
+        let findings = detector.on_join(six_days);
+        assert_eq!(codes(&findings), vec!["new_account_join"]);
+        assert_eq!(findings[0].count(), 6, "the age is six whole days");
+    }
+
+    #[test]
+    fn the_oldest_tracked_user_is_dropped_first_when_the_user_cap_is_reached() {
+        // The user table is full, so the oldest tracked user is the one that goes.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "50"), (KEY_REPEAT_WINDOW_SECS, "600")]);
+        let mut detector = Detector::new(settings);
+        for index in 0..(MAX_TRACKED_USERS as u64) {
+            let mut event = message(T + index as i64, 1);
+            event.user_id = USER + index;
+            detector.on_message(event);
+        }
+        assert_eq!(detector.tracked_user_count(), MAX_TRACKED_USERS);
+        // The next user needs a slot, so the oldest tracked user is dropped.
+        let mut newcomer = message(T, 1);
+        newcomer.user_id = USER + MAX_TRACKED_USERS as u64;
+        detector.on_message(newcomer);
+        assert_eq!(detector.tracked_user_count(), MAX_TRACKED_USERS);
+        assert_eq!(
+            detector.observation_count(GUILD, USER),
+            0,
+            "the oldest tracked user is the one that was dropped"
+        );
+    }
+
+    #[test]
+    fn an_account_just_under_one_day_old_is_zero_days_old() {
+        // The age is the floor of the whole days, so an account 86,399 seconds old is
+        // 0 days old, not 1.
+        let settings = observe_with(&[(KEY_NEW_ACCOUNT_DAYS, "7")]);
+        let mut detector = Detector::new(settings);
+        let event = join_with_account(T, T - (SECONDS_PER_DAY - 1));
+        let findings = detector.on_join(event);
+        assert_eq!(codes(&findings), vec!["new_account_join"]);
+        assert_eq!(findings[0].count(), 0, "the age is zero whole days");
+    }
+
+    #[test]
+    fn the_join_cap_keeps_the_newest_joins() {
+        // The window is wide enough to hold every join of the flood, so the cap on the
+        // number of remembered joins is what stops the state from growing. The oldest
+        // joins are the ones that go, so the remembered count never grows past the
+        // cap no matter how many more joins arrive.
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "2"), (KEY_JOIN_BURST_SECS, "3600")]);
+        let mut detector = Detector::new(settings);
+        let total = MAX_RECENT_JOINS_PER_GUILD as i64 + 50;
+        for index in 0..total {
+            detector.on_join(join(T + index));
+        }
+        assert_eq!(
+            detector.recent_join_count(GUILD),
+            MAX_RECENT_JOINS_PER_GUILD
+        );
+        // The newest join is the one that is still remembered, and the oldest one is
+        // the one that was dropped.
+        assert_eq!(detector.newest_recent_join(GUILD), Some(T + total - 1));
+        assert_eq!(
+            detector.oldest_recent_join(GUILD),
+            Some(T + total - MAX_RECENT_JOINS_PER_GUILD as i64)
+        );
+        for index in total..(total + 100) {
+            detector.on_join(join(T + index));
+        }
+        assert_eq!(
+            detector.recent_join_count(GUILD),
+            MAX_RECENT_JOINS_PER_GUILD,
+            "the oldest join is dropped for every new one"
+        );
+        assert_eq!(detector.newest_recent_join(GUILD), Some(T + total + 99));
+        assert_eq!(
+            detector.oldest_recent_join(GUILD),
+            Some(T + total + 99 - MAX_RECENT_JOINS_PER_GUILD as i64 + 1)
+        );
+    }
+
+    #[test]
     fn the_oldest_entry_is_dropped_first_when_a_cap_is_reached() {
         // The window is wide enough to hold every join of the flood, so the cap on the
         // number of remembered joins is what stops the state from growing.
@@ -1646,11 +2026,12 @@ mod tests {
         fn observe(&mut self, at: i64, window: i64, threshold: u32) -> Option<u32> {
             let latest = self.joins.iter().copied().max().unwrap_or(at).max(at);
             let cutoff = latest.saturating_sub(window);
-            // A join that falls outside the window is not remembered.
+            // A join that falls outside the window is neither remembered nor counted.
             self.joins.retain(|joined| *joined >= cutoff);
-            if at >= cutoff {
-                self.joins.push(at);
+            if at < cutoff {
+                return None;
             }
+            self.joins.push(at);
             let count = self.joins.len() as u32;
             if count < threshold {
                 self.reported = false;
