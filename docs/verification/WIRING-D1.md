@@ -47,9 +47,12 @@ RED `21a8886`: the fallback emitted no codes for one oversize payload and two ca
 its existing dead-code allowance for standalone AL1 APIs (e.g. `FixedClock`, `Store::due`
 and `Store::connection`). No new lint allowance. Tests use a fake first send and clock,
 SQLite linkage, and the registered queue. They drive the production send helpers, event scope
-and install decision, not the individual Discord gateway arms or HTTP. Channel fact tests cover
-foreign guilds; the real queue test covers refusing a stale destination on restart.
+and install decision. The `main()` handoff into `app_wiring` is inspected, not run. Tests do
+not execute individual gateway arms, HTTP, the `Context` deferral adapter, or `defer_failure`.
+Channel fact tests cover foreign guilds; the real queue test refuses a stale destination on restart.
 Round 2 killed R2/R5/R6/M1/M3/M4/R7/R9 in isolated production mutations.
+Round 3 RED `f0da440`: non-emoji scope covers ban, member, role and voice events. M4b (no
+guild) changed the foreign refusal code; M4c (wrong guild) stored a foreign event (both exit 101).
 
 AL1b retry sends omit files, retain supported embed fields and suppress mentions. Oversize
 serialized JSON (over 16 KiB) is refused with `log_payload_invalid` rather than cut into
