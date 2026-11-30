@@ -1302,6 +1302,7 @@ mod tests {
                     w2_runtime(plan),
                     None,
                     None,
+                    None,
                 ),
             },
         )
@@ -1376,12 +1377,13 @@ mod tests {
             &|name| name == "bump",
             None,
             None,
-            Some(runtime.clone())
+            Some(runtime.clone()),
+            None,
         )
         .wired
         .bump
         .is_some());
-        let wired = app_wiring(&plan, &|_| false, None, None, Some(runtime)).wired;
+        let wired = app_wiring(&plan, &|_| false, None, None, Some(runtime), None).wired;
         for call in [bump::discord::Call::Status, bump::discord::Call::Reset] {
             assert_eq!(
                 bump::discord::reply(wired.bump.as_ref(), plan.home_guild, &[], call).await,
@@ -1458,12 +1460,12 @@ mod tests {
             embeds::discord::embed_runtime(&plan, Arc::new(serenity::Http::new("synthetic-token")))
         };
         assert!(runtime().is_some());
-        let running = app_wiring(&plan, &|name| name == "embeds", None, runtime(), None);
+        let running = app_wiring(&plan, &|name| name == "embeds", None, runtime(), None, None);
         assert!(running.wired.embeds.is_some());
-        let dropped = app_wiring(&plan, &|_| false, None, runtime(), None);
+        let dropped = app_wiring(&plan, &|_| false, None, runtime(), None, None);
         assert!(dropped.wired.embeds.is_none(), "planned but not running");
         let off = w2_plan(&[]);
-        let never = app_wiring(&off, &|_| true, None, runtime(), None);
+        let never = app_wiring(&off, &|_| true, None, runtime(), None, None);
         assert!(never.wired.embeds.is_none(), "running but never planned");
         // Nothing else changes.
         assert!(!running.wired.reaction_roles_owned && running.wired.safeword.is_none());
@@ -1485,7 +1487,7 @@ mod tests {
                 "welcome adds no command (tickets={tickets})"
             );
         }
-        let wiring = app_wiring(&welcome, &|_| true, None, None, None);
+        let wiring = app_wiring(&welcome, &|_| true, None, None, None, None);
         assert!(wiring.flash_log_excluded.is_empty());
         assert!(!wiring.wired.reaction_roles_owned);
         assert!(wiring.wired.safeword.is_none());
@@ -1494,7 +1496,7 @@ mod tests {
     #[test]
     fn app_wiring_from_an_empty_plan_is_all_off_even_if_every_feature_name_reports_running() {
         let plan = w2_plan(&[]);
-        let wiring = app_wiring(&plan, &|_| true, None, None, None);
+        let wiring = app_wiring(&plan, &|_| true, None, None, None, None);
         assert!(wiring.flash_log_excluded.is_empty());
         assert!(!wiring.wired.reaction_roles_owned);
         assert!(wiring.wired.safeword.is_none());
@@ -1721,7 +1723,7 @@ where
 }
 
 async fn log_to_channel_with_files(
-    ctx: &serenity::Context,
+    ctx: &(impl AuditPost + AuditDefer),
     log_channel_id: u64,
     embed: CreateEmbed,
     files: Vec<CreateAttachment>,
@@ -1732,19 +1734,14 @@ async fn log_to_channel_with_files(
     log_outbox::wiring::send_with_fallback(
         embed,
         |embed| async move {
-            let channel_id = serenity::ChannelId::new(log_channel_id);
             let mut message = CreateMessage::new().embed(embed);
             for file in files {
                 message = message.add_file(file);
             }
-            channel_id.send_message(&ctx.http, message).await?;
-            Ok(())
+            ctx.post_audit(log_channel_id, message).await
         },
         outbox.map(|handle| {
-            move |embed| {
-                handle.defer_failure(ctx.clone(), log_channel_id, route, embed, had_files);
-                std::future::ready(())
-            }
+            move |embed| ctx.defer_audit(handle, log_channel_id, route, embed, had_files)
         }),
     )
     .await
@@ -1987,7 +1984,7 @@ tokio::task_local! {
 }
 
 async fn log_to_channel(
-    ctx: &serenity::Context,
+    ctx: &(impl AuditPost + AuditDefer),
     log_channel_id: u64,
     embed: CreateEmbed,
 ) -> Result<(), Box<serenity::Error>> {
@@ -2006,7 +2003,7 @@ async fn log_to_channel(
 }
 
 async fn log_message_event_to_channel(
-    ctx: &serenity::Context,
+    ctx: &(impl AuditPost + AuditDefer),
     destination: u64,
     embed: CreateEmbed,
     files: Vec<CreateAttachment>,
@@ -2042,6 +2039,30 @@ trait AuditPost {
         destination: u64,
         message: CreateMessage,
     ) -> impl std::future::Future<Output = Result<(), Box<serenity::Error>>> + Send;
+}
+
+trait AuditDefer {
+    fn defer_audit(
+        &self,
+        handle: Arc<log_outbox::wiring::Handle>,
+        destination: u64,
+        route: log_outbox::wiring::Route,
+        embed: CreateEmbed,
+        had_files: bool,
+    ) -> impl std::future::Future<Output = ()> + Send;
+}
+
+impl AuditDefer for serenity::Context {
+    async fn defer_audit(
+        &self,
+        handle: Arc<log_outbox::wiring::Handle>,
+        destination: u64,
+        route: log_outbox::wiring::Route,
+        embed: CreateEmbed,
+        had_files: bool,
+    ) {
+        handle.defer_failure(self.clone(), destination, route, embed, had_files);
+    }
 }
 
 impl AuditPost for serenity::Context {
@@ -2675,6 +2696,7 @@ fn app_wiring(
     safeword: Option<Arc<safeword::discord::SafewordRuntime>>,
     embeds: Option<Arc<embeds::discord::EmbedRuntime>>,
     bump: Option<Arc<bump::discord::BumpRuntime>>,
+    log_outbox: Option<Arc<log_outbox::wiring::Handle>>,
 ) -> AppWiring {
     let decided = features::wire(plan, is_active);
     AppWiring {
@@ -2684,7 +2706,7 @@ fn app_wiring(
             safeword: safeword.filter(|_| decided.safeword_active),
             embeds: embeds.filter(|_| decided.embeds_active),
             bump: bump.filter(|_| decided.bump_active),
-            log_outbox: None,
+            log_outbox: log_outbox.filter(|_| is_active(log_outbox::wiring::NAME)),
         },
     }
 }
@@ -2839,13 +2861,29 @@ async fn log_event(
     event: &serenity::FullEvent,
     data: &Data,
 ) -> Result<(), Error> {
+    with_audit_scope(event, data.wired.log_outbox.as_ref(), || {
+        log_event_body(ctx, event, data)
+    })
+    .await
+    .unwrap_or(Ok(()))
+}
+
+async fn with_audit_scope<T, F, Fut>(
+    event: &serenity::FullEvent,
+    outbox: Option<&Arc<log_outbox::wiring::Handle>>,
+    sink: F,
+) -> Option<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
     // Fail closed: an event with no guild id (a DM or group DM) is never a guild event and
     // must not reach the guild log channel. Its content must never appear there either, so
     // the whole logger body - cache insertion, embed construction and the log write - runs
     // only behind this guard.
-    let outcome = guarded_log(event, || async {
-        let body = log_event_body(ctx, event, data);
-        if let Some(handle) = &data.wired.log_outbox {
+    guarded_log(event, || async {
+        let body = sink();
+        if let Some(handle) = outbox {
             let guild = match (event, features::event_guild(event)) {
                 (serenity::FullEvent::GuildEmojisUpdate { guild_id, .. }, _) => {
                     Some(guild_id.get())
@@ -2858,8 +2896,7 @@ async fn log_event(
             body.await
         }
     })
-    .await;
-    outcome.unwrap_or(Ok(()))
+    .await
 }
 
 /// The general logger body: builds the log embed and writes it to the guild log channel.
@@ -4434,14 +4471,14 @@ async fn main() -> Result<(), Error> {
                         println!("{line}");
                     }
                     let _ = features_slot.set(features.clone());
-                    let mut wiring = app_wiring(
+                    let wiring = app_wiring(
                         &plan,
                         &|name| features.is_active(name),
                         safeword,
                         embeds,
                         bump,
+                        composed.log_outbox,
                     );
-                    wiring.wired.log_outbox = composed.log_outbox.filter(|_| features.is_active(log_outbox::wiring::NAME));
 
                     Ok(build_data(
                         config,

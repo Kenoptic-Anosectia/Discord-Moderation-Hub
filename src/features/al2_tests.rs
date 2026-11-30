@@ -857,6 +857,358 @@ async fn outbox_best_effort_helper_never_stores_any_of_the_eight_excluded_shapes
     assert_eq!(broken.0.load(Ordering::Relaxed), 8);
 }
 
+#[derive(Default)]
+struct AuditIo {
+    posts: AtomicUsize,
+    succeeds: bool,
+    outcomes: Mutex<Vec<Result<(), &'static str>>>,
+}
+
+impl crate::AuditPost for AuditIo {
+    async fn post_audit(
+        &self,
+        _: u64,
+        _: serenity::CreateMessage,
+    ) -> Result<(), Box<serenity::Error>> {
+        self.posts.fetch_add(1, Ordering::Relaxed);
+        if self.succeeds {
+            Ok(())
+        } else {
+            Err(Box::new(serenity::Error::Other("original_failure")))
+        }
+    }
+}
+
+impl crate::AuditDefer for AuditIo {
+    async fn defer_audit(
+        &self,
+        handle: Arc<Handle>,
+        destination: u64,
+        route: Route,
+        embed: CreateEmbed,
+        had_files: bool,
+    ) {
+        let result = handle
+            .record_failure(destination, route, embed, had_files, &LookupFacts)
+            .await;
+        self.outcomes.lock().unwrap().push(result);
+    }
+}
+
+fn assert_original_failure(result: Result<(), Box<serenity::Error>>) {
+    assert!(result.is_err_and(|error| matches!(*error, serenity::Error::Other("original_failure"))));
+}
+
+#[tokio::test]
+async fn main_message_helper_persists_only_proven_origins_after_failure() {
+    let disk = Disk::new();
+    let time = Arc::new(Time::default());
+    let effects = Arc::new(Effects::default());
+    let handle = make_handle(&disk, "live", &time, &effects).await;
+    let _features = disk
+        .start(
+            handle.clone(),
+            &Starter {
+                time,
+                claims: false,
+            },
+        )
+        .await;
+    for (site, with_files) in [
+        ("cached delete", false),
+        ("uncached delete", false),
+        ("bulk delete", false),
+        ("edit with files", true),
+        ("edit without files", false),
+    ] {
+        let send = |io, guild: Option<u64>, channel, outbox| {
+            crate::log_message_event_to_channel(
+                io,
+                CHANNEL,
+                CreateEmbed::new().title(site).description(TEXT),
+                if with_files {
+                    vec![serenity::CreateAttachment::bytes(vec![1], "synthetic.txt")]
+                } else {
+                    vec![]
+                },
+                (
+                    guild.map(serenity::GuildId::new),
+                    serenity::ChannelId::new(channel),
+                ),
+                outbox,
+            )
+        };
+        let broken = AuditIo::default();
+        for (guild, channel, code) in [
+            (Some(GUILD), TICKET, "source_is_ticket"),
+            (Some(GUILD), THREAD, "source_is_ticket"),
+            (Some(GUILD), EXCLUDED, "source_excluded"),
+            (Some(GUILD + 1), SOURCE, "wrong_guild"),
+            (None, SOURCE, "no_source_guild"),
+            (Some(GUILD), SOURCE - 1, "permissions_unknown"),
+        ] {
+            assert_original_failure(send(&broken, guild, channel, Some(handle.clone())).await);
+            assert_eq!(disk.count("log_outbox"), 0, "{site}: {code}");
+            assert_eq!(disk.count("jobs"), 0, "{site}: {code}");
+            assert_eq!(broken.outcomes.lock().unwrap().pop(), Some(Err(code)));
+        }
+        assert_original_failure(send(&broken, Some(GUILD), SOURCE, None).await);
+        let working = AuditIo {
+            succeeds: true,
+            ..AuditIo::default()
+        };
+        assert!(send(&working, Some(GUILD), SOURCE, Some(handle.clone()))
+            .await
+            .is_ok());
+        assert_eq!(working.posts.load(Ordering::Relaxed), 1);
+        assert!(working.outcomes.lock().unwrap().is_empty());
+        assert!(broken.outcomes.lock().unwrap().is_empty());
+        assert_eq!(disk.count("log_outbox"), 0);
+
+        assert_original_failure(send(&broken, Some(GUILD), SOURCE, Some(handle.clone())).await);
+        assert_eq!(broken.posts.load(Ordering::Relaxed), 8);
+        assert_eq!(*broken.outcomes.lock().unwrap(), [Ok(())]);
+        assert_eq!(disk.count("log_outbox"), 1, "{site}");
+        assert_eq!(disk.count("jobs"), 1, "{site}");
+        let payload: String = disk
+            .core()
+            .query_row("SELECT payload FROM log_outbox", [], |r| r.get(0))
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(value["embed"]["title"], site);
+        assert_eq!(value["embed"]["description"], TEXT);
+        assert_eq!(
+            value.get("content").and_then(serde_json::Value::as_str),
+            with_files.then_some("log_attachments_dropped")
+        );
+        Connection::open(&disk.core)
+            .unwrap()
+            .execute_batch("DELETE FROM log_outbox; DELETE FROM jobs")
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn main_wiring_installs_only_the_started_outbox() {
+    let disk = Disk::new();
+    let time = Arc::new(Time::default());
+    let effects = Arc::new(Effects::default());
+    let handle = make_handle(&disk, "live", &time, &effects).await;
+    let running = disk
+        .start(
+            handle.clone(),
+            &Starter {
+                time,
+                claims: false,
+            },
+        )
+        .await;
+    let plan = disk.plan("live");
+    let started = |name: &str| running.is_active(name);
+    let install = |active, candidate| {
+        crate::app_wiring(&plan, active, None, None, None, candidate)
+            .wired
+            .log_outbox
+    };
+    let installed =
+        install(&started, Some(handle.clone())).expect("active outbox must be installed");
+    assert!(Arc::ptr_eq(&installed, &handle));
+    assert!(install(&|_| false, Some(handle)).is_none());
+    assert!(install(&started, None).is_none());
+}
+
+#[tokio::test]
+async fn main_destination_helper_uses_the_production_event_scope() {
+    let disk = Disk::new();
+    let time = Arc::new(Time::default());
+    let effects = Arc::new(Effects::default());
+    let handle = make_handle(&disk, "live", &time, &effects).await;
+    let _features = disk
+        .start(
+            handle.clone(),
+            &Starter {
+                time,
+                claims: false,
+            },
+        )
+        .await;
+    let broken = AuditIo::default();
+    let event = |guild| serenity::FullEvent::GuildEmojisUpdate {
+        guild_id: serenity::GuildId::new(guild),
+        current_state: Default::default(),
+    };
+    let send = |dest| crate::log_to_channel(&broken, dest, CreateEmbed::new().title("emoji"));
+    assert_original_failure(
+        crate::with_audit_scope(&event(GUILD), None, || send(CHANNEL))
+            .await
+            .unwrap(),
+    );
+    assert!(broken.outcomes.lock().unwrap().is_empty());
+    for (guild, dest, code) in [
+        (GUILD + 1, CHANNEL, "wrong_guild"),
+        (GUILD, CHANNEL + 1, "destination_not_log_channel"),
+    ] {
+        assert_original_failure(
+            crate::with_audit_scope(&event(guild), Some(&handle), || send(dest))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(disk.count("log_outbox"), 0);
+        assert_eq!(broken.outcomes.lock().unwrap().pop(), Some(Err(code)));
+    }
+    assert_original_failure(
+        crate::with_audit_scope(&event(GUILD), Some(&handle), || send(CHANNEL))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(disk.count("log_outbox"), 1);
+    assert_eq!(disk.count("jobs"), 1);
+    assert_eq!(*broken.outcomes.lock().unwrap(), [Ok(())]);
+
+    let dm = serenity::FullEvent::MessageDelete {
+        channel_id: serenity::ChannelId::new(SOURCE),
+        deleted_message_id: serenity::MessageId::new(900_012),
+        guild_id: None,
+    };
+    assert!(
+        crate::with_audit_scope(&dm, Some(&handle), || send(CHANNEL))
+            .await
+            .is_none()
+    );
+    assert_original_failure(send(CHANNEL).await);
+    assert_eq!(broken.posts.load(Ordering::Relaxed), 5);
+    assert_eq!(disk.count("log_outbox"), 1);
+    assert_eq!(*broken.outcomes.lock().unwrap(), [Ok(())]);
+}
+
+#[test]
+fn home_lookup_rejects_foreign_channel_facts() {
+    let found = |guild| {
+        let mut channel = serenity::GuildChannel::default();
+        channel.id = serenity::ChannelId::new(THREAD);
+        channel.guild_id = serenity::GuildId::new(guild);
+        channel.parent_id = Some(serenity::ChannelId::new(SOURCE));
+        Ok(serenity::Channel::Guild(channel))
+    };
+    let classify = crate::log_outbox::wiring::home_channel_facts;
+    assert_eq!(
+        classify(GUILD, found(GUILD)),
+        Lookup::Guild {
+            parent: Some(SOURCE)
+        }
+    );
+    assert_eq!(classify(GUILD, found(GUILD + 1)), Lookup::Unknown);
+    assert_eq!(
+        classify(GUILD, Err(serenity::Error::Other(TEXT))),
+        Lookup::Unknown
+    );
+}
+
+#[tokio::test]
+async fn retry_sender_drops_rows_for_a_stale_destination() {
+    let disk = Disk::new();
+    let time = Arc::new(Time::default());
+    let effects = Arc::new(Effects::default());
+    let mut starter = Starter {
+        time: time.clone(),
+        claims: false,
+    };
+    let handle = make_handle(&disk, "live", &time, &effects).await;
+    let first = disk.start(handle.clone(), &starter).await;
+    for title in ["stale destination", "current destination"] {
+        assert_eq!(
+            attempt(
+                &handle,
+                METADATA,
+                CHANNEL,
+                title,
+                false,
+                Err("original_failure")
+            )
+            .await,
+            Some(Ok(()))
+        );
+    }
+    first.stop().await;
+    drop(first);
+    drop(handle);
+    // Model a row persisted under a previous LOG_CHANNEL_ID, before the config changed.
+    assert_eq!(
+        Connection::open(&disk.core)
+            .unwrap()
+            .execute(
+                "UPDATE log_outbox SET channel=?1 WHERE id=(SELECT MIN(id) FROM log_outbox)",
+                [(CHANNEL + 1).to_string()],
+            )
+            .unwrap(),
+        1
+    );
+    starter.claims = true;
+    let handle = make_handle(&disk, "live", &time, &effects).await;
+    let running = disk.start(handle, &starter).await;
+    until(|| disk.count("log_outbox") == 0).await;
+    running.stop().await;
+    let sends = effects.sends.lock().unwrap();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].channel, CHANNEL);
+    assert_eq!(*effects.alerts.lock().unwrap(), ["log_channel_gone"]);
+}
+
+#[tokio::test]
+async fn fallback_reports_each_row_cap_and_oversize_refusal_by_code() {
+    let disk = Disk::new();
+    let time = Arc::new(Time::default());
+    let effects = Arc::new(Effects::default());
+    let mut plan = disk.plan("live").log_outbox.unwrap();
+    plan.settings.max_rows = 10;
+    let handle = build_with_ports(
+        plan,
+        BOT,
+        &allowed(),
+        Ports {
+            sender: effects.clone(),
+            clock: time.clone(),
+            post: effects.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let _features = disk
+        .start(
+            handle.clone(),
+            &Starter {
+                time,
+                claims: false,
+            },
+        )
+        .await;
+    let mut codes = vec![];
+    for i in 0..13 {
+        let text = if i == 0 {
+            TEXT.repeat(1024)
+        } else {
+            TEXT.into()
+        };
+        handle
+            .record_and_report_failure(
+                CHANNEL,
+                METADATA,
+                CreateEmbed::new().description(text),
+                false,
+                &LookupFacts,
+                |code| codes.push(code),
+            )
+            .await;
+    }
+    assert_eq!(disk.count("log_outbox"), 10);
+    assert_eq!(disk.count("jobs"), 10);
+    assert_eq!(
+        codes,
+        ["log_payload_invalid", "row_cap_reached", "row_cap_reached"]
+    );
+    assert!(effects.alerts.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn outbox_seeded_real_queue_keeps_owed_rows_armed_across_restarts() {
     let disk = Disk::new();

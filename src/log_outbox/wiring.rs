@@ -140,13 +140,17 @@ struct HomeLookup<'a> {
 
 impl ChannelLookup for HomeLookup<'_> {
     async fn lookup(&self, channel: s::ChannelId) -> Lookup {
-        match self.ctx.http.get_channel(channel).await {
-            Ok(s::Channel::Guild(found)) if found.guild_id.get() == self.guild => Lookup::Guild {
-                parent: found.parent_id.map(|id| id.get()),
-            },
-            Ok(s::Channel::Private(_)) => Lookup::NotGuild,
-            _ => Lookup::Unknown,
-        }
+        home_channel_facts(self.guild, self.ctx.http.get_channel(channel).await)
+    }
+}
+
+pub(crate) fn home_channel_facts(guild: u64, result: s::Result<s::Channel>) -> Lookup {
+    match result {
+        Ok(s::Channel::Guild(found)) if found.guild_id.get() == guild => Lookup::Guild {
+            parent: found.parent_id.map(|id| id.get()),
+        },
+        Ok(s::Channel::Private(_)) => Lookup::NotGuild,
+        _ => Lookup::Unknown,
     }
 }
 
@@ -463,18 +467,33 @@ impl Handle {
                 guild: self.plan.guild,
                 ctx: &ctx,
             };
-            if let Err(code) = self
-                .record_failure(destination, route, embed, had_files, &lookup)
-                .await
-            {
-                if matches!(
-                    code,
-                    "scheduler_refused" | "sqlite_error" | "outbox_unavailable"
-                ) {
-                    eprintln!("Audit-log outbox: {code}");
-                }
-            }
+            self.record_and_report_failure(destination, route, embed, had_files, &lookup, |code| {
+                eprintln!("Audit-log outbox: {code}");
+            })
+            .await;
         });
+    }
+
+    pub(crate) async fn record_and_report_failure(
+        self: &Arc<Self>,
+        destination: u64,
+        route: Route,
+        embed: s::CreateEmbed,
+        had_files: bool,
+        lookup: &impl ChannelLookup,
+        report: impl FnOnce(&'static str) + Send,
+    ) {
+        if let Err(code) = self
+            .record_failure(destination, route, embed, had_files, lookup)
+            .await
+        {
+            if matches!(
+                code,
+                "scheduler_refused" | "sqlite_error" | "outbox_unavailable"
+            ) {
+                report(code);
+            }
+        }
     }
 
     fn initialize(&self, spec: &StoreSpec) -> Result<(), &'static str> {
