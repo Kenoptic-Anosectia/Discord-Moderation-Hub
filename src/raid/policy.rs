@@ -106,6 +106,13 @@ pub const MAX_RECENT_JOINS_PER_GUILD: usize = 1_024;
 /// When more users than this are tracked, the oldest tracked user is dropped first.
 pub const MAX_TRACKED_USERS: usize = 4_096;
 
+/// Largest number of guilds the detector tracks at the same time.
+///
+/// The guild table is a per-guild state table, so it needs a cap of its own: a
+/// hostile stream that carries a different guild id on every event must not grow it
+/// without limit. When the cap is reached, the oldest guild is dropped first.
+pub const MAX_TRACKED_GUILDS: usize = 256;
+
 /// Largest number of repeat-spam observations kept for one user.
 ///
 /// The observations are the recent message hashes of one user. When more than this are
@@ -645,6 +652,13 @@ impl Detector {
         self.users.len()
     }
 
+    /// The number of guilds the detector currently tracks.
+    ///
+    /// This is the size of the bounded guild table.
+    pub fn tracked_guild_count(&self) -> usize {
+        self.guilds.len()
+    }
+
     /// The number of recent joins the detector keeps for one guild.
     pub fn recent_join_count(&self, guild_id: u64) -> usize {
         self.guilds
@@ -943,14 +957,21 @@ mod tests {
 
     #[test]
     fn an_unrecognised_mode_is_off() {
-        // Every value here is NOT one of the two on-tokens (`observe`, `shadow`), so
-        // each one must leave the detectors off. The near-misses of both tokens are
-        // in this list on purpose: a typo of a real token is not a real token.
+        // Every value here is NOT the one on-token (`shadow`), so each one must leave
+        // the detectors off. The near-misses of the token are in this list on purpose:
+        // a typo of a real token is not a real token.
+        //
+        // `observe` is in this list because the consolidation plan wins: PLAN.md:141
+        // says every feature reads `<FEATURE>_MODE=off|shadow|live` and "any other
+        // value means off", and PLAN.md:83 says M02 "accepts only `off|shadow` until
+        // X02". The AM2 slice repeats it ("RAID_MODE=live rejected (only
+        // off|shadow)"). So `observe` is an unrecognised value and means off.
         for value in [
             "",
             " ",
             "on",
             "live",
+            "observe",
             "shadoww",
             "shadows",
             "shadow ",
@@ -965,8 +986,8 @@ mod tests {
             "OBSERV3",
             "off ",
             "Off",
-            "observe\t",
-            "\nobserve",
+            "shadow\t",
+            "\nshadow",
         ] {
             let settings = RaidSettings::parse(|key| (key == KEY_MODE).then(|| value.to_string()))
                 .expect("the mode never fails the parse");
@@ -979,8 +1000,8 @@ mod tests {
     }
 
     #[test]
-    fn the_mode_is_case_insensitive_when_it_is_exactly_observe() {
-        for value in ["observe", "Observe", "OBSERVE", "ObSeRvE"] {
+    fn the_mode_is_case_insensitive_when_it_is_exactly_shadow() {
+        for value in ["shadow", "Shadow", "SHADOW", "sHaDoW"] {
             let settings = RaidSettings::parse(|key| (key == KEY_MODE).then(|| value.to_string()))
                 .expect("the mode never fails the parse");
             assert_eq!(
@@ -992,20 +1013,15 @@ mod tests {
     }
 
     #[test]
-    fn the_shadow_token_also_turns_the_detectors_on() {
+    fn the_shadow_token_turns_the_detectors_on() {
         // The consolidation plan gives every feature the mode `off|shadow|live` and
-        // names `off|shadow` for M02, while this card names `observe`. Both tokens
-        // mean the same thing, so both are accepted and both keep the rule that
-        // anything unrecognised is off.
-        for value in ["shadow", "Shadow", "SHADOW", "sHaDoW"] {
-            let settings = RaidSettings::parse(|key| (key == KEY_MODE).then(|| value.to_string()))
-                .expect("the mode never fails the parse");
-            assert_eq!(
-                settings.mode(),
-                RaidMode::Observe,
-                "value {value:?} must be observe"
-            );
-        }
+        // names `off|shadow` for M02, so `shadow` is the token that turns the
+        // detectors on. The plan wins over the card's `observe`, because the card
+        // says THE DOCS WIN.
+        let settings = RaidSettings::parse(|key| (key == KEY_MODE).then(|| "shadow".to_string()))
+            .expect("the mode never fails the parse");
+        assert_eq!(settings.mode(), RaidMode::Observe);
+        assert!(!settings.is_off());
     }
 
     #[test]
@@ -2051,6 +2067,7 @@ mod tests {
     /// scratch on every event, so it shares no incremental-pruning code with the
     /// detector. The rule it models is the same one: the window is the closed interval
     /// `[latest - window, latest]` and the burst is reported once per window.
+    #[derive(Clone)]
     struct NaiveJoins {
         joins: Vec<i64>,
         reported: bool,
@@ -2152,6 +2169,464 @@ mod tests {
         }
         assert!(detector.tracked_user_count() <= MAX_TRACKED_USERS);
         assert!(detector.recent_join_count(GUILD) <= MAX_RECENT_JOINS_PER_GUILD);
+    }
+
+    /// A naive reference model of the repeat-spam rule.
+    ///
+    /// It keeps EVERY message of one user in a plain list and recounts the run of one
+    /// hash from scratch on every event, so it shares no incremental-counting code
+    /// with the detector. The rule it models is the same one: the window is the
+    /// closed interval `[latest - window, latest]`, the count is the number of
+    /// messages with the SAME hash inside it, and a run is reported once at the
+    /// threshold and stays reported until the run drops below the threshold again.
+    #[derive(Clone)]
+    struct NaiveSpam {
+        /// Every message of the user, oldest first.
+        messages: Vec<(i64, u64)>,
+        /// The hashes whose run is currently reported.
+        reported: Vec<u64>,
+    }
+
+    impl NaiveSpam {
+        fn observe(&mut self, at: i64, hash: u64, window: i64, threshold: u32) -> Option<u32> {
+            let latest = self
+                .messages
+                .iter()
+                .map(|(at, _)| *at)
+                .max()
+                .unwrap_or(at)
+                .max(at);
+            let cutoff = latest.saturating_sub(window);
+            // A message that falls outside the window is neither remembered nor
+            // counted.
+            self.messages.retain(|(sent, _)| *sent >= cutoff);
+            if at < cutoff {
+                return None;
+            }
+            // A run that dropped below the threshold is armed again.
+            let still_reported: Vec<u64> = self
+                .reported
+                .iter()
+                .copied()
+                .filter(|reported| self.run_length(*reported) >= threshold)
+                .collect();
+            self.reported = still_reported;
+            self.messages.push((at, hash));
+            let count = self.run_length(hash);
+            if count < threshold {
+                return None;
+            }
+            if self.reported.contains(&hash) {
+                return None;
+            }
+            self.reported.push(hash);
+            Some(count)
+        }
+
+        /// The number of messages with this hash that are inside the window.
+        fn run_length(&self, hash: u64) -> u32 {
+            self.messages
+                .iter()
+                .filter(|(_, sent_hash)| *sent_hash == hash)
+                .count() as u32
+        }
+    }
+
+    #[test]
+    fn a_seeded_sweep_matches_the_naive_spam_model() {
+        // The sweep mixes users, hashes and a filler hash, so the one-finding rule of
+        // one RUN is exercised, not just the one-finding rule of one user.
+        let window = 20i64;
+        let threshold = 3u32;
+        let settings = observe_with(&[
+            (KEY_REPEAT_COUNT, &threshold.to_string()),
+            (KEY_REPEAT_WINDOW_SECS, &window.to_string()),
+        ]);
+        let mut detector = Detector::new(settings);
+        let mut naive = NaiveSpam {
+            messages: Vec::new(),
+            reported: Vec::new(),
+        };
+        let mut rng = Lcg(0x5EED_1234_ABCD_0303);
+        for _ in 0..2_000 {
+            let at = (rng.next() % 120) as i64;
+            // Three hashes, so a filler hash lands between two runs from time to time.
+            let hash = rng.next() % 3;
+            let found = detector.on_message(message(T + at, hash));
+            let expected = naive.observe(T + at, hash, window, threshold);
+            match expected {
+                Some(count) => {
+                    assert_eq!(codes(&found), vec!["repeat_spam"], "at {at}");
+                    assert_eq!(found[0].count(), count, "at {at}");
+                }
+                None => {
+                    assert!(
+                        found.iter().all(|finding| finding.code() != "repeat_spam"),
+                        "at {at}: unexpected spam {found:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_seeded_sweep_matches_the_naive_spam_model_with_several_users() {
+        // The same model, but every user has its own run, so the sweep proves that
+        // two users never share a run.
+        let window = 20i64;
+        let threshold = 3u32;
+        let settings = observe_with(&[
+            (KEY_REPEAT_COUNT, &threshold.to_string()),
+            (KEY_REPEAT_WINDOW_SECS, &window.to_string()),
+        ]);
+        let mut detector = Detector::new(settings);
+        let mut naive: Vec<NaiveSpam> = vec![
+            NaiveSpam {
+                messages: Vec::new(),
+                reported: Vec::new(),
+            };
+            4
+        ];
+        let mut rng = Lcg(0x5EED_1234_ABCD_0304);
+        for _ in 0..2_000 {
+            let at = (rng.next() % 120) as i64;
+            let user = (rng.next() % 4) as usize;
+            let hash = rng.next() % 3;
+            let mut event = message(T + at, hash);
+            event.user_id = USER + user as u64;
+            let found = detector.on_message(event);
+            let expected = naive[user].observe(T + at, hash, window, threshold);
+            match expected {
+                Some(count) => {
+                    assert_eq!(codes(&found), vec!["repeat_spam"], "at {at}");
+                    assert_eq!(found[0].count(), count, "at {at}");
+                }
+                None => {
+                    assert!(
+                        found.iter().all(|finding| finding.code() != "repeat_spam"),
+                        "at {at}: unexpected spam {found:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_seeded_sweep_matches_the_naive_models_across_two_guilds() {
+        // Both models at once, with two guilds, so a burst in one guild never counts
+        // in the other and a run in one guild never completes in the other.
+        let join_window = 30i64;
+        let join_threshold = 3u32;
+        let spam_window = 20i64;
+        let spam_threshold = 3u32;
+        let settings = observe_with(&[
+            (KEY_JOIN_BURST_COUNT, &join_threshold.to_string()),
+            (KEY_JOIN_BURST_SECS, &join_window.to_string()),
+            (KEY_REPEAT_COUNT, &spam_threshold.to_string()),
+            (KEY_REPEAT_WINDOW_SECS, &spam_window.to_string()),
+        ]);
+        let mut detector = Detector::new(settings);
+        let mut naive_joins = vec![
+            NaiveJoins {
+                joins: Vec::new(),
+                reported: false,
+            };
+            2
+        ];
+        let mut naive_spam = vec![
+            NaiveSpam {
+                messages: Vec::new(),
+                reported: Vec::new(),
+            };
+            4
+        ];
+        let mut rng = Lcg(0x5EED_1234_ABCD_0305);
+        for _ in 0..2_000 {
+            let at = T + (rng.next() % 120) as i64;
+            let guild = (rng.next() % 2) as usize;
+            let user = (rng.next() % 2) as usize;
+            let hash = rng.next() % 3;
+
+            let mut join_event = join(at);
+            join_event.guild_id = if guild == 0 { GUILD } else { OTHER_GUILD };
+            join_event.user_id = USER + user as u64;
+            let found = detector.on_join(join_event);
+            let expected = naive_joins[guild].observe(at, join_window, join_threshold);
+            match expected {
+                Some(count) => {
+                    assert_eq!(codes(&found), vec!["join_burst"], "at {at}");
+                    assert_eq!(found[0].count(), count, "at {at}");
+                }
+                None => {
+                    assert!(
+                        found.iter().all(|finding| finding.code() != "join_burst"),
+                        "at {at}: unexpected burst {found:?}"
+                    );
+                }
+            }
+
+            let mut message_event = message(at, hash);
+            message_event.guild_id = join_event.guild_id;
+            message_event.user_id = USER + user as u64;
+            let found = detector.on_message(message_event);
+            let slot = guild * 2 + user;
+            let expected = naive_spam[slot].observe(at, hash, spam_window, spam_threshold);
+            match expected {
+                Some(count) => {
+                    assert_eq!(codes(&found), vec!["repeat_spam"], "at {at}");
+                    assert_eq!(found[0].count(), count, "at {at}");
+                }
+                None => {
+                    assert!(
+                        found.iter().all(|finding| finding.code() != "repeat_spam"),
+                        "at {at}: unexpected spam {found:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // ---- regression: the qa-3 round 1 probes -------------------------------
+
+    #[test]
+    fn a_filler_hash_does_not_re_arm_the_repeat_spam_detector() {
+        // The one-finding rule belongs to the RUN of one hash, not to the user. A
+        // different message in between must not re-arm the detector, or one burst of
+        // identical messages produces a stream of findings.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "5"), (KEY_REPEAT_WINDOW_SECS, "20")]);
+        let mut detector = Detector::new(settings);
+        for index in 0..5 {
+            assert!(
+                detector.on_message(message(T + index, 77)).is_empty(),
+                "the run is below the threshold"
+            );
+        }
+        assert_eq!(
+            codes(&detector.on_message(message(T + 5, 77))),
+            vec!["repeat_spam"],
+            "the run reaches the threshold"
+        );
+        // Now a filler hash is interleaved with more of the same hash. The run of
+        // hash 77 never dropped below the threshold, so nothing more may fire.
+        for index in 0..6 {
+            let hash = if index % 2 == 0 { 88 } else { 77 };
+            let findings = detector.on_message(message(T + 6 + index, hash));
+            assert!(
+                findings.is_empty(),
+                "the filler hash must not re-arm the run: {findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_that_drops_below_the_threshold_fires_again() {
+        // The counterpart of the test above: when the run of one hash really does
+        // drop below the threshold, the detector is armed again for THAT hash.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "3"), (KEY_REPEAT_WINDOW_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        assert!(detector.on_message(message(T, 77)).is_empty());
+        assert!(detector.on_message(message(T + 1, 77)).is_empty());
+        assert_eq!(codes(&detector.on_message(message(T + 2, 77))), vec!["repeat_spam"]);
+        // The window slides far enough that the run of hash 77 empties.
+        assert!(detector.on_message(message(T + 30, 77)).is_empty());
+        assert!(detector.on_message(message(T + 31, 77)).is_empty());
+        assert_eq!(
+            codes(&detector.on_message(message(T + 32, 77))),
+            vec!["repeat_spam"],
+            "the run emptied, so the detector is armed again"
+        );
+    }
+
+    #[test]
+    fn the_reported_state_belongs_to_one_hash_and_not_to_the_user() {
+        // Two hashes of the SAME user are two runs. Each run is reported on its own.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_REPEAT_WINDOW_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        assert!(detector.on_message(message(T, 11)).is_empty());
+        assert_eq!(codes(&detector.on_message(message(T + 1, 11))), vec!["repeat_spam"]);
+        assert!(detector.on_message(message(T + 2, 22)).is_empty());
+        assert_eq!(
+            codes(&detector.on_message(message(T + 3, 22))),
+            vec!["repeat_spam"],
+            "the second hash has its own run"
+        );
+        // The first run is still reported, so it stays silent.
+        assert!(
+            detector.on_message(message(T + 4, 11)).is_empty(),
+            "the run of hash 11 is already reported"
+        );
+    }
+
+    #[test]
+    fn an_account_older_than_the_u32_range_is_not_a_new_account() {
+        // The age in days does not fit in a u32 for an account that is more than
+        // 4,294,967,296 days old. The age must NOT wrap around: a wrapped age would
+        // look like a young account.
+        let settings = observe_with(&[(KEY_NEW_ACCOUNT_DAYS, "7")]);
+        let mut detector = Detector::new(settings);
+        let ancient = (4_294_967_296i64 + 3).saturating_mul(SECONDS_PER_DAY);
+        let event = join_with_account(T, T.saturating_sub(ancient));
+        assert!(
+            detector.on_join(event).is_empty(),
+            "an account older than the u32 range is not a new account"
+        );
+    }
+
+    #[test]
+    fn an_account_age_of_the_largest_i64_is_not_a_new_account() {
+        let settings = observe_with(&[(KEY_NEW_ACCOUNT_DAYS, "365")]);
+        let mut detector = Detector::new(settings);
+        let event = join_with_account(T, i64::MIN);
+        assert!(
+            detector.on_join(event).is_empty(),
+            "the oldest possible account age is not a new account"
+        );
+    }
+
+    #[test]
+    fn a_future_join_does_not_silence_the_burst_detector() {
+        // A join stamped in the future must not stretch the window forward, or one
+        // bad timestamp turns the burst detector off for that guild forever.
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "3"), (KEY_JOIN_BURST_SECS, "30")]);
+        let mut detector = Detector::new(settings);
+        detector.on_join(join(T + 86_400));
+        detector.prune(T);
+        assert!(detector.on_join(join(T)).is_empty());
+        assert!(detector.on_join(join(T + 1)).is_empty());
+        assert_eq!(
+            codes(&detector.on_join(join(T + 2))),
+            vec!["join_burst"],
+            "the burst must still fire"
+        );
+    }
+
+    #[test]
+    fn a_join_stamped_at_the_largest_i64_does_not_silence_the_burst_detector() {
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "3"), (KEY_JOIN_BURST_SECS, "30")]);
+        let mut detector = Detector::new(settings);
+        detector.on_join(join(i64::MAX));
+        detector.prune(T);
+        assert!(detector.on_join(join(T)).is_empty());
+        assert!(detector.on_join(join(T + 1)).is_empty());
+        assert_eq!(
+            codes(&detector.on_join(join(T + 2))),
+            vec!["join_burst"],
+            "the burst must still fire"
+        );
+    }
+
+    #[test]
+    fn a_future_message_does_not_silence_the_spam_detector() {
+        // The same rule on the message path: a message stamped in the future must not
+        // keep the user's window from advancing.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "3"), (KEY_REPEAT_WINDOW_SECS, "20")]);
+        let mut detector = Detector::new(settings);
+        detector.on_message(message(T + 86_400, 99));
+        detector.prune(T);
+        assert!(detector.on_message(message(T, 99)).is_empty());
+        assert!(detector.on_message(message(T + 1, 99)).is_empty());
+        assert_eq!(
+            codes(&detector.on_message(message(T + 2, 99))),
+            vec!["repeat_spam"],
+            "the run must still fire"
+        );
+    }
+
+    #[test]
+    fn the_detector_debug_output_carries_no_id_and_no_hash() {
+        // The card requires that no id, hash or user content reaches a Debug output.
+        // The hash is printed in DECIMAL by the derived Debug, so the sentinel has to
+        // look for the decimal spelling and not for the hex spelling.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_MASS_MENTION_COUNT, "2")]);
+        let mut detector = Detector::new(settings);
+        let mut message_event = message(T, 0xDEAD_BEEF_CAFE_BABE);
+        message_event.user_id = 4_242_424_242_424_242_424;
+        message_event.mention_count = 50;
+        let _ = detector.on_message(message_event);
+        let mut join_event = join_with_account(T, T - SECONDS_PER_DAY);
+        join_event.user_id = 4_242_424_242_424_242_424;
+        let _ = detector.on_join(join_event);
+        let shown = format!("{detector:?}");
+        assert!(!shown.contains("4242424242424242424"), "{shown}");
+        assert!(!shown.contains("16045690984503097344"), "{shown}");
+        assert!(!shown.contains("DEADBEEF"), "{shown}");
+    }
+
+    #[test]
+    fn the_join_event_debug_output_carries_no_id() {
+        let event = join_with_account(T, T - SECONDS_PER_DAY);
+        let shown = format!("{event:?}");
+        assert!(!shown.contains("900000000000000010"), "{shown}");
+        assert!(!shown.contains("900000000000000001"), "{shown}");
+        assert!(!shown.contains("900000000000000003"), "{shown}");
+    }
+
+    #[test]
+    fn the_message_event_debug_output_carries_no_id_and_no_hash() {
+        let mut event = message(T, 0xDEAD_BEEF_CAFE_BABE);
+        event.user_id = 4_242_424_242_424_242_424;
+        let shown = format!("{event:?}");
+        assert!(!shown.contains("4242424242424242424"), "{shown}");
+        assert!(!shown.contains("16045690984503097344"), "{shown}");
+        assert!(!shown.contains("DEADBEEF"), "{shown}");
+    }
+
+    #[test]
+    fn the_guild_table_stays_bounded_under_a_flood_of_guilds() {
+        // A hostile stream can carry a different guild id on every event. The guild
+        // table must not grow without limit.
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "2")]);
+        let mut detector = Detector::new(settings);
+        for index in 0..100_000u64 {
+            let mut event = join(T + index as i64);
+            event.guild_id = 800_000_000_000_000_000 + index;
+            detector.on_join(event);
+        }
+        assert!(
+            detector.tracked_guild_count() <= MAX_TRACKED_GUILDS,
+            "tracked guilds {} exceed the cap",
+            detector.tracked_guild_count()
+        );
+    }
+
+    #[test]
+    fn a_prune_drops_the_guild_states_that_hold_nothing() {
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "2")]);
+        let mut detector = Detector::new(settings);
+        for index in 0..10u64 {
+            let mut event = join(T + index as i64);
+            event.guild_id = 800_000_000_000_000_000 + index;
+            detector.on_join(event);
+        }
+        assert_eq!(detector.tracked_guild_count(), 10);
+        detector.prune(T + 10_000);
+        assert_eq!(
+            detector.tracked_guild_count(),
+            0,
+            "a guild with no join left must be dropped"
+        );
+    }
+
+    #[test]
+    fn the_oldest_guild_is_dropped_first_when_the_guild_cap_is_reached() {
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "2")]);
+        let mut detector = Detector::new(settings);
+        for index in 0..(MAX_TRACKED_GUILDS as u64 + 10) {
+            let mut event = join(T + index as i64);
+            event.guild_id = 800_000_000_000_000_000 + index;
+            detector.on_join(event);
+        }
+        assert_eq!(detector.tracked_guild_count(), MAX_TRACKED_GUILDS);
+        assert_eq!(
+            detector.recent_join_count(800_000_000_000_000_000),
+            0,
+            "the oldest guild is the one that was dropped"
+        );
+        assert_eq!(
+            detector.recent_join_count(800_000_000_000_000_000 + MAX_TRACKED_GUILDS as u64 + 9),
+            1,
+            "the newest guild is kept"
+        );
     }
 
     // -----------------------------------------------------------------------
