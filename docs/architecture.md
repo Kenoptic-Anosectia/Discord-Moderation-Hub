@@ -7,13 +7,11 @@ drift, so search for the name if one is off.
 
 Two conventions explain most of the shape of the codebase:
 
-- **Pure core, thin runtime.** The decision logic of a feature (what *should* happen) lives in
-  a module with no Discord types, no clock and no I/O. The runtime (what *does* happen) is a
-  thin layer that reaches Discord and SQLite through injected traits, so the decisions can be
-  tested offline.
-- **Off by default, fail closed.** A feature only runs when its `*_MODE` key says so, and
-  whenever a lookup, permission check or setting is missing or ambiguous, the bot refuses the
-  action rather than guessing.
+- **Pure core, thin runtime.** Decision logic (what *should* happen) lives in modules with no
+  Discord types, clock or I/O. The runtime (what *does* happen) reaches Discord and SQLite
+  through injected traits, so the decisions can be tested offline.
+- **Off by default, fail closed.** A feature only runs when its `*_MODE` key says so, and a
+  missing or ambiguous lookup, permission check or setting makes the bot refuse, not guess.
 
 ## 1. Module map
 
@@ -21,32 +19,30 @@ Two conventions explain most of the shape of the codebase:
 
 - **Pure logic** (no I/O, no clock): `settings`, `privacy_scope`, `deletion_attribution`,
   `archive_safety`, `preflight`, `text_helpers` (names one serenity data type, nothing more),
-  `stats::chart`, and the `policy` / `config` / `render` files of the feature folders.
+  `stats::chart`, and the `policy` / `config` / `render` files of the feature folders. The
+  named top-level ones are wired; `stats` has no query layer on this base.
 - **SQLite**: `storage` (opener, migrations), `jobs::queue`, the `repository` and `store` files.
 - **Discord adapters and runtimes**: `main` (the Poise/Serenity glue), `features` (the registry),
   `preflight_wiring`, the `runtime` / `command` / `discord` files, `jobs::runner`.
 
 **`#![allow(dead_code)]` is no longer the "not wired" marker.** `jobs`, `flash`, `roles`,
-`safeword`, `settings` and `welcome` are live and still carry it. The reliable test is whether
-anything outside the folder calls into it, plus the "Unwired building block" note in its header.
+`safeword`, `settings`, `welcome`, `embeds`, `preflight` and `role_menus` are live and still
+carry it. The reliable test is whether anything outside the folder calls into it.
 
 | Module | Kind | Wired into `main.rs`? |
 | --- | --- | --- |
 | `main`, `features` (tests in `src/features/*.rs`), `config`, `settings` | entry, registry | yes |
 | `tickets` | policy + SQLite + runtime | yes (opening stays gated) |
-| `safeword` | pure state + SQLite + Discord runtime | yes, when its mode is on |
-| `flash` | pure policy + runtime | yes, when its mode is on |
+| `safeword`, `flash` | pure policy + runtime (+ SQLite for safeword) | yes, when its mode is on |
 | `welcome` | pure render + runtime + serenity adapter | yes, when its mode is on (W3a) |
 | `embeds` | pure template + SQLite + serenity adapter | yes, `/embed` (W3b) |
 | `preflight`, `preflight_wiring` | pure report + Discord facts | yes (startup preflight) |
 | `role_menus::reactions` | SQLite + Discord | yes, when `REACTION_ROLES_MODE` is live |
 | `roles`, `jobs`, `storage` | role service, queue + runner, opener | yes (via `features`) |
-| `privacy_scope`, `text_helpers`, `deletion_attribution`, `archive_safety` | pure | yes |
 | `log_outbox` | policy, SQLite store, runtime, serenity sender | **no** |
 | `levels` | policy, SQLite, runtime, command functions, adapters | **no** |
 | `moderation` | case policy, SQLite, command functions, adapter | **no** |
-| `stats` | chart text helpers only; no query layer on this base | **no** |
-| `activity`, `bump`, `voice_rooms`, `role_admin`, `role_menus` menus | policy + runtime | **no** |
+| `stats`, `activity`, `bump`, `voice_rooms`, `role_admin`, `role_menus` menus | mixed | **no** |
 
 ```mermaid
 flowchart TB
@@ -83,7 +79,6 @@ flowchart TB
   lv -->|"reward roles"| roles
   mo -->|"mod_cases table"| store
   lo -.->|"log_outbox table"| store
-  main -.->|"mod declaration only"| UNWIRED
   classDef unwired stroke-dasharray: 5 5,stroke:#888888,color:#555555
   class lo,lv,mo,rest unwired
 ```
@@ -94,13 +89,12 @@ Startup is a **pure planning** phase followed by a **live** phase, so that when 
 feature is off (the shipped default) nothing extra starts.
 
 1. `main` (`src/main.rs:4099`) loads `.env` if there is one and parses `Config::from_env()`
-   (`src/config.rs:156`). `Config`'s `Debug` replaces the bot token with `<redacted>`
-   (`src/config.rs:102`).
+   (`src/config.rs:156`); `Config`'s `Debug` redacts the bot token (`:102`).
 2. `features::plan_features` (`src/features.rs:801`) reads the environment **once** and builds
    a `FeaturePlan` for flash, safeword, reaction roles, welcome and embeds. It is pure. With
    every `*_MODE` unset the plan is empty. A feature that is requested but cannot run stays off
    with one line naming the key and a stable code (`stays_off`, `src/features.rs:645`). The
-   keys are staged, commented out, in `.env.example` (none for the unwired modules).
+   keys are staged, commented out, in `.env.example`.
 3. `framework_commands` (`src/main.rs:2567`) builds the slash-command list: the baseline
    (`/age-verified`, `/reactionrole`, plus the ticket commands when tickets are enabled), then
    `/safeword` and `/embed` only when the plan has them.
@@ -121,10 +115,10 @@ feature is off (the shipped default) nothing extra starts.
    dropped with a stable code. **All-off parity** lives here: no database file, no runner
    task, no job table.
 7. `app_wiring` (`src/main.rs:2547`) calls `features::wire` (`src/features.rs:1370`), which
-   turns "planned" into "really started": does the new reaction-role path own the reaction
-   events (the legacy arms stand down), are `/safeword` and `/embed` live, which channels must
-   the logger skip. `build_data` builds `Data`; after `client.start()` returns,
-   `features.stop()` (`src/features.rs:1613`) stops the runner (`src/main.rs:4264`).
+   turns "planned" into "really started": who owns reaction events (the legacy arms stand
+   down), are `/safeword` and `/embed` live, which channels the logger skips. After
+   `client.start()` returns, `features.stop()` (`src/features.rs:1613`) stops the runner
+   (`src/main.rs:4264`).
 
 ```mermaid
 flowchart TB
@@ -167,14 +161,18 @@ logger's privacy guard said no, and a refused feature-lane event still reaches t
 1. `Features::dispatch` (`src/features.rs:1588`) returns at once when no feature is active.
    Otherwise it applies the **home-guild filter**: `guild_filter` turns `GUILD_ID` into
    `GuildFilter::Only`, `Any` or `Closed` (`:94`) and `guild_allows` (`:109`) decides per event.
-   With one guild configured only an event that provably belongs to it passes; a `GUILD_ID`
-   that was set but unreadable closes the filter instead of widening it to every guild.
+   With one guild configured only an event that provably belongs to it passes (plus events
+   that are not guild-bound at all, `:114`); a `GUILD_ID` that was set but unreadable closes
+   the filter instead of widening it to every guild.
 2. Each surviving feature's `handle` is awaited in registration order. Dispatch never touches
    the message cache. A feature may check the guild again (welcome: `welcome/discord.rs:315`).
 3. The logger lane runs the ticket privacy guard, `tickets::privacy::guarded`
-   (`src/tickets/privacy.rs:295`), which calls `decide` (`:186`). It is fail-closed: a channel
-   ever linked to a ticket, a ticket category, or a lookup that could not be resolved means
-   *skip*.
+   (`src/tickets/privacy.rs:295`), which calls `decide` (`:186`). It acts **only when
+   `TICKETS_ENABLED=true`** (`config.rs:181`, passed in at `main.rs:2690`); otherwise `decide`
+   allows everything (`:193`). When on, it is fail-closed: a channel ever linked to a ticket,
+   a ticket category, or a lookup that could not be resolved means *skip*. An
+   `InteractionCreate` still reaches the sink on a skip (`:308`), because the ticket buttons
+   are handled inside it.
 4. Inside that guard, the log-exclusion gate (`features::message_gate`, `src/features.rs:437`)
    drops the four message events from excluded channels and categories and from the flash
    channels. An exclusion list that could not be read blocks every guild message.
@@ -192,7 +190,7 @@ flowchart TB
   filt["guild_allows (features.rs:109)<br/>home-guild filter"]
   feats["each active feature's handle,<br/>in registration order"]
   nofeat["No feature sees the event"]
-  priv["tickets::privacy::guarded<br/>(tickets/privacy.rs:295)"]
+  priv["tickets::privacy::guarded (privacy.rs:295)<br/>acts only if TICKETS_ENABLED=true"]
   gate["features::message_gate (features.rs:437)<br/>excluded channels, categories, flash"]
   scope["log_event, guarded_log (main.rs:1661)<br/>guild_scope: a DM never reaches the log"]
   body["log_event_body (main.rs:2723)<br/>cache, embeds, log write"]
@@ -204,7 +202,7 @@ flowchart TB
   filt -->|"refused"| nofeat
   route -->|"2. logger lane"| priv
   priv -->|"Allow"| gate
-  priv -->|"Skip"| drop
+  priv -->|"Skip, not an interaction"| drop
   gate -->|"Allow"| scope
   gate -->|"Skip"| drop
   scope -->|"guild event"| body
@@ -228,26 +226,27 @@ caller, so no clock is read inside it and every result is reproducible.
   `min(cap, base * 2^(attempts-1))` (`:212`); the default is base 30 s, cap 600 s, 5 attempts
   (`:196`).
 - **Per-kind retry policy**: `Registry::register_with_retry` (`src/jobs/runner.rs:227`) gives a
-  kind its own policy, also used when it is reconciled after a restart. Flash uses 3 attempts
-  (`src/flash/runtime.rs:48`).
+  kind its own policy, also used on restart. Flash uses 3 attempts (`flash/runtime.rs:48`).
 - **Terminal errors**: a handler fails with a `&'static str` code (`HandlerError`,
   `runner.rs:132`), so no runtime text can ride along. `HandlerError::terminal` skips the
   retries (`TERMINAL`, one attempt, `:496`). A code that is not a plain token is stored as
-  `invalid_error_code` (`queue.rs:40`). A kind with no handler fails terminally with
-  `no_handler` (`runner.rs:717`).
+  `invalid_error_code` (`queue.rs:40`); a kind with no handler fails with `no_handler` (`:724`).
 - **Interruptions**: a handler that times out or panics is a *terminal* failure for an
-  `AtMostOnce` kind, `outcome_unknown` for a kind that opted into `track_uncertainty`, and a
-  retryable failure otherwise (`runner.rs:564`). While the runner is up, only an uncertain job
-  that runs out of attempts becomes `abandoned` (`queue.rs:580`).
+  `AtMostOnce` kind (`failed`, not `abandoned`, while the runner is up), `outcome_unknown` for
+  a kind that opted into `track_uncertainty`, and a retryable failure otherwise
+  (`runner.rs:563`). While the runner is up, only such an uncertain job out of attempts
+  becomes `abandoned` (`queue.rs:580`). Flash is one (`flash/runtime.rs:656-660`).
 - **Final-ack observer**: `Registry::observe_final` (`runner.rs:246`) installs a best-effort
   callback fired **after** the final acknowledgement is committed, with `FinalOutcome::Done`,
-  `Failed` or `Abandoned` (`:178`, `flush_acks` `:663`). It is for reporting, not for deciding
-  to retry, and it is not replayed after a restart.
+  `Failed` or `Abandoned` (`:178`, `flush_acks` `:663`). It is for reporting only and is not
+  replayed after a restart.
 - **Restart reconciliation**: `Runner::start` (`runner.rs:459`) resolves rows a dead process
-  left in `running`, once, before anything is claimed (the per-kind-retry variant of
-  `reconcile_after_restart`, `queue.rs:663`). A `RunAgain` kind goes back to `pending`; one
-  whose attempts are used up becomes `failed`; an `AtMostOnce` kind, or a kind that is not
-  registered, becomes `abandoned` and is counted in the start-up line.
+  left in `running`, once, before anything is claimed (the per-kind variant of
+  `reconcile_after_restart`, `queue.rs:663`). A `RunAgain` kind goes back to `pending` (code
+  `job_outcome_unknown` if it tracks uncertainty, else `restart_rerun`). With attempts used up
+  it becomes `failed`, or `abandoned` if it tracks uncertainty (`queue.rs:715-718`; flash, the
+  wired retrying kind, is the latter). An `AtMostOnce` kind, or a kind that is not registered,
+  becomes `abandoned`. Abandoned rows are counted in the start-up line.
 - **The rule**: the SQLite row is the truth and a queued job is a **disposable wake-up**. The
   handler re-reads the state it depends on and does nothing if it already advanced
   (`src/log_outbox/runtime.rs:18`, `src/bump/runtime.rs:11`; both modules are unwired).
@@ -263,7 +262,7 @@ stateDiagram-v2
   running --> abandoned: track_uncertainty, outcome unknown, attempts used up
   running --> pending: reconcile_after_restart, RunAgain kind
   running --> failed: reconcile_after_restart, RunAgain, attempts used up
-  running --> abandoned: reconcile_after_restart, AtMostOnce or unregistered kind
+  running --> abandoned: reconcile_after_restart, track_uncertainty or AtMostOnce or unregistered
   done --> [*]: observe_final(Done)
   failed --> [*]: observe_final(Failed)
   abandoned --> [*]: observe_final(Abandoned), or counted at start-up
@@ -290,30 +289,25 @@ layer is visible in it. (`welcome` has the same shape; see the end of this secti
    `StaffAlerter` (`:844`) over serenity's HTTP client and cache. A delete that returns 404
    counts as done (`delete_verdict`, `:223`).
 5. **Alert**: the final-ack observer registered by `register_job_kinds` (`:653`) turns a
-   terminal failure into one staff alert carrying a stable code and nothing else
-   (`alert_text`, `:127`).
+   terminal failure, or a `Done` that followed an unavailable or rate-limited attempt, into
+   one staff alert carrying a stable code and nothing else (`alert_after_ack`, `:580`;
+   `alert_text`, `:127`).
 
 **Why the `Env` / ports-trait pattern exists.** The runtime never calls Discord or the clock
 directly; it goes through a trait, so a test can substitute a fake and drive every branch
 offline, including failures Discord rarely produces. Two shapes of the same idea:
-
 - A **ports trait** per side effect, injected as `Arc<dyn Trait>` into a deps struct
   (`FlashPorts` `:133`, `StaffAlerter` `:147`, `FlashDeps` `:364`; the clock is
   `jobs::runner::Clock`, `src/jobs/runner.rs:55`).
 - An **`Env` trait** gathering the collaborators of one command (`safeword::command::Env`,
   `src/safeword/command.rs:291`), implemented in production by `RuntimeEnv`
   (`src/safeword/discord.rs:436`) and by fakes in the tests.
-
 ```rust
-// Real code, src/safeword/command.rs:291
+// Real code, src/safeword/command.rs:291 (doc comments left out)
 pub trait Env {
-    /// The configuration.
     fn config(&self) -> &CommandConfig;
-    /// The unix second the call happens in.
     fn now(&self) -> i64;
-    /// The SW3 collaborators for the home guild.
     fn ops(&mut self) -> &mut Ops;
-    /// The pending `clear` confirmations.
     fn confirms(&mut self) -> &mut ConfirmBook;
 }
 ```
@@ -326,7 +320,7 @@ flowchart TB
   thr["FlashPorts::thread_parent<br/>(flash/runtime.rs:438)"]
   sh["Mode::Shadow:<br/>count only, no Discord call, no job"]
   exp["Inner::expire, Mode::Live (flash/runtime.rs:469)<br/>schedule delete job, then post notice"]
-  jobs["jobs runner claims the due job<br/>(jobs/runner.rs:717)"]
+  jobs["jobs runner claims the due job<br/>(runner.rs:589, queue::claim_due)"]
   ports["FlashPorts::delete_message<br/>prod: SerenityFlashPorts, test: fake"]
   obs["observe_final -> alert_after_ack<br/>(flash/runtime.rs:653, 580)"]
   alert["StaffAlerter::alert<br/>one stable code, no text"]
@@ -338,33 +332,32 @@ flowchart TB
   pol -->|"Expire in live"| exp
   exp --> jobs
   jobs --> ports
-  ports -->|"terminal Failed or Abandoned"| obs
+  ports -->|"final ack: Failed, Abandoned, or Done after an error"| obs
   obs --> alert
 ```
 
-**The second example, `welcome` (W3a).** `plan_welcome` (`src/features.rs:887`) checks the keys
-and the safeword's restricted roles; the preflight and `gate_plan` check the bot's permissions
-and every join role; `build_welcome` reads and validates the template and builds
-`WelcomeRuntime` over a `WelcomePorts` bundle (`src/welcome/discord.rs:219`), filled with
-serenity values by `serenity_ports` (`:242`) and adapted to the registry by `WelcomeJobs`
-(`:266`). `decide_join` (`src/welcome/runtime.rs:155`) is the pure decision; `handle_join`
-(`:510`) grants roles first and posts second, and neither failure blocks the other; a shadow
-run does neither (`shadow_join`, `:666`). Its alerter, `FloodControlledAlerter` (`:85`), lets one
-alert per code through per 300 s (`ALERT_REPEAT_SECS`, `src/role_menus/reactions.rs:1077`).
-Tests plug in fake ports and a fake clock (`src/features/welcome_wiring_tests.rs`). Its two job
-kinds are `AtMostOnce` and nothing schedules them yet: a join is handled inline.
+**The second example, `welcome` (W3a).** `plan_welcome` (`src/features.rs:887`) checks the keys;
+the preflight and `gate_plan` check the bot's permissions and every join role; `build_welcome`
+builds `WelcomeRuntime` over a `WelcomePorts` bundle (`src/welcome/discord.rs:219`), filled
+with serenity values by `serenity_ports` (`:242`). `decide_join` (`src/welcome/runtime.rs:155`)
+is the pure decision; `handle_join` (`:510`) grants roles first and posts second, and neither
+failure blocks the other; a shadow run does neither (`shadow_join`, `:666`). Its alerter,
+`FloodControlledAlerter` (`:85`), lets one alert per code through per 300 s
+(`ALERT_REPEAT_SECS`, `src/role_menus/reactions.rs:1077`). Tests plug in fake ports and a fake
+clock (`src/features/welcome_wiring_tests.rs`). Its two job kinds are `AtMostOnce` and nothing
+schedules them yet: a join is handled inline.
 
 ## 6. Data stores
 
 Three SQLite files exist today, each with one owner. `storage::open` (`src/storage.rs:144`)
-normalises the path and **refuses** any path that resolves to a reserved file, so the core
-database can never alias the ticket or reaction-role file (`StorageError::ReservedPath`,
-`src/storage.rs:21`; the reserved list is built in `Settings::from_config`, `features.rs:259`).
+**refuses** any path that resolves to a reserved file, so the core database can never alias
+the ticket or reaction-role file (`StorageError::ReservedPath`, `src/storage.rs:21`; the list
+is built in `Settings::from_config`, `features.rs:259`).
 
 - **`tickets.sqlite`** (`TICKET_DB_PATH`): owned by `tickets::repository` and
   `tickets::repository_close`. Opened only when the ticket settings are valid
-  (`src/main.rs:4152`). Holds `tickets` (`src/tickets/repository_close.rs:108`) and six more
-  tables, listed in the diagram (`:115-120`).
+  (`src/main.rs:4152`). Holds `tickets` (`src/tickets/repository_close.rs:108`), six more
+  tables (`:115-120`) and `ticket_schema` (`:136`), all listed in the diagram.
 - **`reaction_roles.sqlite`** (`REACTION_ROLE_DB_PATH`): owned by `main`
   (`init_reaction_role_db`, `src/main.rs:2114`, run on every start at `:4150`) and
   `role_menus::reactions`, which uses the same table (`src/role_menus/reactions.rs:27`).
@@ -380,15 +373,16 @@ database can never alias the ticket or reaction-role file (`StorageError::Reserv
 
   Unwired modules declare their tables too, but **no production code creates them yet**:
   `log_outbox` (`src/log_outbox/store.rs:31`), `xp_members` (`src/levels/repository.rs:32`),
-  `mod_cases` (`src/moderation/repository.rs:23`), and the older `role_menus`, `activity`,
-  `bump` and `voice_rooms` repositories. `welcome` adds no core table, and reaction roles do
-  not use `core.sqlite` (`needs_core_db` is false, `src/role_menus/reactions.rs:1031`).
+  `mod_cases` (`src/moderation/repository.rs:23`), and the older `role_menus`,
+  `activity`, `bump` and `voice_rooms` repositories (tables in the diagram). `welcome` adds no
+  core table, and reaction roles do not use `core.sqlite` (`needs_core_db` is false,
+  `src/role_menus/reactions.rs:1031`).
 
 ```mermaid
 flowchart LR
   subgraph TDB["tickets.sqlite - when tickets are enabled"]
     t1["tickets, ticket_panels, ticket_interactions"]
-    t2["ticket_history, ticket_archives,<br/>ticket_audit, ticket_dm"]
+    t2["ticket_history, ticket_archives,<br/>ticket_audit, ticket_dm, ticket_schema"]
   end
   subgraph RDB["reaction_roles.sqlite - always opened"]
     r1["reaction_roles"]
@@ -398,7 +392,10 @@ flowchart LR
     c2["jobs"]
     c3["safeword_state"]
     c4["managed_posts"]
-    c5["unwired tables: log_outbox, xp_members,<br/>mod_cases, role_menus, activity, bump"]
+    c5["unwired: log_outbox, xp_members, mod_cases"]
+    c6["unwired: role_menus, role_menu_options"]
+    c7["unwired: activity_daily, voice_sessions, bump_state"]
+    c8["unwired: voice_rooms, voice_room_deputies"]
   end
   tm["tickets::repository*"] --> t1
   tm --> t2
@@ -407,9 +404,9 @@ flowchart LR
   qm["jobs::queue"] --> c2
   swm["safeword::repository"] --> c3
   em["embeds::posts"] --> c4
-  um["unwired repositories"] -.-> c5
+  um["unwired repositories"] -.-> c5 & c6 & c7 & c8
   classDef unwired stroke-dasharray: 5 5,stroke:#888888,color:#555555
-  class c5,um unwired
+  class c5,c6,c7,c8,um unwired
 ```
 
 ## 7. Safety rules you can rely on
@@ -417,15 +414,16 @@ flowchart LR
 - **Shipped OFF by default.** An unset, blank or unrecognised `*_MODE` parses to `Mode::Off`
   (`src/settings.rs:48`), and the plan is empty when every mode is unset (`features.rs:801`).
 - **Fail closed.** An unreadable `GUILD_ID` closes the feature filter instead of widening it
-  (`src/features.rs:94`); an unresolvable channel is skipped by the ticket privacy guard
-  (`src/tickets/privacy.rs:186`); a planned feature with no preflight verdict does not start
-  (`not_ready`, `src/features.rs:1032`).
+  (`src/features.rs:94`); when tickets are enabled, an unresolvable channel is skipped by
+  the ticket privacy guard (`src/tickets/privacy.rs:186`); a planned feature with no
+  preflight verdict does not start (`not_ready`, `src/features.rs:1032`).
 - **Stable codes, never values, in logs and alerts.** Errors are fixed `snake_case` codes
   (`StorageError::code`, `src/storage.rs:34`; `QueueError::code`, `src/jobs/queue.rs:82`;
   `alert_text`, `src/flash/runtime.rs:127`), and start-up lines carry counts and states only
   (`ReportCounts::line`, `src/features.rs:229`).
 - **Home-guild scope.** The feature lane is limited by `guild_allows` (`src/features.rs:109`);
-  welcome checks again (`welcome/discord.rs:315`); `/embed` serves `GUILD_ID` only (`:595`).
+  welcome checks again (`welcome/discord.rs:315`); `/embed` carries the home guild into every call
+  (`embeds/discord.rs:211`, `:272`).
 - **Staff-only commands.** `/age-verified` requires the configured staff role
   (`src/main.rs:2288`), the safeword write subcommands are staff-gated (`gate_staff_write`,
   `src/safeword/command.rs:422`), and the ticket closer checks staff or guild owner
@@ -442,9 +440,10 @@ flowchart LR
 - **Ports trait**: a trait hiding one side effect so a test can fake it (`flash/runtime.rs:133`).
 - **Stable code**: a fixed `snake_case` identifier logged in place of a raw value (`queue.rs:82`).
 - **Fail closed**: a missing, ambiguous or failed lookup, permission check or setting makes the
-  bot refuse the action instead of guessing (`src/tickets/privacy.rs:186`).
+  bot refuse the action instead of guessing (for example `src/features.rs:94`).
 - **Row is the truth**: the domain state lives in a SQLite row while a queued job is a
   disposable wake-up; the handler re-reads the row and does nothing if it already advanced
   (`src/log_outbox/runtime.rs:18`).
 - **AtMostOnce**: the restart policy for an effect that must never be repeated: an interrupted
-  job becomes `abandoned` and is reported instead of being run again (`src/jobs/queue.rs:159`).
+  job is failed while the runner is up (`runner.rs:563`) or `abandoned` by the restart
+  reconcile, and is never run again (`src/jobs/queue.rs:159`).
