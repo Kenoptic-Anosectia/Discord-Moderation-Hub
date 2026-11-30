@@ -4,10 +4,12 @@
 handle. Live registers only AL1b's `log_send` (RunAgain). The existing starter reconciles job
 kinds, then calls the outbox's startup reconcile (purge expired and re-arm pending), then
 starts claims. The row owns the retry time; a terminal job key does not block its successor.
-Live uses the shared core database file. Shadow has no outbox table, retry sender, or worker.
+Live uses the shared core database file. Shadow does not create an outbox table, invoke the
+retry sender, or start an outbox worker.
 
-`Data` owns an optional shared handle; there is no process-global handle to reinstall. A
-Tokio task-local carries the handle and the event guild through the existing metadata calls.
+`app_wiring` installs the handle in `Data` only if the built feature started; there is no
+process-global handle to reinstall. A Tokio task-local carries the handle and the event guild
+through the existing metadata calls.
 Message helpers pass an explicit origin, including across the existing cached-delete spawn.
 The original send and its result are unchanged. Only failure can start a fallback task.
 An accepted live failure writes one outbox row and one wake-up job; the caller doesn't wait
@@ -40,16 +42,22 @@ log channel disables it with `log_channel_is_ticket`; an unknown lookup gives
 
 RED `4068e16`: the four Debug sentinel tests exposed guild/channel IDs (exit 101).
 RED `8984e3d`: missing-home and key-only diagnostics tests failed (exit 101).
+RED `21a8886`: the fallback emitted no codes for one oversize payload and two capped writes.
 `runtime.rs`/`store.rs` changed only for the four Debug redactions. `log_outbox/mod.rs` keeps
 its existing dead-code allowance for standalone AL1 APIs (e.g. `FixedClock`, `Store::due`
 and `Store::connection`). No new lint allowance. Tests use a fake first send and clock,
-SQLite linkage, the registered queue, and status outcomes. They test the strict and
-best-effort helpers with event-shaped inputs, not the individual Discord gateway arms.
+SQLite linkage, and the registered queue. They drive the production send helpers, event scope
+and install decision, not the individual Discord gateway arms or HTTP. Channel fact tests cover
+foreign guilds; the real queue test covers refusing a stale destination on restart.
+Round 2 killed R2/R5/R6/M1/M3/M4/R7/R9 in isolated production mutations.
 
 AL1b retry sends omit files, retain supported embed fields and suppress mentions. Oversize
-serialized JSON is refused rather than cut into invalid JSON. Delivery is at-least-once
-once persisted; a crash before the fallback writes can lose the event, and a crash after
-send but before delete can duplicate it. A row whose wake-up write fails is recovered at
+serialized JSON (over 16 KiB) is refused with `log_payload_invalid` rather than cut into
+invalid JSON. A failed send at the per-guild cap stores no row (`row_cap_reached`). Each
+fallback refusal reports a stable code to stderr (best effort), with no IDs or message text.
+There is no staff alert or flood guard for these refusal lines. Delivery is at-least-once
+once persisted. A crash before the fallback writes can lose the event; a crash after send
+but before delete can duplicate it. A row whose wake-up write fails is recovered at the
 next successful startup reconcile. A mid-send crash can delay delivery by the AL1b lease.
 Preflight is a startup snapshot; channel/permission changes after startup are not re-checked
 by the worker. Legacy logging, command registration and tickets are unchanged. Offline

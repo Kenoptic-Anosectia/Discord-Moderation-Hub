@@ -1,5 +1,6 @@
 //! Production bridge between the legacy logger, AL1b, and the shared job runner.
 use std::future::Future;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -468,7 +469,7 @@ impl Handle {
                 ctx: &ctx,
             };
             self.record_and_report_failure(destination, route, embed, had_files, &lookup, |code| {
-                eprintln!("Audit-log outbox: {code}");
+                let _ = writeln!(std::io::stderr().lock(), "Audit-log outbox: {code}");
             })
             .await;
         });
@@ -487,12 +488,7 @@ impl Handle {
             .record_failure(destination, route, embed, had_files, lookup)
             .await
         {
-            if matches!(
-                code,
-                "scheduler_refused" | "sqlite_error" | "outbox_unavailable"
-            ) {
-                report(code);
-            }
+            report(code);
         }
     }
 

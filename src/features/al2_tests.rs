@@ -1088,16 +1088,16 @@ fn home_lookup_rejects_foreign_channel_facts() {
         channel.id = serenity::ChannelId::new(THREAD);
         channel.guild_id = serenity::GuildId::new(guild);
         channel.parent_id = Some(serenity::ChannelId::new(SOURCE));
-        Ok(serenity::Channel::Guild(channel))
+        serenity::Channel::Guild(channel)
     };
     let classify = crate::log_outbox::wiring::home_channel_facts;
     assert_eq!(
-        classify(GUILD, found(GUILD)),
+        classify(GUILD, Ok(found(GUILD))),
         Lookup::Guild {
             parent: Some(SOURCE)
         }
     );
-    assert_eq!(classify(GUILD, found(GUILD + 1)), Lookup::Unknown);
+    assert_eq!(classify(GUILD, Ok(found(GUILD + 1))), Lookup::Unknown);
     assert_eq!(
         classify(GUILD, Err(serenity::Error::Other(TEXT))),
         Lookup::Unknown
