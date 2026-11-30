@@ -236,8 +236,66 @@ impl RetentionSettings {
     /// accepted range, or a moderation cap below the moderation clock is refused with a
     /// [`SettingsError`] that names the key only.
     pub fn parse(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, SettingsError> {
-        let _ = lookup;
-        Ok(Self::defaults())
+        let mode = read_mode(&lookup)?;
+        let age_days = read_bounded(
+            &lookup,
+            KEY_AGE_DAYS,
+            DEFAULT_AGE_DAYS,
+            MIN_AGE_DAYS,
+            MAX_AGE_DAYS,
+        )?;
+        let general_days = read_bounded(
+            &lookup,
+            KEY_GENERAL_DAYS,
+            DEFAULT_GENERAL_DAYS,
+            MIN_GENERAL_DAYS,
+            MAX_GENERAL_DAYS,
+        )?;
+        let moderation_years = read_bounded(
+            &lookup,
+            KEY_MODERATION_YEARS,
+            DEFAULT_MODERATION_YEARS,
+            MIN_MODERATION_YEARS,
+            MAX_MODERATION_YEARS,
+        )?;
+        let moderation_cap_years = read_bounded(
+            &lookup,
+            KEY_MODERATION_CAP_YEARS,
+            DEFAULT_MODERATION_CAP_YEARS,
+            MIN_MODERATION_CAP_YEARS,
+            MAX_MODERATION_CAP_YEARS,
+        )?;
+        let ban_tail_years = read_bounded(
+            &lookup,
+            KEY_BAN_TAIL_YEARS,
+            DEFAULT_BAN_TAIL_YEARS,
+            MIN_BAN_TAIL_YEARS,
+            MAX_BAN_TAIL_YEARS,
+        )?;
+        let sensitive_days = read_bounded(
+            &lookup,
+            KEY_SENSITIVE_DAYS,
+            DEFAULT_SENSITIVE_DAYS,
+            MIN_SENSITIVE_DAYS,
+            MAX_SENSITIVE_DAYS,
+        )?;
+        let tier_days = read_tier_days(&lookup)?;
+        if moderation_cap_years < moderation_years {
+            return Err(SettingsError {
+                key: KEY_MODERATION_CAP_YEARS,
+                kind: SettingsErrorKind::Inconsistent,
+            });
+        }
+        Ok(Self {
+            mode,
+            age_days,
+            general_days,
+            moderation_years,
+            moderation_cap_years,
+            ban_tail_years,
+            sensitive_days,
+            tier_days,
+        })
     }
 
     /// The operating mode.
@@ -272,6 +330,9 @@ fn read_mode(lookup: &impl Fn(&str) -> Option<String>) -> Result<Mode, SettingsE
 }
 
 /// Reads one optional decimal number. Unset or blank is `None`.
+///
+/// A value that is not a plain decimal number is `Malformed`; a plain number that is too
+/// large for the accepted range is `OutOfRange`.
 fn read_number(
     lookup: &impl Fn(&str) -> Option<String>,
     key: &'static str,
@@ -291,7 +352,7 @@ fn read_number(
     }
     let value = trimmed.parse::<u64>().map_err(|_| SettingsError {
         key,
-        kind: SettingsErrorKind::Malformed,
+        kind: SettingsErrorKind::OutOfRange,
     })?;
     let value = u32::try_from(value).map_err(|_| SettingsError {
         key,
@@ -314,6 +375,23 @@ fn read_bounded(
     if !(min..=max).contains(&value) {
         return Err(SettingsError {
             key,
+            kind: SettingsErrorKind::OutOfRange,
+        });
+    }
+    Ok(value)
+}
+
+/// Reads the tiering clock: `0` switches tiering off, otherwise `30..=3650`.
+fn read_tier_days(lookup: &impl Fn(&str) -> Option<String>) -> Result<u32, SettingsError> {
+    let Some(value) = read_number(lookup, KEY_TIER_DAYS)? else {
+        return Ok(DEFAULT_TIER_DAYS);
+    };
+    if value == 0 {
+        return Ok(0);
+    }
+    if !(MIN_TIER_DAYS..=MAX_TIER_DAYS).contains(&value) {
+        return Err(SettingsError {
+            key: KEY_TIER_DAYS,
             kind: SettingsErrorKind::OutOfRange,
         });
     }
@@ -466,9 +544,19 @@ impl fmt::Display for Verdict {
 
 /// The category whose clock actually applies to a ticket.
 ///
-/// Age-verification and sensitive tickets follow the category they turned into when they
-/// ended in a sanction; every other category keeps its own clock.
+/// A ticket that ended in a ban case follows the ban clock, a ticket that ended in a
+/// moderation case follows the moderation clock. A ban-linked ticket is never moved to
+/// a shorter clock: the ban appeal evidence stays under the ban tail.
 pub fn effective_category(facts: &TicketFacts) -> Category {
+    if facts.category == Category::BanLinked {
+        return Category::BanLinked;
+    }
+    if facts.became_ban_case {
+        return Category::BanLinked;
+    }
+    if facts.became_moderation_case {
+        return Category::Moderation;
+    }
     facts.category
 }
 
@@ -476,16 +564,86 @@ pub fn effective_category(facts: &TicketFacts) -> Category {
 ///
 /// The decision is total and deterministic: it never panics, never reads the clock and
 /// never deletes anything. A ticket with doubtful data is blocked, never due.
+///
+/// The order of the checks is fixed:
+/// 1. a legal hold is `Held`;
+/// 2. an active ban keeps every ticket of that member;
+/// 3. a timestamp in the future relative to `now` is `Blocked(clock)`;
+/// 4. member history the effective clock needs and does not have is
+///    `Blocked(history_missing)`;
+/// 5. the clock of the effective category decides `Due` or `Keep`;
+/// 6. a kept ticket past the tiering clock becomes `ReduceToSummary`.
 pub fn decide(
     facts: &TicketFacts,
     history: &MemberHistory,
     now: i64,
     settings: &RetentionSettings,
 ) -> Verdict {
-    let _ = (facts, history, now, settings);
+    if facts.legal_hold {
+        return Verdict::Held;
+    }
+    if history.ban_active {
+        return Verdict::Keep {
+            reason: KeepReason::BanActive,
+        };
+    }
+    if clock_regression(facts, history, now) {
+        return Verdict::Blocked {
+            code: BlockedCode::Clock,
+        };
+    }
+    let category = effective_category(facts);
+    let expires_at = match category {
+        Category::AgeVerification => add_days(facts.closed_at, settings.age_days),
+        Category::General => add_days(facts.closed_at, settings.general_days),
+        Category::Sensitive => add_days(facts.closed_at, settings.sensitive_days),
+        Category::Moderation => {
+            let Some(sanction) = history.last_sanction_at else {
+                return Verdict::Blocked {
+                    code: BlockedCode::HistoryMissing,
+                };
+            };
+            let Some(event) = history.last_event_at else {
+                return Verdict::Blocked {
+                    code: BlockedCode::HistoryMissing,
+                };
+            };
+            // Three years after the member's last sanction, never later than the cap
+            // after the member's last event, never earlier than the general clock of
+            // this ticket's own close.
+            let sanction_clock = add_years(sanction, settings.moderation_years);
+            let cap_clock = add_years(event, settings.moderation_cap_years);
+            let general_floor = add_days(facts.closed_at, settings.general_days);
+            sanction_clock.min(cap_clock).max(general_floor)
+        }
+        Category::BanLinked => {
+            let Some(lifted) = history.ban_lifted_at else {
+                return Verdict::Blocked {
+                    code: BlockedCode::HistoryMissing,
+                };
+            };
+            add_years(lifted, settings.ban_tail_years)
+        }
+    };
+    if now > expires_at {
+        return Verdict::Due { expires_at };
+    }
+    if tier_applies(facts.closed_at, now, settings) {
+        return Verdict::ReduceToSummary;
+    }
     Verdict::Keep {
         reason: KeepReason::NotDueYet,
     }
+}
+
+/// True when any timestamp the decision reads lies in the future relative to `now`.
+///
+/// A timestamp in the future means the data is doubtful, so the ticket is never due.
+fn clock_regression(facts: &TicketFacts, history: &MemberHistory, now: i64) -> bool {
+    facts.closed_at > now
+        || history.last_sanction_at.is_some_and(|at| at > now)
+        || history.last_event_at.is_some_and(|at| at > now)
+        || history.ban_lifted_at.is_some_and(|at| at > now)
 }
 
 /// True when the tiering clock has run out since the ticket was closed.
@@ -528,7 +686,7 @@ pub struct DueEntry {
 impl fmt::Debug for DueEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DueEntry")
-            .field("category", &self.category)
+            .field("category", &self.category.code())
             .field("expires_at", &self.expires_at)
             .finish()
     }
@@ -686,13 +844,42 @@ fn mode_code(mode: Mode) -> &'static str {
 /// The rows are sorted by expiry and then by ticket id, and the list is bounded by
 /// [`MAX_DUE_ROWS`]. In `Off` mode the list is empty; in `Shadow` mode it holds the same
 /// rows as `Live` mode but is marked as shadow, so the runtime reports without acting.
+///
+/// The per-category counts describe the rows the list carries; [`DueList::total_due`]
+/// reports how many tickets were due in total, including rows the bound dropped.
 pub fn due_list(
     items: &[(TicketFacts, MemberHistory)],
     now: i64,
     settings: &RetentionSettings,
 ) -> DueList {
-    let _ = (items, now);
-    DueList::empty(settings.mode)
+    if settings.mode == Mode::Off {
+        return DueList::empty(Mode::Off);
+    }
+    let mut due: Vec<DueEntry> = Vec::new();
+    for (facts, history) in items {
+        if let Verdict::Due { expires_at } = decide(facts, history, now, settings) {
+            due.push(DueEntry {
+                ticket_id: facts.id,
+                category: effective_category(facts),
+                expires_at,
+            });
+        }
+    }
+    due.sort_by_key(|entry| (entry.expires_at, entry.ticket_id));
+    let total_due = due.len();
+    let truncated = total_due > MAX_DUE_ROWS;
+    due.truncate(MAX_DUE_ROWS);
+    let mut counts = CategoryCounts::default();
+    for entry in &due {
+        counts.add(entry.category);
+    }
+    DueList {
+        mode: settings.mode,
+        entries: due,
+        counts,
+        total_due,
+        truncated,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -862,9 +1049,8 @@ mod tests {
                 _ => None,
             };
             for good in [min, max] {
-                let owned = vec![(key, good.to_string())];
-                let mut pairs: Vec<(&str, &str)> =
-                    owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                let value = good.to_string();
+                let mut pairs: Vec<(&str, &str)> = vec![(key, value.as_str())];
                 if let Some((k, v)) = companion {
                     pairs.push((k, v));
                 }
@@ -873,9 +1059,8 @@ mod tests {
                 let _ = s;
             }
             for bad in [min - 1, max + 1] {
-                let owned = vec![(key, bad.to_string())];
-                let mut pairs: Vec<(&str, &str)> =
-                    owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                let value = bad.to_string();
+                let mut pairs: Vec<(&str, &str)> = vec![(key, value.as_str())];
                 if let Some((k, v)) = companion {
                     pairs.push((k, v));
                 }
@@ -1325,6 +1510,18 @@ mod tests {
                 code: BlockedCode::HistoryMissing
             }
         );
+        // The sanction anchor alone is not enough: without it the moderation clock
+        // cannot start, even though the last event is known.
+        let h = MemberHistory {
+            last_event_at: Some(T0),
+            ..history()
+        };
+        assert_eq!(
+            decide(&moderation, &h, T0, &settings()),
+            Verdict::Blocked {
+                code: BlockedCode::HistoryMissing
+            }
+        );
         let ban = facts(Category::BanLinked);
         assert_eq!(
             decide(&ban, &history(), T0, &settings()),
@@ -1609,23 +1806,23 @@ mod tests {
                 member: lcg(&mut seed),
                 category,
                 closed_at,
-                legal_hold: lcg(&mut seed) % 10 == 0,
-                became_ban_case: lcg(&mut seed) % 4 == 0,
-                became_moderation_case: lcg(&mut seed) % 4 == 0,
+                legal_hold: lcg(&mut seed).is_multiple_of(10),
+                became_ban_case: lcg(&mut seed).is_multiple_of(4),
+                became_moderation_case: lcg(&mut seed).is_multiple_of(4),
             };
             let history = MemberHistory {
-                last_sanction_at: if lcg(&mut seed) % 8 == 0 {
+                last_sanction_at: if lcg(&mut seed).is_multiple_of(8) {
                     None
                 } else {
                     Some(closed_at + jitter(&mut seed, 2_000_000_000) - 1_000_000_000)
                 },
-                last_event_at: if lcg(&mut seed) % 8 == 0 {
+                last_event_at: if lcg(&mut seed).is_multiple_of(8) {
                     None
                 } else {
                     Some(closed_at + jitter(&mut seed, 2_000_000_000) - 1_000_000_000)
                 },
-                ban_active: lcg(&mut seed) % 3 == 0,
-                ban_lifted_at: if lcg(&mut seed) % 3 == 0 {
+                ban_active: lcg(&mut seed).is_multiple_of(3),
+                ban_lifted_at: if lcg(&mut seed).is_multiple_of(3) {
                     None
                 } else {
                     Some(closed_at + jitter(&mut seed, 2_000_000_000) - 1_000_000_000)
