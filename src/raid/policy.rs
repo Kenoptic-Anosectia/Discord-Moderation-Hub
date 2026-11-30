@@ -625,7 +625,20 @@ impl UserState {
         self.observations.insert(position, (at, hash));
         if self.observations.len() > cap {
             let excess = self.observations.len() - cap;
-            self.observations.drain(0..excess);
+            let dropped: Vec<u64> = self
+                .observations
+                .drain(0..excess)
+                .map(|(_, hash)| hash)
+                .collect();
+            // A run whose last message was just dropped is gone, exactly as the prune
+            // sees it, so its report goes too. Only the dropped hashes are checked, so
+            // the list holds at most one entry per remembered message and the work per
+            // event stays bounded by the cap.
+            for hash in dropped {
+                if !self.observations.iter().any(|(_, seen)| *seen == hash) {
+                    self.reported.retain(|(reported, _)| *reported != hash);
+                }
+            }
         }
     }
 
