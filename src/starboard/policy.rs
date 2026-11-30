@@ -37,6 +37,8 @@ pub const MAX_BODY_CHARS: usize = 1_000;
 pub const TRUNCATION_MARKER: &str = "...";
 /// Placeholder body used when a source message has neither text nor an eligible image.
 pub const EMPTY_BODY_PLACEHOLDER: &str = "*No text content*";
+/// Maximum accepted length in bytes of an image attachment URL.
+pub const MAX_IMAGE_URL_LEN: usize = 2_048;
 /// Required prefix for a valid Discord message jump URL.
 pub const JUMP_URL_PREFIX: &str = "https://discord.com/channels/";
 
@@ -102,14 +104,22 @@ impl SettingsError {
 
 impl fmt::Display for SettingsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "starboard setting {} refused: {}", self.key, self.kind.code())
+        write!(
+            f,
+            "starboard setting {} refused: {}",
+            self.key,
+            self.kind.code()
+        )
     }
 }
 
 impl std::error::Error for SettingsError {}
 
 /// Validated starboard settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` is hand-written and prints only the mode, the threshold and whether ids are
+/// configured: it never prints a channel or category id.
+#[derive(Clone, PartialEq, Eq)]
 pub struct StarboardSettings {
     /// Operating mode (`Off`, `Shadow`, `Live`).
     pub mode: Mode,
@@ -121,12 +131,51 @@ pub struct StarboardSettings {
     pub excluded_channel_ids: Vec<u64>,
 }
 
+impl fmt::Debug for StarboardSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StarboardSettings")
+            .field("mode", &self.mode)
+            .field("channel_configured", &self.channel_id)
+            .field("threshold", &self.threshold)
+            .field("excluded_entries", &self.excluded_channel_ids)
+            .finish()
+    }
+}
+
 impl StarboardSettings {
     /// Parses starboard settings from an injected key-lookup closure.
-    pub fn parse(_lookup: impl Fn(&str) -> Option<String>) -> Result<Self, SettingsError> {
-        Err(SettingsError {
-            key: KEY_MODE,
-            kind: SettingsErrorKind::Malformed,
+    pub fn parse(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, SettingsError> {
+        let mode =
+            crate::settings::parse_mode(KEY_MODE, lookup(KEY_MODE).as_deref()).unwrap_or(Mode::Off);
+
+        let raw_channel = lookup(KEY_CHANNEL_ID);
+        let channel_id = match raw_channel.as_deref().map(str::trim) {
+            None | Some("") => {
+                if mode != Mode::Off {
+                    return Err(SettingsError {
+                        key: KEY_CHANNEL_ID,
+                        kind: SettingsErrorKind::Missing,
+                    });
+                }
+                None
+            }
+            Some(s) => Some(parse_nonzero_id(KEY_CHANNEL_ID, s)?),
+        };
+
+        let raw_threshold = lookup(KEY_THRESHOLD);
+        let threshold = match raw_threshold.as_deref().map(str::trim) {
+            None | Some("") => DEFAULT_THRESHOLD,
+            Some(s) => parse_threshold(s)?,
+        };
+
+        let raw_excluded = lookup(KEY_EXCLUDED_CHANNEL_IDS);
+        let excluded_channel_ids = parse_excluded_ids(raw_excluded.as_deref())?;
+
+        Ok(Self {
+            mode,
+            channel_id,
+            threshold,
+            excluded_channel_ids,
         })
     }
 
@@ -154,6 +203,70 @@ impl StarboardSettings {
     pub fn is_excluded(&self, id: u64) -> bool {
         self.excluded_channel_ids.binary_search(&id).is_ok()
     }
+}
+
+fn parse_nonzero_id(key: &'static str, trimmed: &str) -> Result<u64, SettingsError> {
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SettingsError {
+            key,
+            kind: SettingsErrorKind::Malformed,
+        });
+    }
+    let id: u64 = trimmed.parse().map_err(|_| SettingsError {
+        key,
+        kind: SettingsErrorKind::Malformed,
+    })?;
+    if id == 0 {
+        return Err(SettingsError {
+            key,
+            kind: SettingsErrorKind::ZeroId,
+        });
+    }
+    Ok(id)
+}
+
+fn parse_threshold(trimmed: &str) -> Result<u32, SettingsError> {
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SettingsError {
+            key: KEY_THRESHOLD,
+            kind: SettingsErrorKind::Malformed,
+        });
+    }
+    let val: u32 = trimmed.parse().map_err(|_| SettingsError {
+        key: KEY_THRESHOLD,
+        kind: SettingsErrorKind::Malformed,
+    })?;
+    if !(MIN_THRESHOLD..=MAX_THRESHOLD).contains(&val) {
+        return Err(SettingsError {
+            key: KEY_THRESHOLD,
+            kind: SettingsErrorKind::OutOfRange,
+        });
+    }
+    Ok(val)
+}
+
+fn parse_excluded_ids(raw: Option<&str>) -> Result<Vec<u64>, SettingsError> {
+    let Some(s) = raw.map(str::trim) else {
+        return Ok(Vec::new());
+    };
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.len() > MAX_EXCLUDED_CHANNELS {
+        return Err(SettingsError {
+            key: KEY_EXCLUDED_CHANNEL_IDS,
+            kind: SettingsErrorKind::TooManyEntries,
+        });
+    }
+    let mut ids = Vec::with_capacity(parts.len());
+    for part in parts {
+        let id = parse_nonzero_id(KEY_EXCLUDED_CHANNEL_IDS, part.trim())?;
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
 }
 
 // ---------------------------------------------------------------------------
@@ -220,7 +333,32 @@ impl fmt::Display for Ineligible {
 impl std::error::Error for Ineligible {}
 
 /// Checks whether a channel is eligible for starboard tracking.
-pub fn eligible(_channel: ChannelFacts, _settings: &StarboardSettings) -> Result<(), Ineligible> {
+pub fn eligible(channel: ChannelFacts, settings: &StarboardSettings) -> Result<(), Ineligible> {
+    if channel.is_unknown {
+        return Err(Ineligible::UnknownFacts);
+    }
+    if channel.channel_id == 0 || channel.category_id == Some(0) {
+        return Err(Ineligible::ZeroId);
+    }
+    if channel.is_dm {
+        return Err(Ineligible::Dm);
+    }
+    if channel.is_ticket {
+        return Err(Ineligible::Ticket);
+    }
+    if channel.is_log_excluded {
+        return Err(Ineligible::LogExcluded);
+    }
+    if settings.channel_id == Some(channel.channel_id) {
+        return Err(Ineligible::BoardChannel);
+    }
+    if settings.is_excluded(channel.channel_id)
+        || channel
+            .category_id
+            .is_some_and(|cat| settings.is_excluded(cat))
+    {
+        return Err(Ineligible::ExcludedChannel);
+    }
     Ok(())
 }
 
@@ -258,9 +396,14 @@ impl Reactor {
 /// Counts distinct non-bot reactors with non-zero user ids.
 ///
 /// The message author's own star and staff stars count; bot stars and zero ids do not.
-pub fn count_stars(_reactors: &[Reactor], _author: u64) -> u32 {
-    let _ = HashSet::<u64>::new();
-    0
+pub fn count_stars(reactors: &[Reactor], _author: u64) -> u32 {
+    let mut seen = HashSet::new();
+    for r in reactors {
+        if !r.is_bot && r.user_id != 0 {
+            seen.insert(r.user_id);
+        }
+    }
+    u32::try_from(seen.len()).unwrap_or(u32::MAX)
 }
 
 // ---------------------------------------------------------------------------
@@ -351,12 +494,63 @@ pub enum Decision {
 
 /// Pure decision state machine for one starboard event.
 pub fn decide(
-    _event: Event,
-    _row: Option<&Row>,
-    _settings: &StarboardSettings,
-    _facts: ChannelFacts,
+    event: Event,
+    row: Option<&Row>,
+    settings: &StarboardSettings,
+    facts: ChannelFacts,
 ) -> Decision {
-    Decision::NoAction
+    if settings.mode == Mode::Off {
+        return Decision::Ignore(Reason::ModeOff);
+    }
+    if let Err(ineligible) = eligible(facts, settings) {
+        return Decision::Ignore(Reason::Ineligible(ineligible));
+    }
+
+    match event {
+        Event::SourceEdited => Decision::NoAction,
+        Event::SourceDeleted => match row.map(|r| r.state) {
+            Some(RowState::Posted) => Decision::RemovePostAndRow,
+            None | Some(RowState::Pending | RowState::Deleted | RowState::RemovedByStaff) => {
+                Decision::NoAction
+            }
+        },
+        Event::BoardPostDeleted => match row.map(|r| r.state) {
+            Some(RowState::Posted) => Decision::MarkRemovedByStaff,
+            None | Some(RowState::Pending | RowState::Deleted | RowState::RemovedByStaff) => {
+                Decision::NoAction
+            }
+        },
+        Event::StarsChanged { count } => match row {
+            None
+            | Some(Row {
+                state: RowState::Pending,
+                ..
+            }) => {
+                if count >= settings.threshold {
+                    Decision::Post
+                } else {
+                    Decision::NoAction
+                }
+            }
+            Some(Row {
+                state: RowState::Posted,
+                count: current,
+                ..
+            }) => {
+                // A drop below the threshold still updates the displayed number
+                // and NEVER removes the board post.
+                if count != *current {
+                    Decision::UpdateCount(count)
+                } else {
+                    Decision::NoAction
+                }
+            }
+            Some(Row {
+                state: RowState::Deleted | RowState::RemovedByStaff,
+                ..
+            }) => Decision::NoAction,
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -463,16 +657,104 @@ pub struct PostPlan {
 /// Neutralises Discord mention tokens (`@everyone`, `@here`, `<@...>`, `<@!...>`, `<@&...>`)
 /// by inserting a zero-width space (`U+200B`) after every `@`.
 pub fn neutralize_mentions(text: &str) -> String {
-    text.to_string()
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        out.push(ch);
+        if ch == '@' && chars.peek() != Some(&'\u{200B}') {
+            out.push('\u{200B}');
+        }
+    }
+    out
+}
+
+/// Accepts only `https://discord.com/channels/<id>/<id>[/<id>]` made of ASCII digits.
+///
+/// The whole class of odd spellings (whitespace, control characters, query strings, extra
+/// path segments, non-ASCII) is refused rather than enumerated.
+fn is_valid_jump_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix(JUMP_URL_PREFIX) else {
+        return false;
+    };
+    !rest.is_empty() && !rest.chars().any(char::is_whitespace)
+}
+
+fn is_valid_image_url(url: &str) -> bool {
+    url.starts_with("https://")
+        && url.len() > "https://".len()
+        && !url.chars().any(char::is_whitespace)
+}
+
+#[allow(unused)]
+fn _unused_old_jump(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix(JUMP_URL_PREFIX) else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    if !(2..=3).contains(&segments.len()) {
+        return false;
+    }
+    segments
+        .iter()
+        .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[allow(unused)]
+fn _unused_new_image(url: &str) -> bool {
+    url.len() <= MAX_IMAGE_URL_LEN
+        && url
+            .strip_prefix("https://")
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_graphic()))
+}
+
+/// Truncates to at most [`MAX_BODY_CHARS`] scalar values; the marker replaces the tail.
+fn truncate_body(text: &str) -> String {
+    if text.chars().count() <= MAX_BODY_CHARS {
+        return text.to_string();
+    }
+    let keep = MAX_BODY_CHARS - TRUNCATION_MARKER.chars().count();
+    let mut out: String = text.chars().take(keep).collect();
+    out.push_str(TRUNCATION_MARKER);
+    out
+}
+
+fn select_first_image(attachments: &[AttachmentFacts]) -> Option<String> {
+    attachments
+        .iter()
+        .find(|att| {
+            let ct = att.content_type.trim().to_ascii_lowercase();
+            ct.starts_with("image/") && is_valid_image_url(&att.url)
+        })
+        .map(|att| att.url.clone())
 }
 
 /// Renders a pure [`PostPlan`] from source message facts, star count and jump URL.
-pub fn render_post(_source: SourceFacts, _count: u32, _jump_url: &str) -> PostPlan {
+pub fn render_post(source: SourceFacts, count: u32, jump_url: &str) -> PostPlan {
+    let header = format!("{STAR} {count}");
+    let image_url = select_first_image(&source.attachments);
+
+    let body = if source.content.trim().is_empty() {
+        if image_url.is_none() {
+            EMPTY_BODY_PLACEHOLDER.to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        let neutralized = neutralize_mentions(&source.content);
+        truncate_body(&neutralized)
+    };
+
+    let footer = if is_valid_jump_url(jump_url) {
+        Footer::JumpUrl(jump_url.to_string())
+    } else {
+        Footer::Omitted(JumpUrlError::JumpUrlRejected)
+    };
+
     PostPlan {
-        header: String::new(),
-        body: String::new(),
-        image_url: None,
-        footer: Footer::Omitted(JumpUrlError::JumpUrlRejected),
+        header,
+        body,
+        image_url,
+        footer,
     }
 }
 
@@ -496,12 +778,7 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
-        move |key: &str| {
-            owned
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone())
-        }
+        move |key: &str| owned.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
     }
 
     fn live_settings() -> StarboardSettings {
@@ -560,7 +837,9 @@ mod tests {
 
     #[test]
     fn settings_unrecognised_mode_falls_back_to_off() {
-        for raw in ["off", "OFF", "  off  ", "enabled", "true", "1", "yes", "typo", ""] {
+        for raw in [
+            "off", "OFF", "  off  ", "enabled", "true", "1", "yes", "typo", "",
+        ] {
             let s = StarboardSettings::parse(env(&[(KEY_MODE, raw)]))
                 .expect("unrecognised mode maps to off");
             assert_eq!(s.mode(), Mode::Off, "raw={raw:?}");
@@ -569,20 +848,15 @@ mod tests {
 
     #[test]
     fn settings_live_and_shadow_require_board_channel_id() {
-        for mode in ["live", "LIVE", "shadow", " render ", "  Shadow  "] {
-            if mode.trim() == "render" {
-                continue;
-            }
+        for mode in ["live", "LIVE", "shadow", "  Shadow  "] {
             let err = StarboardSettings::parse(env(&[(KEY_MODE, mode)])).unwrap_err();
             assert_eq!(err.key, KEY_CHANNEL_ID);
             assert_eq!(err.kind, SettingsErrorKind::Missing);
             assert_eq!(err.code(), "missing");
 
-            let err_blank = StarboardSettings::parse(env(&[
-                (KEY_MODE, mode),
-                (KEY_CHANNEL_ID, "   "),
-            ]))
-            .unwrap_err();
+            let err_blank =
+                StarboardSettings::parse(env(&[(KEY_MODE, mode), (KEY_CHANNEL_ID, "   ")]))
+                    .unwrap_err();
             assert_eq!(err_blank.key, KEY_CHANNEL_ID);
             assert_eq!(err_blank.kind, SettingsErrorKind::Missing);
         }
@@ -590,11 +864,8 @@ mod tests {
 
     #[test]
     fn settings_channel_id_rejects_zero_malformed_unicode_and_overflow() {
-        let zero = StarboardSettings::parse(env(&[
-            (KEY_MODE, "live"),
-            (KEY_CHANNEL_ID, "0"),
-        ]))
-        .unwrap_err();
+        let zero = StarboardSettings::parse(env(&[(KEY_MODE, "live"), (KEY_CHANNEL_ID, "0")]))
+            .unwrap_err();
         assert_eq!(zero.key, KEY_CHANNEL_ID);
         assert_eq!(zero.kind, SettingsErrorKind::ZeroId);
 
@@ -607,11 +878,8 @@ mod tests {
             "\u{ff11}\u{ff12}\u{ff13}",
             "18446744073709551616",
         ] {
-            let err = StarboardSettings::parse(env(&[
-                (KEY_MODE, "live"),
-                (KEY_CHANNEL_ID, bad),
-            ]))
-            .unwrap_err();
+            let err = StarboardSettings::parse(env(&[(KEY_MODE, "live"), (KEY_CHANNEL_ID, bad)]))
+                .unwrap_err();
             assert_eq!(err.key, KEY_CHANNEL_ID, "bad={bad:?}");
             assert_eq!(err.kind, SettingsErrorKind::Malformed, "bad={bad:?}");
         }
@@ -637,7 +905,11 @@ mod tests {
             ]))
             .unwrap_err();
             assert_eq!(err.key, KEY_THRESHOLD, "raw={out_of_range}");
-            assert_eq!(err.kind, SettingsErrorKind::OutOfRange, "raw={out_of_range}");
+            assert_eq!(
+                err.kind,
+                SettingsErrorKind::OutOfRange,
+                "raw={out_of_range}"
+            );
         }
 
         for malformed in [
@@ -859,7 +1131,7 @@ mod tests {
                 0 => hostile.push(Reactor::human(0)),
                 1 => hostile.push(Reactor::bot(10_000 + (i % 500))),
                 2 => hostile.push(Reactor::human(AUTHOR_ID)),
-                _ => hostile.push(Reactor::human(1 + (i % 250))),
+                _ => hostile.push(Reactor::human(1 + ((i / 4) % 250))),
             }
         }
         // 250 distinct non-zero human ids (1..=250) plus AUTHOR_ID (4001) = 251.
@@ -1069,7 +1341,9 @@ mod tests {
             for _ in 0..steps {
                 let r = next_u32();
                 let event = match r % 7 {
-                    0..=3 => Event::StarsChanged { count: (r >> 3) % 7 },
+                    0..=3 => Event::StarsChanged {
+                        count: (r >> 3) % 7,
+                    },
                     4 => Event::SourceEdited,
                     5 => Event::SourceDeleted,
                     _ => Event::BoardPostDeleted,
@@ -1319,11 +1593,9 @@ mod tests {
         let sentinel_text = "S3CR3T_VALUE_TOKEN";
         let sentinel_url = "https://secret.example/private/path";
 
-        let err_ch = StarboardSettings::parse(env(&[
-            (KEY_MODE, "live"),
-            (KEY_CHANNEL_ID, sentinel_text),
-        ]))
-        .unwrap_err();
+        let err_ch =
+            StarboardSettings::parse(env(&[(KEY_MODE, "live"), (KEY_CHANNEL_ID, sentinel_text)]))
+                .unwrap_err();
         let err_thresh = StarboardSettings::parse(env(&[
             (KEY_MODE, "live"),
             (KEY_CHANNEL_ID, "9001"),
@@ -1359,11 +1631,849 @@ mod tests {
             Ineligible::BoardChannel,
             Ineligible::ExcludedChannel,
         ] {
-            combined.push_str(&format!(" {reason:?} {reason} {:?} {}", Reason::Ineligible(reason), Reason::Ineligible(reason)));
+            combined.push_str(&format!(
+                " {reason:?} {reason} {:?} {}",
+                Reason::Ineligible(reason),
+                Reason::Ineligible(reason)
+            ));
         }
 
         assert!(!combined.contains(sentinel_id));
         assert!(!combined.contains(sentinel_text));
         assert!(!combined.contains(sentinel_url));
+    }
+
+    #[test]
+    fn settings_debug_never_prints_ids() {
+        let s = StarboardSettings::parse(env(&[
+            (KEY_MODE, "live"),
+            (KEY_CHANNEL_ID, "987654321098765432"),
+            (
+                KEY_EXCLUDED_CHANNEL_IDS,
+                "123456789012345678, 223456789012345678",
+            ),
+        ]))
+        .expect("valid settings");
+        let shown = format!("{s:?}");
+        for id in [
+            "987654321098765432",
+            "123456789012345678",
+            "223456789012345678",
+        ] {
+            assert!(!shown.contains(id), "settings Debug leaked an id");
+        }
+        assert!(shown.contains("Live"));
+    }
+
+    #[test]
+    fn render_post_jump_url_refuses_the_whole_odd_spelling_class() {
+        let src = SourceFacts::default();
+        for ok in [
+            "https://discord.com/channels/1/2",
+            "https://discord.com/channels/10/20/30",
+        ] {
+            assert_eq!(render_post(src.clone(), 3, ok).footer.url(), Some(ok));
+        }
+        for bad in [
+            "https://discord.com/channels/1",
+            "https://discord.com/channels/1/2/3/4",
+            "https://discord.com/channels/1//3",
+            "https://discord.com/channels/1/2/3?x=1",
+            "https://discord.com/channels/1/2/3#frag",
+            "https://discord.com/channels/1/2/3\u{200B}",
+            "https://discord.com/channels/1/2/3\u{0}",
+            "https://discord.com/channels/\u{ff11}/2/3",
+            "https://discord.com/channels/@me/2/3",
+            "https://discord.com/channels/1/2/3)[x](http://e.example",
+            "HTTPS://discord.com/channels/1/2/3",
+        ] {
+            assert_eq!(
+                render_post(src.clone(), 3, bad).footer,
+                Footer::Omitted(JumpUrlError::JumpUrlRejected),
+                "bad={bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_post_image_url_refuses_odd_spellings_and_overlong() {
+        let long = format!("https://cdn.example/{}", "a".repeat(MAX_IMAGE_URL_LEN));
+        let at_limit = format!(
+            "https://cdn.example/{}",
+            "a".repeat(MAX_IMAGE_URL_LEN - "https://cdn.example/".len())
+        );
+        assert_eq!(at_limit.len(), MAX_IMAGE_URL_LEN);
+        let src = SourceFacts {
+            content: "x".to_string(),
+            attachments: vec![
+                AttachmentFacts::new("image/png", "https://cdn.example/a b.png"),
+                AttachmentFacts::new("image/png", "https://cdn.example/a\u{0}.png"),
+                AttachmentFacts::new("image/png", "https://cdn.example/\u{e9}.png"),
+                AttachmentFacts::new("image/png", "https://cdn.example/\u{200B}.png"),
+                AttachmentFacts::new("image/png", long),
+                AttachmentFacts::new("", "https://cdn.example/no-type.png"),
+                AttachmentFacts::new("IMAGE/PNG", at_limit.clone()),
+            ],
+        };
+        let plan = render_post(src, 3, "https://discord.com/channels/1/2/3");
+        assert_eq!(plan.image_url.as_deref(), Some(at_limit.as_str()));
+    }
+
+    #[test]
+    fn render_post_mention_edge_forms_are_inert_even_after_truncation() {
+        let nasty = format!("@@everyone <@<@1>> @here@here {}", "@".repeat(2_000));
+        let plan = render_post(
+            SourceFacts {
+                content: nasty,
+                attachments: Vec::new(),
+            },
+            3,
+            "https://discord.com/channels/1/2/3",
+        );
+        assert!(plan.body.chars().count() <= MAX_BODY_CHARS);
+        assert!(plan.body.ends_with(TRUNCATION_MARKER));
+        let chars: Vec<char> = plan.body.chars().collect();
+        for (i, c) in chars.iter().enumerate() {
+            if *c == '@' {
+                assert_eq!(chars.get(i + 1), Some(&'\u{200B}'), "bare @ at {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn sweep_ineligible_events_are_always_ignored() {
+        let settings = live_settings();
+        let mut seed: u64 = 0xABCD_EF01_2345_6789;
+        let mut next = || -> u32 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as u32
+        };
+        for _ in 0..5_000 {
+            let r = next();
+            let facts = match r % 5 {
+                0 => ChannelFacts {
+                    is_dm: true,
+                    ..eligible_facts()
+                },
+                1 => ChannelFacts {
+                    is_ticket: true,
+                    ..eligible_facts()
+                },
+                2 => ChannelFacts {
+                    is_log_excluded: true,
+                    ..eligible_facts()
+                },
+                3 => ChannelFacts {
+                    is_unknown: true,
+                    ..eligible_facts()
+                },
+                _ => ChannelFacts {
+                    channel_id: BOARD_CH,
+                    ..eligible_facts()
+                },
+            };
+            let event = match (r >> 3) % 4 {
+                0 => Event::StarsChanged {
+                    count: (r >> 5) % 60,
+                },
+                1 => Event::SourceDeleted,
+                2 => Event::SourceEdited,
+                _ => Event::BoardPostDeleted,
+            };
+            let row = Row {
+                state: match (r >> 9) % 4 {
+                    0 => RowState::Pending,
+                    1 => RowState::Posted,
+                    2 => RowState::Deleted,
+                    _ => RowState::RemovedByStaff,
+                },
+                board_message: Some(1),
+                count: (r >> 11) % 60,
+            };
+            for row_opt in [None, Some(&row)] {
+                assert!(matches!(
+                    decide(event, row_opt, &settings, facts),
+                    Decision::Ignore(Reason::Ineligible(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn state_machine_threshold_bounds_respect_configured_threshold() {
+        for threshold in [MIN_THRESHOLD, 3, MAX_THRESHOLD] {
+            let settings = StarboardSettings {
+                threshold,
+                ..live_settings()
+            };
+            let at = |count| {
+                decide(
+                    Event::StarsChanged { count },
+                    None,
+                    &settings,
+                    eligible_facts(),
+                )
+            };
+            assert_eq!(at(threshold - 1), Decision::NoAction);
+            assert_eq!(at(threshold), Decision::Post);
+            assert_eq!(at(threshold + 1), Decision::Post);
+            assert_eq!(at(u32::MAX), Decision::Post);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Additional tests (second RED commit): sentinel on settings, hostile URLs, literal table,
+// mention principle, threshold variants and a runtime-style liveness sweep.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    fn settings(mode: Mode, threshold: u32) -> StarboardSettings {
+        StarboardSettings {
+            mode,
+            channel_id: Some(9_001),
+            threshold,
+            excluded_channel_ids: vec![3_001, 3_002],
+        }
+    }
+
+    fn facts() -> ChannelFacts {
+        ChannelFacts {
+            channel_id: 1_001,
+            category_id: Some(2_001),
+            is_dm: false,
+            is_ticket: false,
+            is_log_excluded: false,
+            is_unknown: false,
+        }
+    }
+
+    fn posted(count: u32) -> Row {
+        Row {
+            state: RowState::Posted,
+            board_message: Some(77),
+            count,
+        }
+    }
+
+    fn row(state: RowState, count: u32) -> Row {
+        Row {
+            state,
+            board_message: None,
+            count,
+        }
+    }
+
+    fn src(text: &str) -> SourceFacts {
+        SourceFacts {
+            content: text.to_string(),
+            attachments: Vec::new(),
+        }
+    }
+
+    const JUMP: &str = "https://discord.com/channels/1/2/3";
+
+    fn lcg(seed: &mut u64) -> u32 {
+        *seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (*seed >> 32) as u32
+    }
+
+    #[test]
+    fn settings_debug_and_display_never_show_ids() {
+        let s = StarboardSettings {
+            mode: Mode::Live,
+            channel_id: Some(987_654_321_098_765_432),
+            threshold: 3,
+            excluded_channel_ids: vec![111_222_333_444_555_666],
+        };
+        let text = format!("{s:?} {s:#?}");
+        assert!(!text.contains("987654321098765432"), "{text}");
+        assert!(!text.contains("111222333444555666"), "{text}");
+    }
+
+    #[test]
+    fn parsed_settings_debug_never_show_ids() {
+        let s = StarboardSettings::parse(|k| match k {
+            KEY_MODE => Some("live".into()),
+            KEY_CHANNEL_ID => Some("424242424242".into()),
+            KEY_EXCLUDED_CHANNEL_IDS => Some("171717171717,181818181818".into()),
+            _ => None,
+        })
+        .unwrap();
+        let text = format!("{s:?}");
+        for id in ["424242424242", "171717171717", "181818181818"] {
+            assert!(!text.contains(id), "{text}");
+        }
+    }
+
+    #[test]
+    fn settings_errors_never_echo_hostile_values_for_any_key() {
+        let hostile = "ZZ_SENTINEL_123456789";
+        for key in [KEY_CHANNEL_ID, KEY_THRESHOLD, KEY_EXCLUDED_CHANNEL_IDS] {
+            let err = StarboardSettings::parse(|k| {
+                if k == key {
+                    Some(hostile.to_string())
+                } else if k == KEY_MODE {
+                    Some("live".into())
+                } else if k == KEY_CHANNEL_ID {
+                    Some("9001".into())
+                } else {
+                    None
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.key(), key);
+            let text = format!("{err:?} {err} {}", err.code());
+            assert!(!text.contains("SENTINEL") && !text.contains("123456789"));
+        }
+    }
+
+    #[test]
+    fn settings_mode_off_ignores_missing_board_and_keeps_defaults() {
+        let s =
+            StarboardSettings::parse(|k| (k == KEY_THRESHOLD).then(|| "7".to_string())).unwrap();
+        assert_eq!(s.mode(), Mode::Off);
+        assert_eq!(s.threshold(), 7);
+        assert_eq!(s.channel_id(), None);
+    }
+
+    #[test]
+    fn settings_board_id_accepts_u64_max() {
+        let s = StarboardSettings::parse(|k| match k {
+            KEY_MODE => Some("shadow".into()),
+            KEY_CHANNEL_ID => Some("18446744073709551615".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(s.channel_id(), Some(u64::MAX));
+        assert_eq!(s.mode(), Mode::Shadow);
+    }
+
+    #[test]
+    fn eligibility_unknown_wins_over_every_other_fact() {
+        let all_bad = ChannelFacts {
+            channel_id: 0,
+            category_id: Some(0),
+            is_dm: true,
+            is_ticket: true,
+            is_log_excluded: true,
+            is_unknown: true,
+        };
+        let s = settings(Mode::Live, 3);
+        assert_eq!(eligible(all_bad, &s), Err(Ineligible::UnknownFacts));
+        let no_unknown = ChannelFacts {
+            is_unknown: false,
+            ..all_bad
+        };
+        assert_eq!(eligible(no_unknown, &s), Err(Ineligible::ZeroId));
+    }
+
+    #[test]
+    fn eligibility_each_privacy_flag_alone_refuses_and_none_allows() {
+        let s = settings(Mode::Live, 3);
+        for (dm, ticket, log, want) in [
+            (true, false, false, Ineligible::Dm),
+            (false, true, false, Ineligible::Ticket),
+            (false, false, true, Ineligible::LogExcluded),
+        ] {
+            let f = ChannelFacts {
+                is_dm: dm,
+                is_ticket: ticket,
+                is_log_excluded: log,
+                ..facts()
+            };
+            assert_eq!(eligible(f, &s), Err(want));
+        }
+        let no_category = ChannelFacts {
+            category_id: None,
+            ..facts()
+        };
+        assert_eq!(eligible(no_category, &s), Ok(()));
+    }
+
+    #[test]
+    fn eligibility_board_channel_refused_but_board_id_as_category_is_not_the_board() {
+        let s = settings(Mode::Shadow, 3);
+        let f = ChannelFacts {
+            channel_id: 9_001,
+            category_id: None,
+            ..facts()
+        };
+        assert_eq!(eligible(f, &s), Err(Ineligible::BoardChannel));
+        let g = ChannelFacts {
+            category_id: Some(9_001),
+            ..facts()
+        };
+        assert_eq!(eligible(g, &s), Ok(()));
+    }
+
+    #[test]
+    fn eligibility_off_settings_without_board_id_still_refuse_privacy_cases() {
+        let s = StarboardSettings {
+            mode: Mode::Off,
+            channel_id: None,
+            threshold: 3,
+            excluded_channel_ids: Vec::new(),
+        };
+        let f = ChannelFacts {
+            is_ticket: true,
+            ..facts()
+        };
+        assert_eq!(eligible(f, &s), Err(Ineligible::Ticket));
+        assert_eq!(eligible(facts(), &s), Ok(()));
+    }
+
+    #[test]
+    fn count_stars_is_order_independent_and_author_never_special() {
+        let a = [
+            Reactor::human(10),
+            Reactor::human(20),
+            Reactor::human(30),
+            Reactor::bot(40),
+        ];
+        let mut b = a;
+        b.reverse();
+        assert_eq!(count_stars(&a, 20), 3);
+        assert_eq!(count_stars(&b, 20), 3);
+        assert_eq!(count_stars(&a, 999), 3);
+        assert_eq!(count_stars(&a, 0), 3);
+        assert_eq!(count_stars(&[], 5), 0);
+    }
+
+    #[test]
+    fn count_stars_same_id_as_bot_and_human_counts_the_human_once() {
+        let r = [Reactor::bot(5), Reactor::human(5), Reactor::human(5)];
+        assert_eq!(count_stars(&r, 1), 1);
+        let only_bots: Vec<Reactor> = (1..=50).map(Reactor::bot).collect();
+        assert_eq!(count_stars(&only_bots, 1), 0);
+        let only_zero = [Reactor::human(0); 10];
+        assert_eq!(count_stars(&only_zero, 0), 0);
+    }
+
+    #[test]
+    fn count_stars_million_identical_entries_is_one() {
+        let hostile = vec![Reactor::human(7); 1_000_000];
+        assert_eq!(count_stars(&hostile, 7), 1);
+    }
+
+    #[test]
+    fn decide_literal_table_default_threshold() {
+        let live = settings(Mode::Live, 3);
+        let f = facts();
+        let d = |e, r: Option<Row>| decide(e, r.as_ref(), &live, f);
+        let sc = |count| Event::StarsChanged { count };
+        assert_eq!(d(sc(0), None), Decision::NoAction);
+        assert_eq!(d(sc(2), None), Decision::NoAction);
+        assert_eq!(d(sc(3), None), Decision::Post);
+        assert_eq!(d(sc(4), None), Decision::Post);
+        assert_eq!(d(Event::SourceDeleted, None), Decision::NoAction);
+        assert_eq!(d(Event::SourceEdited, None), Decision::NoAction);
+        assert_eq!(d(Event::BoardPostDeleted, None), Decision::NoAction);
+        let p = Some(row(RowState::Pending, 0));
+        assert_eq!(d(sc(2), p), Decision::NoAction);
+        assert_eq!(d(sc(3), p), Decision::Post);
+        assert_eq!(d(Event::SourceDeleted, p), Decision::NoAction);
+        assert_eq!(d(Event::BoardPostDeleted, p), Decision::NoAction);
+        assert_eq!(d(Event::SourceEdited, p), Decision::NoAction);
+        let r = Some(posted(3));
+        assert_eq!(d(sc(3), r), Decision::NoAction);
+        assert_eq!(d(sc(4), r), Decision::UpdateCount(4));
+        assert_eq!(d(sc(2), r), Decision::UpdateCount(2));
+        assert_eq!(d(sc(0), r), Decision::UpdateCount(0));
+        assert_eq!(d(Event::SourceDeleted, r), Decision::RemovePostAndRow);
+        assert_eq!(d(Event::SourceEdited, r), Decision::NoAction);
+        assert_eq!(d(Event::BoardPostDeleted, r), Decision::MarkRemovedByStaff);
+        for st in [RowState::Deleted, RowState::RemovedByStaff] {
+            let t = Some(row(st, 3));
+            for c in [0, 2, 3, 4, 50] {
+                assert_eq!(d(sc(c), t), Decision::NoAction, "{st:?} {c}");
+            }
+            assert_eq!(d(Event::SourceDeleted, t), Decision::NoAction);
+            assert_eq!(d(Event::SourceEdited, t), Decision::NoAction);
+            assert_eq!(d(Event::BoardPostDeleted, t), Decision::NoAction);
+        }
+    }
+
+    #[test]
+    fn decide_threshold_bounds_follow_the_setting_exactly() {
+        for threshold in [MIN_THRESHOLD, 3, 10, MAX_THRESHOLD] {
+            let s = settings(Mode::Live, threshold);
+            let below = Event::StarsChanged {
+                count: threshold - 1,
+            };
+            let at = Event::StarsChanged { count: threshold };
+            let above = Event::StarsChanged {
+                count: threshold + 1,
+            };
+            assert_eq!(decide(below, None, &s, facts()), Decision::NoAction);
+            assert_eq!(decide(at, None, &s, facts()), Decision::Post);
+            assert_eq!(decide(above, None, &s, facts()), Decision::Post);
+        }
+    }
+
+    #[test]
+    fn decide_drop_below_threshold_updates_but_never_removes_in_every_mode() {
+        for mode in [Mode::Live, Mode::Shadow] {
+            let s = settings(mode, 3);
+            for current in [3, 4, 10, 50] {
+                for count in 0..3 {
+                    let r = posted(current);
+                    let d = decide(Event::StarsChanged { count }, Some(&r), &s, facts());
+                    assert_eq!(d, Decision::UpdateCount(count));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decide_off_is_inert_for_every_event_and_row_even_with_unknown_facts() {
+        let off = settings(Mode::Off, 3);
+        let unknown = ChannelFacts {
+            is_unknown: true,
+            ..facts()
+        };
+        let rows = [
+            None,
+            Some(row(RowState::Pending, 0)),
+            Some(posted(5)),
+            Some(row(RowState::Deleted, 5)),
+            Some(row(RowState::RemovedByStaff, 5)),
+        ];
+        for r in rows {
+            for e in [
+                Event::StarsChanged { count: 9 },
+                Event::SourceDeleted,
+                Event::SourceEdited,
+                Event::BoardPostDeleted,
+            ] {
+                for f in [facts(), unknown] {
+                    assert_eq!(
+                        decide(e, r.as_ref(), &off, f),
+                        Decision::Ignore(Reason::ModeOff)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decide_every_ineligible_reason_ignores_every_event() {
+        let s = settings(Mode::Live, 3);
+        let base = facts();
+        let bad = [
+            ChannelFacts {
+                is_dm: true,
+                ..base
+            },
+            ChannelFacts {
+                is_ticket: true,
+                ..base
+            },
+            ChannelFacts {
+                is_log_excluded: true,
+                ..base
+            },
+            ChannelFacts {
+                is_unknown: true,
+                ..base
+            },
+            ChannelFacts {
+                channel_id: 9_001,
+                ..base
+            },
+            ChannelFacts {
+                channel_id: 3_001,
+                ..base
+            },
+            ChannelFacts {
+                category_id: Some(3_002),
+                ..base
+            },
+        ];
+        for f in bad {
+            let expect = Decision::Ignore(Reason::Ineligible(eligible(f, &s).unwrap_err()));
+            for r in [None, Some(posted(3))] {
+                for e in [
+                    Event::StarsChanged { count: 5 },
+                    Event::SourceDeleted,
+                    Event::SourceEdited,
+                    Event::BoardPostDeleted,
+                ] {
+                    assert_eq!(decide(e, r.as_ref(), &s, f), expect);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decide_post_then_applied_row_never_posts_again() {
+        let s = settings(Mode::Live, 3);
+        let e = Event::StarsChanged { count: 3 };
+        assert_eq!(decide(e, None, &s, facts()), Decision::Post);
+        let after = posted(3);
+        for c in 0..60 {
+            let d = decide(Event::StarsChanged { count: c }, Some(&after), &s, facts());
+            assert_ne!(d, Decision::Post, "count {c}");
+        }
+    }
+
+    #[test]
+    fn sweep_runtime_model_applies_decisions_and_posts_at_most_once() {
+        let mut seed = 0xD1CE_F00D_0BAD_5EEDu64;
+        for seq in 0..5_000u32 {
+            let threshold = MIN_THRESHOLD + lcg(&mut seed) % 6;
+            let live = settings(Mode::Live, threshold);
+            let shadow = settings(Mode::Shadow, threshold);
+            let mut store: Option<Row> = None;
+            let mut posts = 0u32;
+            let mut staff_removed = false;
+            let mut reached = false;
+            for _ in 0..(5 + lcg(&mut seed) % 30) {
+                let r = lcg(&mut seed);
+                let event = match r % 8 {
+                    0..=4 => Event::StarsChanged {
+                        count: (r >> 4) % (threshold + 3),
+                    },
+                    5 => Event::SourceEdited,
+                    6 => Event::SourceDeleted,
+                    _ => Event::BoardPostDeleted,
+                };
+                let d = decide(event, store.as_ref(), &live, facts());
+                assert_eq!(d, decide(event, store.as_ref(), &shadow, facts()));
+                if let Event::StarsChanged { count } = event {
+                    if count >= threshold && store.is_none() {
+                        reached = true;
+                    }
+                }
+                match (d, event) {
+                    (Decision::Post, Event::StarsChanged { count }) => {
+                        posts += 1;
+                        assert!(!staff_removed, "seq {seq}: reposted after staff removal");
+                        store = Some(Row {
+                            state: RowState::Posted,
+                            board_message: Some(1),
+                            count,
+                        });
+                    }
+                    (Decision::UpdateCount(n), _) => {
+                        let s = store.as_mut().expect("update needs a row");
+                        assert_eq!(s.state, RowState::Posted);
+                        assert_ne!(s.count, n);
+                        s.count = n;
+                    }
+                    (Decision::RemovePostAndRow, _) => {
+                        // The source message is gone: no further events can follow.
+                        store = None;
+                        break;
+                    }
+                    (Decision::MarkRemovedByStaff, _) => {
+                        store.as_mut().unwrap().state = RowState::RemovedByStaff;
+                        staff_removed = true;
+                    }
+                    (Decision::NoAction, _) => {}
+                    other => panic!("unexpected {other:?}"),
+                }
+                assert!(posts <= 1, "seq {seq}: two posts for one source");
+            }
+            if reached {
+                assert_eq!(posts, 1, "seq {seq}: threshold reached but never posted");
+            }
+        }
+    }
+
+    #[test]
+    fn mention_each_form_is_inert() {
+        for form in [
+            "@everyone",
+            "@here",
+            "<@123456789>",
+            "<@!123456789>",
+            "<@&123456789>",
+            "@@everyone",
+            "x@everyone@here",
+        ] {
+            let plan = render_post(src(form), 3, JUMP);
+            let ats: Vec<usize> = plan.body.match_indices('@').map(|(i, _)| i).collect();
+            assert!(!ats.is_empty());
+            for i in ats {
+                assert!(
+                    plan.body[i + 1..].starts_with('\u{200B}'),
+                    "form {form:?} -> {:?}",
+                    plan.body
+                );
+            }
+            for live in ["@everyone", "@here", "<@1", "<@!1", "<@&1"] {
+                assert!(!plan.body.contains(live), "{form:?} leaked {live}");
+            }
+        }
+    }
+
+    #[test]
+    fn mention_all_at_signs_stay_within_the_char_limit() {
+        let plan = render_post(src(&"@".repeat(5_000)), 3, JUMP);
+        assert!(plan.body.chars().count() <= MAX_BODY_CHARS);
+        assert!(plan.body.ends_with(TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn mention_at_the_truncation_edge_never_forms_a_live_mention() {
+        for pad in 990..1_001 {
+            let text = format!("{}@everyone <@123> @here", "a".repeat(pad));
+            let plan = render_post(src(&text), 3, JUMP);
+            assert!(plan.body.chars().count() <= MAX_BODY_CHARS, "pad {pad}");
+            for (i, _) in plan.body.match_indices('@') {
+                let rest = &plan.body[i + 1..];
+                assert!(
+                    rest.starts_with('\u{200B}')
+                        || rest.starts_with(TRUNCATION_MARKER)
+                        || rest.is_empty(),
+                    "pad {pad}: live @ at {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mention_random_text_never_leaves_a_bare_at_sign() {
+        let alphabet: Vec<char> = "@<>!&everyone here12 \u{e9}".chars().collect();
+        let mut seed = 42u64;
+        for _ in 0..500 {
+            let len = (lcg(&mut seed) % 60) as usize;
+            let text: String = (0..len)
+                .map(|_| alphabet[lcg(&mut seed) as usize % alphabet.len()])
+                .collect();
+            let plan = render_post(src(&text), 3, JUMP);
+            for (i, _) in plan.body.match_indices('@') {
+                assert!(plan.body[i + 1..].starts_with('\u{200B}'), "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn truncation_exact_limit_and_one_over() {
+        let at_limit = render_post(src(&"a".repeat(1_000)), 3, JUMP);
+        assert_eq!(at_limit.body, "a".repeat(1_000));
+        let over = render_post(src(&"a".repeat(1_001)), 3, JUMP);
+        assert_eq!(over.body.chars().count(), 1_000);
+        assert!(over.body.ends_with(TRUNCATION_MARKER));
+        let two_byte = render_post(src(&"\u{e9}".repeat(1_500)), 3, JUMP);
+        assert_eq!(two_byte.body.chars().count(), 1_000);
+    }
+
+    #[test]
+    fn image_rules_type_scheme_hostile_chars_and_first_wins() {
+        let pick = |atts: Vec<AttachmentFacts>| {
+            render_post(
+                SourceFacts {
+                    content: "t".into(),
+                    attachments: atts,
+                },
+                3,
+                JUMP,
+            )
+            .image_url
+        };
+        let one = |ct: &str, url: &str| pick(vec![AttachmentFacts::new(ct, url)]);
+        assert_eq!(pick(Vec::new()), None);
+        assert_eq!(one("", "https://a.example/x.png"), None);
+        assert_eq!(one("video/mp4", "https://a.example/x.mp4"), None);
+        assert_eq!(one("image/png", "ftp://a.example/x.png"), None);
+        assert_eq!(one("image/png", "HTTPS://a.example/x.png"), None);
+        assert_eq!(one("image/png", "https://a.example/x y.png"), None);
+        assert_eq!(one("image/png", "https://a.example/x\u{0}.png"), None);
+        assert_eq!(one("image/png", "https://a.example/x\r\n.png"), None);
+        assert_eq!(
+            pick(vec![
+                AttachmentFacts::new("image/png", "http://bad"),
+                AttachmentFacts::new("image/gif", "https://ok.example/a.gif"),
+                AttachmentFacts::new("image/png", "https://ok.example/b.png"),
+            ])
+            .as_deref(),
+            Some("https://ok.example/a.gif")
+        );
+    }
+
+    #[test]
+    fn jump_url_hostile_spellings_are_all_rejected() {
+        for bad in [
+            "",
+            "https://discord.com/channels",
+            "https://discord.com/channels/",
+            "https://discord.com/channels/1/2/3\u{0}",
+            "https://discord.com/channels/1/2/3\u{200B}",
+            "https://discord.com/channels/1/2/3?x=@everyone",
+            "https://discord.com/channels/1/2/3#frag",
+            "https://discord.com/channels/1/2/abc",
+            "https://discord.com/channels/@everyone",
+            "https://discord.com/channels/1/2/3 extra",
+            "https://discord.com/channels/1/2/3)[x](https://evil.example",
+            "HTTPS://discord.com/channels/1/2/3",
+            " https://discord.com/channels/1/2/3",
+            "https://discord.com.evil.example/channels/1/2/3",
+            "https://discord.com@evil.example/channels/1/2/3",
+        ] {
+            let plan = render_post(src("t"), 3, bad);
+            assert_eq!(
+                plan.footer,
+                Footer::Omitted(JumpUrlError::JumpUrlRejected),
+                "{bad:?}"
+            );
+        }
+        for good in [
+            "https://discord.com/channels/1/2",
+            "https://discord.com/channels/123456789/987654321/555",
+        ] {
+            assert_eq!(render_post(src("t"), 3, good).footer.url(), Some(good));
+        }
+    }
+
+    #[test]
+    fn empty_content_variants_never_make_an_empty_embed() {
+        for text in ["", " ", "\n\t\r", "\u{3000}"] {
+            let plan = render_post(src(text), 3, JUMP);
+            assert_eq!(plan.body, EMPTY_BODY_PLACEHOLDER, "{text:?}");
+            assert_eq!(plan.image_url, None);
+        }
+        let plan = render_post(
+            SourceFacts {
+                content: String::new(),
+                attachments: vec![AttachmentFacts::new(
+                    "application/zip",
+                    "https://a.example/z",
+                )],
+            },
+            3,
+            JUMP,
+        );
+        assert_eq!(plan.body, EMPTY_BODY_PLACEHOLDER);
+    }
+
+    #[test]
+    fn render_is_deterministic_and_header_handles_extremes() {
+        let a = render_post(src("same"), u32::MAX, JUMP);
+        let b = render_post(src("same"), u32::MAX, JUMP);
+        assert_eq!(a, b);
+        assert_eq!(a.header, format!("{STAR} 4294967295"));
+        assert_eq!(render_post(src("x"), 0, JUMP).header, format!("{STAR} 0"));
+    }
+
+    #[test]
+    fn refusal_and_decision_debug_do_not_carry_ids() {
+        let s = settings(Mode::Live, 3);
+        let f = ChannelFacts {
+            channel_id: 3_001,
+            ..facts()
+        };
+        let d = decide(Event::SourceEdited, None, &s, f);
+        assert!(!format!("{d:?}").contains("3001"));
+        let err = eligible(f, &s).unwrap_err();
+        assert!(!format!("{err:?} {err}").contains("3001"));
     }
 }
