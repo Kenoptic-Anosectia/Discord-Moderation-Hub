@@ -32,7 +32,7 @@ anything outside the folder calls into it, plus the "Unwired building block" not
 
 | Module | Kind | Wired into `main.rs`? |
 | --- | --- | --- |
-| `main`, `features`, `config`, `settings` | entry, registry, parsing | yes |
+| `main`, `features` (tests in `src/features/*.rs`), `config`, `settings` | entry, registry | yes |
 | `tickets` | policy + SQLite + runtime | yes (opening stays gated) |
 | `safeword` | pure state + SQLite + Discord runtime | yes, when its mode is on |
 | `flash` | pure policy + runtime | yes, when its mode is on |
@@ -99,7 +99,8 @@ feature is off (the shipped default) nothing extra starts.
 2. `features::plan_features` (`src/features.rs:801`) reads the environment **once** and builds
    a `FeaturePlan` for flash, safeword, reaction roles, welcome and embeds. It is pure. With
    every `*_MODE` unset the plan is empty. A feature that is requested but cannot run stays off
-   with one line naming the key and a stable code (`stays_off`, `src/features.rs:645`).
+   with one line naming the key and a stable code (`stays_off`, `src/features.rs:645`). The
+   keys are staged, commented out, in `.env.example` (none for the unwired modules).
 3. `framework_commands` (`src/main.rs:2567`) builds the slash-command list: the baseline
    (`/age-verified`, `/reactionrole`, plus the ticket commands when tickets are enabled), then
    `/safeword` and `/embed` only when the plan has them.
