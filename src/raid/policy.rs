@@ -3723,6 +3723,28 @@ mod tests {
     }
 
     #[test]
+    fn a_cap_drop_keeps_the_report_of_a_run_that_still_has_a_message() {
+        // The cap drops the oldest message of a reported run but the run keeps one
+        // more. Its report must stay, or the same run would fire a second time.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_REPEAT_WINDOW_SECS, "600")]);
+        let mut detector = Detector::new(settings);
+        let mut fired = 0;
+        fired += count_code(&detector.on_message(message(T, 7)), "repeat_spam");
+        fired += count_code(&detector.on_message(message(T + 1, 7)), "repeat_spam");
+        assert_eq!(fired, 1);
+        for index in 0..MAX_REPEAT_OBSERVATIONS_PER_USER as i64 - 1 {
+            detector.on_message(message(T + 2 + index, 1_000 + index as u64));
+        }
+        assert_eq!(
+            detector.observation_count(GUILD, USER),
+            MAX_REPEAT_OBSERVATIONS_PER_USER
+        );
+        assert!(detector.spam_run_is_reported(GUILD, USER, 7));
+        fired += count_code(&detector.on_message(message(T + 300, 7)), "repeat_spam");
+        assert_eq!(fired, 1, "the same run must not fire again");
+    }
+
+    #[test]
     fn a_future_message_stamp_does_not_keep_the_run_report_after_the_prune() {
         let mut detector = Detector::new(observe_settings());
         let mut fired = 0;
@@ -4012,4 +4034,18 @@ mod tests {
     //       a_bot_join_is_ignored
     // M112 the bot filter is removed from the message path
     //       a_bot_message_is_ignored
+    //
+    // The mutations of the fifth round. Each was applied, the suite was run, and the
+    // mutant was restored afterwards.
+    //
+    // M113 the cap drain keeps the reported runs of dropped messages
+    //       one_user_flooding_pairs_keeps_the_reported_list_bounded_without_a_prune
+    // M114 the cap drain drops the report of a run that still has a message
+    //       a_cap_drop_keeps_the_report_of_a_run_that_still_has_a_message
+    // M115 the prune does not clamp the run anchor to `now`
+    //       a_future_message_stamp_does_not_keep_the_run_report_after_the_prune
+    // M116 a reported burst takes the late stamp as its anchor
+    //       a_late_cluster_that_reaches_the_threshold_does_not_move_the_join_anchor_back
+    // M117 a reported run takes the late stamp as its anchor
+    //       a_late_cluster_that_reaches_the_threshold_does_not_move_the_run_anchor_back
 }
