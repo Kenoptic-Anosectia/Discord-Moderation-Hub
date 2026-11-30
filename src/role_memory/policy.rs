@@ -1,6 +1,8 @@
 //! Pure role-memory decisions over caller-supplied facts and Unix seconds.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::str::FromStr;
 
 pub const KEY_MODE: &str = "ROLE_MEMORY_MODE";
 pub const KEY_TTL_DAYS: &str = "ROLE_MEMORY_TTL_DAYS";
@@ -28,7 +30,11 @@ pub struct RoleMemorySettings {
 
 impl fmt::Debug for RoleMemorySettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("RoleMemorySettings")
+        f.debug_struct("RoleMemorySettings")
+            .field("mode", &self.mode)
+            .field("ttl_days", &self.ttl_days)
+            .field("require_verification", &self.require_verification)
+            .finish_non_exhaustive()
     }
 }
 
@@ -50,13 +56,37 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl RoleMemorySettings {
-    pub fn from_lookup(_lookup: impl FnMut(&str) -> Option<String>) -> Result<Self, ConfigError> {
+    pub fn from_lookup(
+        mut lookup: impl FnMut(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
+        let mode = match lookup(KEY_MODE).as_deref() {
+            Some("shadow") => Mode::Shadow,
+            Some("live") => Mode::Live,
+            _ => Mode::Off,
+        };
+        let ttl_days = match lookup(KEY_TTL_DAYS) {
+            None => 365,
+            Some(raw) => decimal(&raw)
+                .filter(|days| (1..=730).contains(days))
+                .ok_or(ConfigError(KEY_TTL_DAYS))?,
+        };
+        let allow = role_ids(lookup(KEY_ALLOW).as_deref(), KEY_ALLOW, 50)?;
+        let always_restore = role_ids(
+            lookup(KEY_ALWAYS_RESTORE).as_deref(),
+            KEY_ALWAYS_RESTORE,
+            20,
+        )?;
+        let require_verification = match lookup(KEY_REQUIRE_VERIFICATION).as_deref() {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return Err(ConfigError(KEY_REQUIRE_VERIFICATION)),
+        };
         Ok(Self {
-            mode: Mode::Off,
-            ttl_days: 365,
-            allow: Vec::new(),
-            always_restore: Vec::new(),
-            require_verification: false,
+            mode,
+            ttl_days,
+            allow,
+            always_restore,
+            require_verification,
         })
     }
 
@@ -72,9 +102,45 @@ impl RoleMemorySettings {
         self.require_verification
     }
 
+    /// Mode-aware capture entry point. A ban is a deletion, not a capture.
     pub fn capture(&self, event: LeaveFacts, existing: Option<&SavedRecord>) -> Capture {
-        capture(event, existing)
+        if self.mode == Mode::Off && event.kind != LeaveKind::Banned {
+            Capture::Skip(CaptureReason::Off)
+        } else {
+            capture(event, existing)
+        }
     }
+
+    fn protected_exception(&self, id: u64) -> bool {
+        self.allow.binary_search(&id).is_ok() || self.always_restore.binary_search(&id).is_ok()
+    }
+}
+
+fn decimal<T: FromStr>(raw: &str) -> Option<T> {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+fn role_ids(raw: Option<&str>, key: &'static str, limit: usize) -> Result<Vec<u64>, ConfigError> {
+    let raw = raw.unwrap_or_default().trim_matches(' ');
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ids = Vec::new();
+    for entry in raw.split(',') {
+        if ids.len() == limit {
+            return Err(ConfigError(key));
+        }
+        let id = decimal(entry.trim_matches(' '))
+            .filter(|&id| id != 0)
+            .ok_or(ConfigError(key))?;
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,10 +169,22 @@ impl SavedRecord {
     pub fn new(
         guild: u64,
         user: u64,
-        roles: Vec<u64>,
+        mut roles: Vec<u64>,
         left_at: i64,
         kind: SavedKind,
     ) -> Result<Self, CaptureReason> {
+        if guild == 0 || user == 0 {
+            return Err(CaptureReason::InvalidIdentity);
+        }
+        roles.retain(|&id| id != 0 && id != guild);
+        roles.sort_unstable();
+        roles.dedup();
+        if roles.is_empty() {
+            return Err(CaptureReason::NoRoles);
+        }
+        if roles.len() > MAX_ROLES {
+            return Err(CaptureReason::TooManyRoles);
+        }
         Ok(Self {
             guild,
             user,
@@ -135,7 +213,7 @@ impl SavedRecord {
 
 impl fmt::Debug for SavedRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SavedRecord")
+        write!(f, "SavedRecord {{ role_count: {} }}", self.roles.len())
     }
 }
 
@@ -162,7 +240,14 @@ pub enum CaptureReason {
 
 impl CaptureReason {
     pub fn code(self) -> &'static str {
-        "stub"
+        match self {
+            Self::Off => "off",
+            Self::Bot => "bot",
+            Self::InvalidIdentity => "invalid_identity",
+            Self::RolesUnknown => "roles_unknown",
+            Self::NoRoles => "no_roles",
+            Self::TooManyRoles => "too_many_roles",
+        }
     }
 }
 
@@ -174,8 +259,33 @@ pub enum Capture {
     Forget,
 }
 
-pub fn capture(_event: LeaveFacts, _existing: Option<&SavedRecord>) -> Capture {
-    Capture::Skip(CaptureReason::RolesUnknown)
+/// Decide a leave in an enabled mode; runtime should use the mode-aware settings method.
+pub fn capture(event: LeaveFacts, existing: Option<&SavedRecord>) -> Capture {
+    if event.guild == 0 || event.user == 0 {
+        return Capture::Skip(CaptureReason::InvalidIdentity);
+    }
+    let kind = match event.kind {
+        LeaveKind::Banned => return Capture::Forget,
+        LeaveKind::Left => SavedKind::Left,
+        LeaveKind::Kicked => SavedKind::Kicked,
+    };
+    if event.is_bot {
+        return Capture::Skip(CaptureReason::Bot);
+    }
+    let preserve = |reason| {
+        if existing.is_some_and(|row| row.guild == event.guild && row.user == event.user) {
+            Capture::KeepExisting(reason)
+        } else {
+            Capture::Skip(reason)
+        }
+    };
+    let Some(roles) = event.roles_at_leave.or(event.last_known_roles) else {
+        return preserve(CaptureReason::RolesUnknown);
+    };
+    match SavedRecord::new(event.guild, event.user, roles, event.left_at, kind) {
+        Ok(record) => Capture::Save(record),
+        Err(reason) => preserve(reason),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,8 +295,8 @@ pub struct RoleFacts {
     pub managed: bool,
     pub is_everyone: bool,
     pub at_or_above_bot: bool,
-    pub privileged: bool,
-    pub protected: bool,
+    pub privileged: bool, // Any bit in K03's privileged permission mask.
+    pub protected: bool,  // Membership in K03's protected role list.
     pub safeword_restricted: bool,
     pub already_held: bool,
     pub exclusive_group: Option<u32>,
@@ -214,7 +324,17 @@ pub enum SkipReason {
 
 impl SkipReason {
     pub fn code(self) -> &'static str {
-        "stub"
+        match self {
+            Self::NotExists => "not_exists",
+            Self::Everyone => "everyone",
+            Self::Managed => "managed",
+            Self::AtOrAboveBot => "at_or_above_bot",
+            Self::AlreadyHeld => "already_held",
+            Self::Privileged => "privileged",
+            Self::Protected => "protected",
+            Self::SafewordRestricted => "safeword_restricted",
+            Self::ExclusiveGroup => "exclusive_group",
+        }
     }
 }
 
@@ -230,7 +350,14 @@ pub enum BlockReason {
 
 impl BlockReason {
     pub fn code(self) -> &'static str {
-        "stub"
+        match self {
+            Self::Off => "off",
+            Self::Clock => "clock",
+            Self::Expired => "expired",
+            Self::VerificationPending => "verification_pending",
+            Self::Bot => "bot",
+            Self::Banned => "banned",
+        }
     }
 }
 
@@ -243,19 +370,134 @@ pub struct RestorePlan {
 
 impl fmt::Debug for RestorePlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("RestorePlan")
+        f.debug_struct("RestorePlan")
+            .field("grant_count", &self.grant.len())
+            .field("skip_count", &self.skipped.len())
+            .field("blocked", &self.blocked)
+            .finish()
     }
 }
 
+/// Roles must include facts about already-held exclusive roles even if they were not saved.
+/// The caller validates guild/member identity and supplies facts from the current membership.
 pub fn restore_plan(
-    _record: &SavedRecord,
-    _now: i64,
-    _settings: &RoleMemorySettings,
-    _member: MemberFacts,
-    _roles: &[RoleFacts],
-    _verification_passed: bool,
+    record: &SavedRecord,
+    now: i64,
+    settings: &RoleMemorySettings,
+    member: MemberFacts,
+    roles: &[RoleFacts],
+    verification_passed: bool,
 ) -> RestorePlan {
-    RestorePlan::default()
+    let blocked = if settings.mode == Mode::Off {
+        Some(BlockReason::Off)
+    } else {
+        match record_age(record.left_at, now, settings.ttl_days) {
+            Age::Future => Some(BlockReason::Clock),
+            Age::Expired => Some(BlockReason::Expired),
+            Age::Current => {
+                if settings.require_verification && !verification_passed {
+                    Some(BlockReason::VerificationPending)
+                } else if member.is_bot {
+                    Some(BlockReason::Bot)
+                } else if member.banned {
+                    Some(BlockReason::Banned)
+                } else {
+                    None
+                }
+            }
+        }
+    };
+    let mut plan = RestorePlan {
+        blocked,
+        ..RestorePlan::default()
+    };
+    if blocked.is_some() {
+        return plan;
+    }
+
+    // Identical facts are harmless; conflicting facts make the role unknown.
+    let mut by_id = BTreeMap::new();
+    let mut held = BTreeSet::new();
+    for role in roles {
+        by_id
+            .entry(role.id)
+            .and_modify(|known| {
+                if *known != Some(role) {
+                    *known = None;
+                }
+            })
+            .or_insert(Some(role));
+        if role.already_held {
+            held.insert(role.id);
+        }
+    }
+    // If held facts disagree, conservatively reserve all groups reported for that held id.
+    let mut occupied: BTreeSet<_> = roles
+        .iter()
+        .filter(|role| held.contains(&role.id))
+        .filter_map(|role| role.exclusive_group)
+        .collect();
+    for &id in &record.roles {
+        let reason = match by_id.get(&id).copied().flatten() {
+            None => Some(SkipReason::NotExists),
+            Some(role) => role_skip(role, settings, member, &mut occupied),
+        };
+        if let Some(reason) = reason {
+            plan.skipped.push((id, reason));
+        } else {
+            plan.grant.push(id);
+        }
+    }
+    plan
+}
+
+fn role_skip(
+    role: &RoleFacts,
+    settings: &RoleMemorySettings,
+    member: MemberFacts,
+    occupied: &mut BTreeSet<u32>,
+) -> Option<SkipReason> {
+    if !role.exists {
+        Some(SkipReason::NotExists)
+    } else if role.is_everyone {
+        Some(SkipReason::Everyone)
+    } else if role.managed {
+        Some(SkipReason::Managed)
+    } else if role.at_or_above_bot {
+        Some(SkipReason::AtOrAboveBot)
+    } else if role.already_held {
+        Some(SkipReason::AlreadyHeld)
+    } else if role.privileged {
+        Some(SkipReason::Privileged)
+    } else if role.protected && !settings.protected_exception(role.id) {
+        Some(SkipReason::Protected)
+    } else if role.safeword_restricted && member.safeword_active {
+        Some(SkipReason::SafewordRestricted)
+    } else if role
+        .exclusive_group
+        .is_some_and(|group| !occupied.insert(group))
+    {
+        Some(SkipReason::ExclusiveGroup)
+    } else {
+        None
+    }
+}
+
+enum Age {
+    Future,
+    Current,
+    Expired,
+}
+
+fn record_age(left_at: i64, now: i64, ttl_days: u16) -> Age {
+    let age = i128::from(now) - i128::from(left_at);
+    if age < 0 {
+        Age::Future
+    } else if age > i128::from(ttl_days) * i128::from(DAY) {
+        Age::Expired
+    } else {
+        Age::Current
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -266,19 +508,30 @@ pub struct ExpirySweep<K> {
 
 impl<K> fmt::Debug for ExpirySweep<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ExpirySweep")
+        f.debug_struct("ExpirySweep")
+            .field("purge_count", &self.purge.len())
+            .field("clock_anomalies", &self.clock_anomalies)
+            .finish()
     }
 }
 
 pub fn sweep_expired<K: Clone>(
-    _records_left_at: &[(K, i64)],
-    _now: i64,
-    _settings: &RoleMemorySettings,
+    records_left_at: &[(K, i64)],
+    now: i64,
+    settings: &RoleMemorySettings,
 ) -> ExpirySweep<K> {
-    ExpirySweep {
+    let mut sweep = ExpirySweep {
         purge: Vec::new(),
         clock_anomalies: 0,
+    };
+    for (key, left_at) in records_left_at {
+        match record_age(*left_at, now, settings.ttl_days) {
+            Age::Future => sweep.clock_anomalies += 1,
+            Age::Current => (),
+            Age::Expired => sweep.purge.push(key.clone()),
+        }
     }
+    sweep
 }
 
 #[cfg(test)]
