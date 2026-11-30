@@ -700,14 +700,25 @@ mod tests {
     impl Rig {
         fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("target/w3c-bump-wiring-tests")
-                .join(format!(
-                    "{}-{}",
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/w3c-bump-wiring-tests");
+            std::fs::create_dir_all(&root).unwrap();
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            // A stale SQLite directory must never be reused, even if Windows recycled the PID.
+            let dir = loop {
+                let candidate = root.join(format!(
+                    "{}-{nonce}-{}",
                     std::process::id(),
                     NEXT.fetch_add(1, SeqCst)
                 ));
-            std::fs::create_dir_all(&dir).unwrap();
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => break candidate,
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("could not create bump test directory: {err}"),
+                }
+            };
             let settings = Settings {
                 // Keep the outer registry permissive for the isolation test: this exercises
                 // the bump hook's own guard rather than only the registry's guard.
