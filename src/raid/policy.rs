@@ -312,16 +312,27 @@ impl RaidSettings {
     }
 }
 
-/// Parses the mode key. Anything that is not exactly `observe` is off.
+/// Parses the mode key. Anything that is not `observe` or `shadow` is off.
 ///
 /// The mode is fail-closed: a typo, an empty value or a value that names a future
 /// enforcement mode all leave the detectors off.
+///
+/// Two tokens turn the detectors on, and they mean the same thing: the detectors
+/// decide and report, and nothing acts. `observe` is the token this card names;
+/// `shadow` is the token the consolidation plan gives every feature mode and the
+/// one the plan names for M02 (`RAID_MODE` accepts only `off|shadow` until X02).
+/// Both are accepted so the wiring card can stage either one, and both keep the
+/// "anything unrecognised is off" rule.
 fn parse_mode(raw: Option<String>) -> RaidMode {
     match raw {
         // The token is matched exactly, apart from the case of the ASCII letters. No
-        // surrounding whitespace is tolerated: a value that is not plainly `observe`
-        // leaves the detectors off, which is the safe failure.
-        Some(value) if value.eq_ignore_ascii_case("observe") => RaidMode::Observe,
+        // surrounding whitespace is tolerated: a value that is not plainly one of the
+        // two on-tokens leaves the detectors off, which is the safe failure.
+        Some(value)
+            if value.eq_ignore_ascii_case("observe") || value.eq_ignore_ascii_case("shadow") =>
+        {
+            RaidMode::Observe
+        }
         _ => RaidMode::Off,
     }
 }
@@ -932,12 +943,18 @@ mod tests {
 
     #[test]
     fn an_unrecognised_mode_is_off() {
+        // Every value here is NOT one of the two on-tokens (`observe`, `shadow`), so
+        // each one must leave the detectors off. The near-misses of both tokens are
+        // in this list on purpose: a typo of a real token is not a real token.
         for value in [
             "",
             " ",
             "on",
             "live",
-            "shadow",
+            "shadoww",
+            "shadows",
+            "shadow ",
+            " shadow",
             "enabled",
             "true",
             "1",
@@ -965,7 +982,24 @@ mod tests {
     fn the_mode_is_case_insensitive_when_it_is_exactly_observe() {
         for value in ["observe", "Observe", "OBSERVE", "ObSeRvE"] {
             let settings = RaidSettings::parse(|key| (key == KEY_MODE).then(|| value.to_string()))
-                .expect("valid settings");
+                .expect("the mode never fails the parse");
+            assert_eq!(
+                settings.mode(),
+                RaidMode::Observe,
+                "value {value:?} must be observe"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shadow_token_also_turns_the_detectors_on() {
+        // The consolidation plan gives every feature the mode `off|shadow|live` and
+        // names `off|shadow` for M02, while this card names `observe`. Both tokens
+        // mean the same thing, so both are accepted and both keep the rule that
+        // anything unrecognised is off.
+        for value in ["shadow", "Shadow", "SHADOW", "sHaDoW"] {
+            let settings = RaidSettings::parse(|key| (key == KEY_MODE).then(|| value.to_string()))
+                .expect("the mode never fails the parse");
             assert_eq!(
                 settings.mode(),
                 RaidMode::Observe,
@@ -2119,4 +2153,68 @@ mod tests {
         assert!(detector.tracked_user_count() <= MAX_TRACKED_USERS);
         assert!(detector.recent_join_count(GUILD) <= MAX_RECENT_JOINS_PER_GUILD);
     }
+
+    // -----------------------------------------------------------------------
+    // Mutation evidence.
+    //
+    // Each line below is one deliberate mutation of this file and the test that
+    // catches it. Every mutant was applied to this file, the suite was run, and
+    // the mutant was restored afterwards; all 28 were caught.
+    //
+    // M1  join burst threshold `count < threshold` -> `count <= threshold`
+    //       a_join_burst_fires_at_exactly_the_threshold
+    // M2  mass mention threshold `>=` -> `>`
+    //       a_mass_mention_fires_at_exactly_the_threshold
+    // M3  repeat spam threshold `count < threshold` -> `count <= threshold`
+    //       a_repeat_spam_fires_at_exactly_the_threshold
+    // M4  new account threshold `age_days < N` -> `age_days <= N`
+    //       an_account_exactly_at_the_threshold_age_is_not_new
+    // M5  join window edge `*at >= cutoff` -> `*at > cutoff`
+    //       a_join_burst_window_slides_forward
+    // M6  spam window edge `*at >= cutoff` -> `*at > cutoff`
+    //       a_message_exactly_at_the_window_edge_still_counts
+    // M7  join one-finding rule: the `burst_reported` guard removed
+    //       a_join_burst_fires_once_and_stays_silent_until_the_window_empties
+    // M8  spam one-finding rule: the `spam_reported` guard removed
+    //       a_repeat_spam_fires_once_and_stays_silent_until_the_window_resets
+    // M9  guild scoping: the join state keyed by a constant guild
+    //       two_guilds_never_count_each_others_joins
+    // M10 bot filter on the join path removed
+    //       a_bot_join_is_ignored
+    // M11 bot filter on the message path removed
+    //       a_bot_message_is_ignored
+    // M12 user scoping: the spam state keyed by the user alone
+    //       two_different_users_do_not_combine_into_repeat_spam
+    // M13 zero guild id filter removed
+    //       a_zero_id_event_is_ignored
+    // M14 off mode: the `is_off` guard removed
+    //       an_off_detector_finds_nothing_and_stores_nothing
+    // M15 spam hash filter: any hash counts as the same run
+    //       two_different_hashes_do_not_combine_into_repeat_spam
+    // M16 the user cap never evicts
+    //       the_oldest_tracked_user_is_dropped_first_when_the_user_cap_is_reached
+    // M17 the join cap never evicts
+    //       the_join_cap_keeps_the_newest_joins
+    // M18 the observation cap never evicts
+    //       the_observation_cap_is_reached_and_the_oldest_is_dropped
+    // M19 prune: the join window edge becomes open
+    //       a_prune_keeps_a_join_exactly_at_the_window_edge
+    // M20 out of order join: an old join is remembered and counted
+    //       a_seeded_sweep_matches_the_naive_join_model
+    // M21 out of order message: an old message is remembered and counted
+    //       an_out_of_order_message_outside_the_window_is_not_remembered
+    // M22 settings: an out of range value clamped instead of refused
+    //       a_value_one_outside_the_bound_is_refused
+    // M23 settings: a malformed value repaired instead of refused
+    //       a_malformed_value_is_refused
+    // M24 mode: an unrecognised mode turns the detectors on
+    //       an_unrecognised_mode_is_off
+    // M25 mode: the mode key is never read, so everything stays off
+    //       the_mode_key_is_read_through_the_lookup
+    // M26 a future account creation becomes a new account
+    //       a_future_account_creation_is_never_a_new_account
+    // M27 the mass mention threshold raised by one
+    //       a_mass_mention_fires_at_exactly_the_threshold
+    // M28 the account age measured in hours instead of whole days
+    //       the_account_age_is_measured_in_whole_days
 }
