@@ -25,6 +25,10 @@ pub trait FactSource: Send + Sync {
         bot_user_id: u64,
         channel_id: u64,
     ) -> Option<u64>;
+
+    async fn role_mentionable(&self, _guild_id: u64, _role_id: u64) -> Option<bool> {
+        None
+    }
 }
 
 /// The facts over serenity's HTTP client: the guild, the bot's member and the channel are read
@@ -56,6 +60,14 @@ impl SerenityFacts {
 
 #[s::async_trait]
 impl FactSource for SerenityFacts {
+    async fn role_mentionable(&self, guild_id: u64, role_id: u64) -> Option<bool> {
+        if guild_id == 0 || role_id == 0 {
+            return None;
+        }
+        let guild = self.http.get_guild(s::GuildId::new(guild_id)).await.ok()?;
+        Some(guild.roles.get(&s::RoleId::new(role_id))?.mentionable)
+    }
+
     async fn guild_permissions(&self, guild_id: u64, bot_user_id: u64) -> Option<u64> {
         let (guild, member) = self.guild_and_member(guild_id, bot_user_id).await?;
         Some(guild.member_permissions(&member).bits())
@@ -213,8 +225,69 @@ pub async fn startup_preflight(
         guild_id: plan.home_guild.unwrap_or(0),
         bot_user_id,
     };
-    let input = gather(target, requests, facts, roles).await;
+    let mut input = gather(target, requests, facts, roles).await;
+    if let Some(bump) = &plan.bump {
+        if let Err(code) = bump_permissions(&bump.settings, target, &input, facts).await {
+            let mut refused = plan.clone();
+            refused.bump = None;
+            input
+                .features
+                .retain(|request| request.feature != crate::preflight::Feature::Bump);
+            let mut gated = gate_plan(&refused, &input);
+            gated
+                .lines
+                .push(format!("Preflight bump: disabled ({code})"));
+            return gated;
+        }
+    }
     gate_plan(plan, &input)
+}
+
+async fn bump_permissions(
+    bump: &crate::bump::config::BumpSettings,
+    target: Target,
+    input: &PreflightInput,
+    facts: &dyn FactSource,
+) -> Result<(), &'static str> {
+    let unknown = "permissions_unknown";
+    let channel = bump.channel_id.ok_or(unknown)?;
+    let bits = input
+        .channel_permissions
+        .iter()
+        .find(|p| p.target_id == channel)
+        .and_then(|p| p.permissions)
+        .ok_or(unknown)?;
+    let permissions = s::Permissions::from_bits_truncate(bits);
+    let has =
+        |bit| permissions.contains(bit) || permissions.contains(s::Permissions::ADMINISTRATOR);
+    if !has(s::Permissions::VIEW_CHANNEL) {
+        return Err("missing_view_channel");
+    }
+    if !has(s::Permissions::SEND_MESSAGES) {
+        return Err("missing_send_messages");
+    }
+    let role = bump.role_id.ok_or(unknown)?;
+    let top = input.bot_top_position.ok_or(unknown)?;
+    let Some(FactsOutcome::Found(role_facts)) = input
+        .role_facts
+        .iter()
+        .find(|e| e.role_id == role)
+        .map(|e| e.outcome)
+    else {
+        return Err(unknown);
+    };
+    if role == target.guild_id || role_facts.position >= top {
+        return Err("bump_role_position");
+    }
+    if !has(s::Permissions::MENTION_EVERYONE)
+        && !facts
+            .role_mentionable(target.guild_id, role)
+            .await
+            .ok_or(unknown)?
+    {
+        return Err("bump_role_not_mentionable");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1618,6 +1618,7 @@ mod tests {
             reaction_roles: None,
             welcome: None,
             embeds: Some(embeds),
+            bump: None,
             staff_alert_channel: alert,
             home_guild: Some(HOME),
             lines: Vec::new(),

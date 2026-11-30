@@ -11,11 +11,11 @@
 //! cycle, schedules one reminder per cycle through the job queue and holds the
 //! `/bump status` and staff-only `/bump reset` logic.
 //!
-//! Unwired building block: no production caller exists yet. Wiring card W1 removes this
-//! allow once the runtime calls into the policy.
+//! W3c connects the runtime; some standalone policy and diagnostic helpers remain unused.
 #![allow(dead_code)]
 
 pub mod config;
+pub mod discord;
 pub mod policy;
 pub mod repository;
 pub mod runtime;
