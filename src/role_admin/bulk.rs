@@ -31,63 +31,17 @@ pub const MAX_CONSECUTIVE_FAILURES: u8 = 10;
 
 /// `ROLE_BULK_DELAY_MS`. Unset or blank is the default. Anything else that is not an
 /// integer in `250..=10000` is `delay_invalid` (the caller must not start a job).
-pub fn parse_delay_ms(_raw: Option<&str>) -> Result<u64, &'static str> {
-    Err("stub")
-}
-
-pub fn audit_reason(action: BulkAction, caller_id: u64) -> String {
-    format!("role_bulk {} by {caller_id}", action.word())
-}
-
-fn stub_reply(code: &'static str) -> Reply {
-    Reply {
-        ephemeral: true,
-        code,
-        text: "stub".to_string(),
-    }
-}
-
-pub fn preview(
-    _env: &RoleAdminEnv,
-    _settings: &BulkSettings,
-    _ports: &mut Ports<'_>,
-    _req: &PreviewRequest,
-) -> PreviewResult {
-    PreviewResult {
-        reply: stub_reply("stub"),
-        token: None,
-        counts: Counts::default(),
-    }
-}
-
-pub fn confirm(
-    _env: &RoleAdminEnv,
-    _settings: &BulkSettings,
-    _ports: &mut Ports<'_>,
-    _req: &ConfirmRequest,
-) -> JobResult {
-    JobResult {
-        reply: stub_reply("stub"),
-        counts: Counts::default(),
-    }
-}
-
-pub fn cancel(
-    _env: &RoleAdminEnv,
-    _settings: &BulkSettings,
-    _ports: &mut Ports<'_>,
-    _req: &CancelRequest,
-) -> JobResult {
-    JobResult {
-        reply: stub_reply("stub"),
-        counts: Counts::default(),
-    }
-}
-
-pub fn resume(_env: &RoleAdminEnv, _settings: &BulkSettings, _ports: &mut Ports<'_>) -> JobResult {
-    JobResult {
-        reply: stub_reply("stub"),
-        counts: Counts::default(),
+pub fn parse_delay_ms(raw: Option<&str>) -> Result<u64, &'static str> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DEFAULT_DELAY_MS);
+    };
+    let Ok(ms) = text.parse::<u64>() else {
+        return Err("delay_invalid");
+    };
+    if (MIN_DELAY_MS..=MAX_DELAY_MS).contains(&ms) {
+        Ok(ms)
+    } else {
+        Err("delay_invalid")
     }
 }
 
@@ -502,6 +456,935 @@ pub struct Ports<'a> {
     pub shutdown: &'a dyn ShutdownFlag,
 }
 
+/// Discord audit-log reason for one bulk write. Contains the caller id, like RA1.
+pub fn audit_reason(action: BulkAction, caller_id: u64) -> String {
+    format!("role_bulk {} by {caller_id}", action.word())
+}
+
+// ---------------------------------------------------------------------------------------
+// Replies
+// ---------------------------------------------------------------------------------------
+
+fn bound(mut text: String) -> String {
+    if let Some((cut, _)) = text.char_indices().nth(MAX_REPLY_CHARS) {
+        text.truncate(cut);
+    }
+    text
+}
+
+fn reply(code: &'static str, text: String) -> Reply {
+    Reply {
+        ephemeral: true,
+        code,
+        text: bound(text),
+    }
+}
+
+fn refusal(code: &'static str) -> Reply {
+    reply(code, format!("Refused (code: {code})."))
+}
+
+fn preview_result(
+    code: &'static str,
+    text: String,
+    token: Option<ConfirmToken>,
+    counts: Counts,
+) -> PreviewResult {
+    PreviewResult {
+        reply: reply(code, text),
+        token,
+        counts,
+    }
+}
+
+fn job_result(code: &'static str, counts: Counts) -> JobResult {
+    let text = format!(
+        "Bulk {code}: written {}; already done {}; would change {}; skipped {}; failed {}; remaining {}.",
+        counts.written,
+        counts.already_done,
+        counts.would_change,
+        counts.skipped_total(),
+        counts.failed_total(),
+        counts.remaining
+    );
+    JobResult {
+        reply: reply(code, text),
+        counts,
+    }
+}
+
+fn preview_refused(code: &'static str) -> PreviewResult {
+    preview_result(
+        code,
+        format!("Refused (code: {code})."),
+        None,
+        Counts::default(),
+    )
+}
+
+fn job_refused(code: &'static str) -> JobResult {
+    JobResult {
+        reply: refusal(code),
+        counts: Counts::default(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Gate
+// ---------------------------------------------------------------------------------------
+
+fn gate(
+    env: &RoleAdminEnv,
+    settings: &BulkSettings,
+    guild_id: Option<u64>,
+    ids: &[u64],
+) -> Result<u64, &'static str> {
+    if env.mode == Mode::Off {
+        return Err("feature_off");
+    }
+    let home = env
+        .home_guild_id
+        .filter(|id| *id != 0)
+        .ok_or("home_guild_unset")?;
+    let _staff = env
+        .staff_role_id
+        .filter(|id| *id != 0)
+        .ok_or("staff_role_unset")?;
+    let guild = guild_id.ok_or("no_guild")?;
+    if guild == 0 || guild != home {
+        return Err("foreign_guild");
+    }
+    if env.bot_user_id == 0 || ids.contains(&0) {
+        return Err("invalid_id");
+    }
+    if env.protected_roles_invalid {
+        return Err("protected_roles_invalid");
+    }
+    if env.safeword_restricted_invalid {
+        return Err("safeword_restricted_invalid");
+    }
+    if !settings.is_valid() {
+        return Err("delay_invalid");
+    }
+    Ok(home)
+}
+
+struct Hierarchy {
+    roles: Vec<RoleEntry>,
+    caller_roles: Vec<u64>,
+    caller_top: u16,
+    bot_top: u16,
+}
+
+fn load_hierarchy(
+    catalog: &dyn RoleCatalog,
+    env: &RoleAdminEnv,
+    guild: u64,
+    caller: u64,
+) -> Result<Hierarchy, ()> {
+    let roles = catalog.roles(guild).map_err(|_| ())?;
+    let caller_roles = catalog.member_roles(guild, caller).map_err(|_| ())?;
+    let bot_roles = catalog
+        .member_roles(guild, env.bot_user_id)
+        .map_err(|_| ())?;
+    Ok(Hierarchy {
+        caller_top: runtime::bot_top_position(&roles, &caller_roles),
+        bot_top: runtime::bot_top_position(&roles, &bot_roles),
+        roles,
+        caller_roles,
+    })
+}
+
+fn is_staff(env: &RoleAdminEnv, caller_roles: &[u64]) -> bool {
+    env.staff_role_id
+        .is_some_and(|id| caller_roles.contains(&id))
+}
+
+/// Role-level RA1 checks. Member hierarchy and safeword are not decided here.
+fn role_policy(
+    env: &RoleAdminEnv,
+    guild: u64,
+    role_id: u64,
+    action: BulkAction,
+    hier: &Hierarchy,
+) -> Result<(), DenyReason> {
+    let found = runtime::role_facts(&hier.roles, role_id);
+    match action {
+        BulkAction::Add => decide_add_role(env, guild, role_id, hier, found),
+        BulkAction::Remove => decide_remove_role(env, guild, hier, found),
+    }
+}
+
+fn decide_add_role(
+    env: &RoleAdminEnv,
+    guild: u64,
+    role_id: u64,
+    hier: &Hierarchy,
+    found: FactsOutcome,
+) -> Result<(), DenyReason> {
+    let inputs = DecisionInputs {
+        path: GrantPath::StaffCommand,
+        bot_top_position: hier.bot_top,
+        guild_id: guild,
+        protected_role_ids: &env.protected_role_ids,
+        safeword: SafewordState::Inactive,
+        safeword_restricted_role_ids: &env.safeword_restricted_role_ids,
+        staff: Some(StaffContext {
+            actor_top_position: hier.caller_top,
+            target_top_position: 0,
+        }),
+    };
+    let decision = match runtime::decide_from_facts(found, role_id, &inputs) {
+        runtime::RuntimeDecision::Decided(decision) => decision,
+        runtime::RuntimeDecision::Unavailable => return Err(DenyReason::RoleDeleted),
+    };
+    if let Decision::Deny(reason) = decision {
+        return Err(reason);
+    }
+    match found {
+        FactsOutcome::Found(role) => extra_role_blocks(env, &role),
+        _ => Err(DenyReason::RoleDeleted),
+    }
+}
+
+fn decide_remove_role(
+    env: &RoleAdminEnv,
+    guild: u64,
+    hier: &Hierarchy,
+    found: FactsOutcome,
+) -> Result<(), DenyReason> {
+    let role = match found {
+        FactsOutcome::Found(role) => role,
+        _ => return Err(DenyReason::RoleDeleted),
+    };
+    if role.id == guild {
+        return Err(DenyReason::EveryoneRole);
+    }
+    if role.managed {
+        return Err(DenyReason::ManagedRole);
+    }
+    let removal = eligibility::GrantRequest {
+        path: GrantPath::StaffCommand,
+        role,
+        bot_top_position: hier.bot_top,
+        guild_id: guild,
+        protected_role_ids: &env.protected_role_ids,
+        safeword: SafewordState::Inactive,
+        safeword_restricted_role_ids: &[],
+        staff: None,
+    };
+    if let Decision::Deny(reason) = eligibility::decide_removal(&removal) {
+        return Err(reason);
+    }
+    extra_role_blocks(env, &role)?;
+    if hier.caller_top <= role.position {
+        return Err(DenyReason::ActorNotAboveRole);
+    }
+    Ok(())
+}
+
+fn extra_role_blocks(env: &RoleAdminEnv, role: &eligibility::RoleFacts) -> Result<(), DenyReason> {
+    if role.permissions & PRIVILEGED_MASK != 0 {
+        return Err(DenyReason::PrivilegedPermission);
+    }
+    if env.protected_role_ids.contains(&role.id) {
+        return Err(DenyReason::ProtectedRole);
+    }
+    Ok(())
+}
+
+enum Skip {
+    OutOfScope,
+    NotAboveTarget,
+    SafewordRestricted,
+    AlreadyHeld,
+    NotHeld,
+    AlreadyDone,
+}
+
+struct MemberView<'a> {
+    is_bot: bool,
+    role_ids: &'a [u64],
+    top: u16,
+}
+
+struct ClassifyIn {
+    action: BulkAction,
+    scope: MemberScope,
+    role_id: u64,
+    restricted: bool,
+    caller_top: u16,
+    during_job: bool,
+}
+
+fn classify_member(
+    input: ClassifyIn,
+    member: MemberView<'_>,
+    safeword: Option<SafewordState>,
+) -> Option<Skip> {
+    let out = match input.scope {
+        MemberScope::Humans => member.is_bot,
+        MemberScope::Bots => !member.is_bot,
+        MemberScope::All => false,
+    };
+    if out {
+        return Some(Skip::OutOfScope);
+    }
+    if input.caller_top <= member.top {
+        return Some(Skip::NotAboveTarget);
+    }
+    if input.action == BulkAction::Add
+        && input.restricted
+        && safeword != Some(SafewordState::Inactive)
+    {
+        return Some(Skip::SafewordRestricted);
+    }
+    let holds = member.role_ids.contains(&input.role_id);
+    match (input.action, holds, input.during_job) {
+        (BulkAction::Add, true, false) => Some(Skip::AlreadyHeld),
+        (BulkAction::Add, true, true) => Some(Skip::AlreadyDone),
+        (BulkAction::Remove, false, false) => Some(Skip::NotHeld),
+        (BulkAction::Remove, false, true) => Some(Skip::AlreadyDone),
+        _ => None,
+    }
+}
+
+fn note_skip(counts: &mut Counts, skip: Skip) {
+    match skip {
+        Skip::OutOfScope => counts.out_of_scope += 1,
+        Skip::NotAboveTarget => counts.not_above_target += 1,
+        Skip::SafewordRestricted => counts.safeword_restricted += 1,
+        Skip::AlreadyHeld => counts.already_held += 1,
+        Skip::NotHeld => counts.not_held += 1,
+        Skip::AlreadyDone => counts.already_done += 1,
+    }
+}
+
+fn note_fail(counts: &mut Counts, code: FailCode) {
+    match code {
+        FailCode::Forbidden => counts.failed_forbidden += 1,
+        FailCode::UnknownRole => counts.failed_unknown_role += 1,
+        FailCode::UnknownMember => counts.failed_unknown_member += 1,
+        FailCode::RateLimited => counts.failed_rate_limited += 1,
+        FailCode::Other => counts.failed_other += 1,
+    }
+}
+
+fn take_rows(page: &MemberPage) -> usize {
+    page.rows.len().min(MAX_PAGE_SIZE)
+}
+
+fn page_done(page: &MemberPage, take: usize) -> bool {
+    take == page.rows.len() && (page.exhausted || take < MAX_PAGE_SIZE)
+}
+
+// ---------------------------------------------------------------------------------------
+// Preview
+// ---------------------------------------------------------------------------------------
+
+pub fn preview(
+    env: &RoleAdminEnv,
+    settings: &BulkSettings,
+    ports: &mut Ports<'_>,
+    req: &PreviewRequest,
+) -> PreviewResult {
+    let home = match gate(env, settings, req.guild_id, &[req.caller_id, req.role_id]) {
+        Ok(home) => home,
+        Err(code) => return preview_refused(code),
+    };
+    let hier = match load_hierarchy(ports.catalog, env, home, req.caller_id) {
+        Ok(hier) => hier,
+        Err(()) => {
+            audit_preview(ports, req, "facts_unavailable");
+            return preview_refused("facts_unavailable");
+        }
+    };
+    if !is_staff(env, &hier.caller_roles) {
+        audit_preview(ports, req, "not_staff");
+        return preview_refused("not_staff");
+    }
+    if let Err(reason) = role_policy(env, home, req.role_id, req.action, &hier) {
+        let code = reason.code();
+        audit_preview(ports, req, code);
+        return preview_refused(code);
+    }
+    let restricted = env.safeword_restricted_role_ids.contains(&req.role_id);
+    let mut counts = Counts::default();
+    let mut after: Option<Cursor> = None;
+    loop {
+        let page = match ports.members.page(home, after.as_ref(), MAX_PAGE_SIZE) {
+            Ok(page) => page,
+            Err(ListFailure::Unavailable) => {
+                audit_preview(ports, req, "facts_unavailable");
+                return preview_refused("facts_unavailable");
+            }
+        };
+        if page.rows.is_empty() {
+            break;
+        }
+        let take = take_rows(&page);
+        let next = page.rows[take - 1].cursor_after.clone();
+        if Some(next.clone()) == after {
+            audit_preview(ports, req, "facts_unavailable");
+            return preview_refused("facts_unavailable");
+        }
+        for row in page.rows.iter().take(take) {
+            let top = runtime::bot_top_position(&hier.roles, &row.role_ids);
+            let safeword = if req.action == BulkAction::Add && restricted {
+                ports.safeword.state(home, row.id)
+            } else {
+                Some(SafewordState::Inactive)
+            };
+            let skip = classify_member(
+                ClassifyIn {
+                    action: req.action,
+                    scope: req.scope,
+                    role_id: req.role_id,
+                    restricted,
+                    caller_top: hier.caller_top,
+                    during_job: false,
+                },
+                MemberView {
+                    is_bot: row.is_bot,
+                    role_ids: &row.role_ids,
+                    top,
+                },
+                safeword,
+            );
+            match skip {
+                Some(skip) => note_skip(&mut counts, skip),
+                None => counts.would_change += 1,
+            }
+        }
+        after = Some(next);
+        if page_done(&page, take) {
+            break;
+        }
+    }
+    let code = if env.mode == Mode::Shadow {
+        req.action.would_code()
+    } else {
+        "preview"
+    };
+    let text = format!(
+        "Preview: would change {}; already held {}; not held {}; not above target {}; safeword restricted {}; out of scope {}.",
+        counts.would_change,
+        counts.already_held,
+        counts.not_held,
+        counts.not_above_target,
+        counts.safeword_restricted,
+        counts.out_of_scope
+    );
+    audit_preview(ports, req, code);
+    let token = ports.tokens.issue(PendingPreview {
+        caller_id: req.caller_id,
+        guild_id: home,
+        role_id: req.role_id,
+        action: req.action,
+        scope: req.scope,
+        issued_at: ports.clock.now_unix(),
+    });
+    preview_result(code, text, Some(token), counts)
+}
+
+fn audit_preview(ports: &mut Ports<'_>, req: &PreviewRequest, code: &'static str) {
+    ports.audit.record(&AuditEntry {
+        at: ports.clock.now_unix(),
+        action: req.action.audit_action(),
+        caller_id: req.caller_id,
+        member_id: 0,
+        role_id: req.role_id,
+        code,
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// Confirm, cancel, resume
+// ---------------------------------------------------------------------------------------
+
+pub fn confirm(
+    env: &RoleAdminEnv,
+    settings: &BulkSettings,
+    ports: &mut Ports<'_>,
+    req: &ConfirmRequest,
+) -> JobResult {
+    let home = match gate(env, settings, req.guild_id, &[req.caller_id]) {
+        Ok(home) => home,
+        Err(code) => return job_refused(code),
+    };
+    let Some(pending) = ports.tokens.peek(req.token) else {
+        return job_refused("token_invalid");
+    };
+    if pending.caller_id != req.caller_id || pending.guild_id != home {
+        return job_refused("token_invalid");
+    }
+    let age = ports.clock.now_unix().saturating_sub(pending.issued_at);
+    if age > TOKEN_TTL_SECS {
+        ports.tokens.consume(req.token);
+        return job_refused("token_expired");
+    }
+    let hier = match load_hierarchy(ports.catalog, env, home, req.caller_id) {
+        Ok(hier) => hier,
+        Err(()) => return job_refused("facts_unavailable"),
+    };
+    if !is_staff(env, &hier.caller_roles) {
+        return job_refused("not_staff");
+    }
+    if let Some(job) = ports.progress.load(home) {
+        if job.status == JobStatus::Running {
+            return job_refused("bulk_busy");
+        }
+    }
+    let pending = ports.tokens.consume(req.token).unwrap_or(pending);
+    let job = JobProgress {
+        caller_id: pending.caller_id,
+        role_id: pending.role_id,
+        action: pending.action,
+        scope: pending.scope,
+        allow_writes: env.mode == Mode::Live,
+        status: JobStatus::Running,
+        terminal_code: "running",
+        cursor: None,
+        counts: Counts::default(),
+        consecutive_failures: 0,
+        alerted: false,
+        cancel_requested: false,
+    };
+    ports.progress.save(home, &job);
+    run_job(env, settings, ports, home)
+}
+
+pub fn cancel(
+    env: &RoleAdminEnv,
+    settings: &BulkSettings,
+    ports: &mut Ports<'_>,
+    req: &CancelRequest,
+) -> JobResult {
+    let home = match gate(env, settings, req.guild_id, &[req.caller_id]) {
+        Ok(home) => home,
+        Err(code) => return job_refused(code),
+    };
+    let hier = match load_hierarchy(ports.catalog, env, home, req.caller_id) {
+        Ok(hier) => hier,
+        Err(()) => return job_refused("facts_unavailable"),
+    };
+    if !is_staff(env, &hier.caller_roles) {
+        return job_refused("not_staff");
+    }
+    let Some(mut job) = ports.progress.load(home) else {
+        return job_refused("not_running");
+    };
+    if job.status != JobStatus::Running {
+        return job_refused("not_running");
+    }
+    job.cancel_requested = true;
+    job.status = JobStatus::Cancelled;
+    job.terminal_code = "cancelled";
+    job.counts.remaining = count_remaining(ports.members, home, job.cursor.clone());
+    ports.progress.save(home, &job);
+    job_result("cancelled", job.counts)
+}
+
+pub fn resume(env: &RoleAdminEnv, settings: &BulkSettings, ports: &mut Ports<'_>) -> JobResult {
+    if env.mode == Mode::Off {
+        return job_refused("feature_off");
+    }
+    let home = match env.home_guild_id.filter(|id| *id != 0) {
+        Some(home) => home,
+        None => return job_refused("home_guild_unset"),
+    };
+    if env.staff_role_id.filter(|id| *id != 0).is_none() {
+        return job_refused("staff_role_unset");
+    }
+    if env.bot_user_id == 0
+        || env.protected_roles_invalid
+        || env.safeword_restricted_invalid
+        || !settings.is_valid()
+    {
+        let code = if env.bot_user_id == 0 {
+            "invalid_id"
+        } else if env.protected_roles_invalid {
+            "protected_roles_invalid"
+        } else if env.safeword_restricted_invalid {
+            "safeword_restricted_invalid"
+        } else {
+            "delay_invalid"
+        };
+        return job_refused(code);
+    }
+    run_job(env, settings, ports, home)
+}
+
+fn save_job(store: &mut dyn BulkProgressStore, guild: u64, job: &mut JobProgress) {
+    if let Some(existing) = store.load(guild) {
+        if existing.cancel_requested || existing.status == JobStatus::Cancelled {
+            job.cancel_requested = true;
+            job.status = JobStatus::Cancelled;
+            job.terminal_code = "cancelled";
+        }
+    }
+    store.save(guild, job);
+}
+
+fn run_job(
+    env: &RoleAdminEnv,
+    settings: &BulkSettings,
+    ports: &mut Ports<'_>,
+    guild: u64,
+) -> JobResult {
+    let Some(mut job) = ports.progress.load(guild) else {
+        return job_refused("not_running");
+    };
+    if job.status != JobStatus::Running {
+        return job_result(job.terminal_code, job.counts);
+    }
+    let mut delay_before_write = false;
+    loop {
+        if pull_cancel(ports.progress, guild, &mut job) {
+            return finish_cancel(ports, guild, &mut job);
+        }
+        if ports.shutdown.shutting_down() {
+            return finish_hold(ports, guild, &mut job, "interrupted");
+        }
+        let hier = match load_hierarchy(ports.catalog, env, guild, job.caller_id) {
+            Ok(hier) => hier,
+            Err(()) => return finish_abort(ports, guild, &mut job, "facts_unavailable", true),
+        };
+        if !is_staff(env, &hier.caller_roles) {
+            return finish_abort(ports, guild, &mut job, "not_staff", false);
+        }
+        if let Err(reason) = role_policy(env, guild, job.role_id, job.action, &hier) {
+            return finish_abort(ports, guild, &mut job, reason.code(), true);
+        }
+        let page = match ports
+            .members
+            .page(guild, job.cursor.as_ref(), MAX_PAGE_SIZE)
+        {
+            Ok(page) => page,
+            Err(ListFailure::Unavailable) => {
+                return finish_abort(ports, guild, &mut job, "facts_unavailable", true);
+            }
+        };
+        if page.rows.is_empty() {
+            let code = completion_code(env, &job);
+            return finish_terminal(ports, guild, &mut job, code);
+        }
+        let take = take_rows(&page);
+        let page_next = page.rows[take - 1].cursor_after.clone();
+        if Some(page_next.clone()) == job.cursor {
+            return finish_abort(ports, guild, &mut job, "facts_unavailable", true);
+        }
+        for row in page.rows.iter().take(take) {
+            if pull_cancel(ports.progress, guild, &mut job) {
+                return finish_cancel(ports, guild, &mut job);
+            }
+            if ports.shutdown.shutting_down() {
+                return finish_hold(ports, guild, &mut job, "interrupted");
+            }
+            let before = job.cursor.clone();
+            let outcome = step_member(
+                env,
+                settings,
+                ports,
+                guild,
+                &mut job,
+                row,
+                &mut delay_before_write,
+            );
+            match outcome {
+                Step::Continue => {
+                    if job.cursor == before {
+                        return finish_abort(ports, guild, &mut job, "facts_unavailable", true);
+                    }
+                    // Persist after the write (or skip), never before it.
+                    save_job(ports.progress, guild, &mut job);
+                    if job.status == JobStatus::Cancelled {
+                        return finish_cancel(ports, guild, &mut job);
+                    }
+                }
+                Step::Cancelled => return finish_cancel(ports, guild, &mut job),
+                Step::Abort { code, alert } => {
+                    return finish_abort(ports, guild, &mut job, code, alert);
+                }
+            }
+            if ports.shutdown.shutting_down() {
+                return finish_hold(ports, guild, &mut job, "interrupted");
+            }
+        }
+    }
+}
+
+enum Step {
+    Continue,
+    Cancelled,
+    Abort { code: &'static str, alert: bool },
+}
+
+/// Copies a cancel written into the store during an in-flight write or sleep.
+fn pull_cancel(store: &dyn BulkProgressStore, guild: u64, job: &mut JobProgress) -> bool {
+    if let Some(existing) = store.load(guild) {
+        if existing.cancel_requested || existing.status == JobStatus::Cancelled {
+            job.cancel_requested = true;
+            job.status = JobStatus::Cancelled;
+            job.terminal_code = "cancelled";
+        }
+    }
+    job.cancel_requested || job.status == JobStatus::Cancelled
+}
+
+fn step_member(
+    env: &RoleAdminEnv,
+    settings: &BulkSettings,
+    ports: &mut Ports<'_>,
+    guild: u64,
+    job: &mut JobProgress,
+    row: &MemberRow,
+    delay_before_write: &mut bool,
+) -> Step {
+    let hier = match load_hierarchy(ports.catalog, env, guild, job.caller_id) {
+        Ok(hier) => hier,
+        Err(()) => {
+            return Step::Abort {
+                code: "facts_unavailable",
+                alert: true,
+            }
+        }
+    };
+    if !is_staff(env, &hier.caller_roles) {
+        return Step::Abort {
+            code: "not_staff",
+            alert: false,
+        };
+    }
+    if let Err(reason) = role_policy(env, guild, job.role_id, job.action, &hier) {
+        return Step::Abort {
+            code: reason.code(),
+            alert: true,
+        };
+    }
+    let member_roles = match ports.catalog.member_roles(guild, row.id) {
+        Ok(roles) => roles,
+        Err(ListFailure::Unavailable) => {
+            job.counts.failed_facts += 1;
+            job.consecutive_failures = job.consecutive_failures.saturating_add(1);
+            job.cursor = Some(row.cursor_after.clone());
+            if job.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                return Step::Abort {
+                    code: "bulk_aborted",
+                    alert: true,
+                };
+            }
+            return Step::Continue;
+        }
+    };
+    let top = runtime::bot_top_position(&hier.roles, &member_roles);
+    let restricted = env.safeword_restricted_role_ids.contains(&job.role_id);
+    let safeword = if job.action == BulkAction::Add && restricted {
+        ports.safeword.state(guild, row.id)
+    } else {
+        Some(SafewordState::Inactive)
+    };
+    let skip = classify_member(
+        ClassifyIn {
+            action: job.action,
+            scope: job.scope,
+            role_id: job.role_id,
+            restricted,
+            caller_top: hier.caller_top,
+            during_job: true,
+        },
+        MemberView {
+            is_bot: row.is_bot,
+            role_ids: &member_roles,
+            top,
+        },
+        safeword,
+    );
+    if let Some(skip) = skip {
+        note_skip(&mut job.counts, skip);
+        job.cursor = Some(row.cursor_after.clone());
+        return Step::Continue;
+    }
+    let writes = job.allow_writes && env.mode == Mode::Live;
+    if !writes {
+        job.counts.would_change += 1;
+        job.cursor = Some(row.cursor_after.clone());
+        return Step::Continue;
+    }
+    if *delay_before_write {
+        ports.sleeper.sleep_ms(settings.delay_ms);
+        if pull_cancel(ports.progress, guild, job) {
+            return Step::Cancelled;
+        }
+    }
+    let reason = audit_reason(job.action, job.caller_id);
+    match write_with_retry(ports, job, row.id, &reason) {
+        Ok(()) => {
+            job.counts.written += 1;
+            job.consecutive_failures = 0;
+            *delay_before_write = true;
+            audit_write(ports, job, row.id, job.action.wrote_code());
+            job.cursor = Some(row.cursor_after.clone());
+            Step::Continue
+        }
+        Err(FailCode::Forbidden) => {
+            job.counts.failed_forbidden += 1;
+            audit_write(ports, job, row.id, "forbidden");
+            job.cursor = Some(row.cursor_after.clone());
+            Step::Abort {
+                code: "forbidden",
+                alert: true,
+            }
+        }
+        Err(code) => {
+            note_fail(&mut job.counts, code);
+            audit_write(ports, job, row.id, code.code());
+            job.consecutive_failures = job.consecutive_failures.saturating_add(1);
+            *delay_before_write = true;
+            job.cursor = Some(row.cursor_after.clone());
+            if job.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                Step::Abort {
+                    code: "bulk_aborted",
+                    alert: true,
+                }
+            } else {
+                Step::Continue
+            }
+        }
+    }
+}
+
+fn write_with_retry(
+    ports: &mut Ports<'_>,
+    job: &JobProgress,
+    member_id: u64,
+    reason: &str,
+) -> Result<(), FailCode> {
+    let mut retries: u8 = 0;
+    loop {
+        let result = match job.action {
+            BulkAction::Add => ports.executor.add_role(member_id, job.role_id, reason),
+            BulkAction::Remove => ports.executor.remove_role(member_id, job.role_id, reason),
+        };
+        let error = match result {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        let code = grant::classify(&error.as_write());
+        if code == FailCode::RateLimited && retries < grant::MAX_RATE_LIMIT_RETRIES {
+            retries += 1;
+            let wait = error
+                .retry_after_ms
+                .unwrap_or(grant::DEFAULT_BACKOFF_MS * u64::from(retries))
+                .min(grant::MAX_SLEEP_MS);
+            ports.sleeper.sleep_ms(wait);
+            continue;
+        }
+        return Err(code);
+    }
+}
+
+fn audit_write(ports: &mut Ports<'_>, job: &JobProgress, member_id: u64, code: &'static str) {
+    ports.audit.record(&AuditEntry {
+        at: ports.clock.now_unix(),
+        action: job.action.audit_action(),
+        caller_id: job.caller_id,
+        member_id,
+        role_id: job.role_id,
+        code,
+    });
+}
+
+fn completion_code(env: &RoleAdminEnv, job: &JobProgress) -> &'static str {
+    if env.mode == Mode::Shadow || !job.allow_writes {
+        job.action.would_code()
+    } else {
+        "completed"
+    }
+}
+
+fn finish_hold(
+    ports: &mut Ports<'_>,
+    guild: u64,
+    job: &mut JobProgress,
+    code: &'static str,
+) -> JobResult {
+    job.terminal_code = code;
+    job.counts.remaining = count_remaining(ports.members, guild, job.cursor.clone());
+    save_job(ports.progress, guild, job);
+    if job.status == JobStatus::Cancelled {
+        return job_result("cancelled", job.counts);
+    }
+    job_result(code, job.counts)
+}
+
+fn finish_cancel(ports: &mut Ports<'_>, guild: u64, job: &mut JobProgress) -> JobResult {
+    job.cancel_requested = true;
+    job.status = JobStatus::Cancelled;
+    job.terminal_code = "cancelled";
+    job.counts.remaining = count_remaining(ports.members, guild, job.cursor.clone());
+    ports.progress.save(guild, job);
+    job_result("cancelled", job.counts)
+}
+
+fn finish_terminal(
+    ports: &mut Ports<'_>,
+    guild: u64,
+    job: &mut JobProgress,
+    code: &'static str,
+) -> JobResult {
+    job.status = JobStatus::Completed;
+    job.terminal_code = code;
+    job.counts.remaining = 0;
+    ports.progress.save(guild, job);
+    job_result(code, job.counts)
+}
+
+fn finish_abort(
+    ports: &mut Ports<'_>,
+    guild: u64,
+    job: &mut JobProgress,
+    code: &'static str,
+    alert: bool,
+) -> JobResult {
+    job.status = JobStatus::Aborted;
+    job.terminal_code = code;
+    if alert && !job.alerted {
+        ports.alerts.alert(code);
+        job.alerted = true;
+    }
+    job.counts.remaining = count_remaining(ports.members, guild, job.cursor.clone());
+    ports.progress.save(guild, job);
+    job_result(code, job.counts)
+}
+
+fn count_remaining(members: &mut dyn MemberLister, guild: u64, mut after: Option<Cursor>) -> u64 {
+    let mut n = 0u64;
+    let mut guard = 0u32;
+    loop {
+        guard += 1;
+        if guard > 100_000 {
+            break;
+        }
+        let Ok(page) = members.page(guild, after.as_ref(), MAX_PAGE_SIZE) else {
+            break;
+        };
+        if page.rows.is_empty() {
+            break;
+        }
+        let take = take_rows(&page);
+        let next = page.rows[take - 1].cursor_after.clone();
+        if Some(next.clone()) == after {
+            break;
+        }
+        n += take as u64;
+        after = Some(next);
+        if page_done(&page, take) {
+            break;
+        }
+    }
+    n
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1258,11 +2141,9 @@ mod tests {
         assert!(rig.quiet());
 
         let mut rig = Rig::new();
-        for caller in [0] {
-            let mut req = pre(BulkAction::Add, MemberScope::All, OK);
-            req.caller_id = caller;
-            assert_eq!(rig.preview(&req).reply.code, "invalid_id");
-        }
+        let mut req = pre(BulkAction::Add, MemberScope::All, OK);
+        req.caller_id = 0;
+        assert_eq!(rig.preview(&req).reply.code, "invalid_id");
         let mut req = pre(BulkAction::Add, MemberScope::All, 0);
         assert_eq!(rig.preview(&req).reply.code, "invalid_id");
         rig.env.bot_user_id = 0;
@@ -1840,10 +2721,10 @@ mod tests {
             for i in 0..n {
                 let id = 800_000 + i as u64;
                 let mut roles = vec![LOW];
-                if lcg(&mut state) % 5 == 0 {
+                if lcg(&mut state).is_multiple_of(5) {
                     roles.push(OK);
                 }
-                let bot = lcg(&mut state) % 7 == 0;
+                let bot = lcg(&mut state).is_multiple_of(7);
                 members.push(person(id, bot, roles, 100 + i as i64));
             }
         }
