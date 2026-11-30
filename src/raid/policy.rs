@@ -2265,19 +2265,20 @@ mod tests {
         }
     }
 
-    /// A naive reference model of the join burst rule.
+    /// A naive reference model of the join burst rule. It has NO prune at all.
     ///
     /// It keeps EVERY join of the guild in a plain list and recounts the window from
-    /// scratch on every event, so it shares no incremental-pruning code with the
-    /// detector. The rule it models is the same one: the window is the closed
-    /// interval `[at - width, at]`, anchored on the join that is being decided, and
-    /// the burst is reported once per window.
+    /// scratch on every event. The rule is a pure function of the events seen so
+    /// far: the window is the closed interval `[at - width, at]`, anchored on the
+    /// join being decided; the burst is reported when that count first reaches the
+    /// threshold; the report is lifted only by a join that is NOT earlier than the
+    /// newest join of the reported burst and whose own count is below the threshold.
     #[derive(Clone)]
     struct NaiveJoins {
-        /// Every join of the guild, oldest first.
+        /// Every join of the guild, in arrival order.
         joins: Vec<i64>,
-        /// True while the burst of the current window is not reported yet.
-        reported: bool,
+        /// The time of the newest join of the reported burst, while it is reported.
+        reported: Option<i64>,
     }
 
     impl NaiveJoins {
@@ -2289,25 +2290,17 @@ mod tests {
                 .filter(|joined| at.saturating_sub(window) <= **joined && **joined <= at)
                 .count() as u32;
             if count < threshold {
-                self.reported = false;
+                if self.reported.is_some_and(|since| at >= since) {
+                    self.reported = None;
+                }
                 return None;
             }
-            if self.reported {
+            if let Some(since) = self.reported {
+                self.reported = Some(since.max(at));
                 return None;
             }
-            self.reported = true;
+            self.reported = Some(at);
             Some(count)
-        }
-
-        /// The prune drops the joins outside the window of `now` and re-arms the
-        /// detector when the window holds fewer joins than the threshold.
-        fn prune(&mut self, now: i64, window: i64, threshold: u32) {
-            let cutoff = now.saturating_sub(window);
-            self.joins
-                .retain(|joined| *joined >= cutoff && *joined <= now);
-            if (self.joins.len() as u32) < threshold {
-                self.reported = false;
-            }
         }
     }
 
@@ -2326,7 +2319,7 @@ mod tests {
             let mut detector = Detector::new(settings);
             let mut naive = NaiveJoins {
                 joins: Vec::new(),
-                reported: false,
+                reported: None,
             };
             let mut clock = T;
             for step in 0..24u64 {
@@ -2407,46 +2400,37 @@ mod tests {
     /// decided, the count is the number of messages with the SAME hash inside it,
     /// and a run is reported once at the threshold and stays reported until the run
     /// drops below the threshold again.
+    ///
+    /// Like the join model it has NO prune, and a reported run is lifted only by a
+    /// message of that hash that is not earlier than the newest message of the
+    /// reported run and whose own count is below the threshold.
     #[derive(Clone)]
     struct NaiveSpam {
-        /// Every message of the user, oldest first.
+        /// Every message of the user, in arrival order.
         messages: Vec<(i64, u64)>,
-        /// The hashes whose run is currently reported.
-        reported: Vec<u64>,
+        /// The hashes whose run is currently reported, with the newest time of the run.
+        reported: Vec<(u64, i64)>,
     }
 
     impl NaiveSpam {
         fn observe(&mut self, at: i64, hash: u64, window: i64, threshold: u32) -> Option<u32> {
             self.messages.push((at, hash));
             let count = self.run_length(at, window, hash);
+            let slot = self.reported.iter().position(|(h, _)| *h == hash);
             if count < threshold {
-                // The run dropped below the threshold, so it is armed again.
-                self.reported.retain(|reported| *reported != hash);
+                if let Some(index) = slot {
+                    if at >= self.reported[index].1 {
+                        self.reported.remove(index);
+                    }
+                }
                 return None;
             }
-            if self.reported.contains(&hash) {
+            if let Some(index) = slot {
+                self.reported[index].1 = self.reported[index].1.max(at);
                 return None;
             }
-            self.reported.push(hash);
+            self.reported.push((hash, at));
             Some(count)
-        }
-
-        /// The prune drops the messages outside the window of `now` and re-arms the
-        /// runs that dropped below the threshold.
-        fn prune(&mut self, now: i64, window: i64, threshold: u32) {
-            let cutoff = now.saturating_sub(window);
-            self.messages
-                .retain(|(sent, _)| *sent >= cutoff && *sent <= now);
-            let messages = &self.messages;
-            self.reported.retain(|reported_hash| {
-                messages
-                    .iter()
-                    .filter(|(sent, sent_hash)| {
-                        *sent_hash == *reported_hash && *sent >= cutoff && *sent <= now
-                    })
-                    .count()
-                    >= threshold as usize
-            });
         }
 
         /// The number of messages with this hash inside the window that ends at
@@ -2578,7 +2562,7 @@ mod tests {
             let mut naive_joins = vec![
                 NaiveJoins {
                     joins: Vec::new(),
-                    reported: false,
+                    reported: None,
                 };
                 2
             ];
@@ -2636,76 +2620,331 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_seeded_sweep_matches_the_naive_models_when_the_caller_prunes() {
-        // The prune is the one place that trusts the caller's clock, so the sweep
-        // calls it with a clock that moves forward, sometimes ahead of the events
-        // and sometimes behind them.
-        let join_window = 30i64;
-        let join_threshold = 3u32;
-        let spam_window = 20i64;
-        let spam_threshold = 3u32;
-        let settings = observe_with(&[
-            (KEY_JOIN_BURST_COUNT, &join_threshold.to_string()),
-            (KEY_JOIN_BURST_SECS, &join_window.to_string()),
-            (KEY_REPEAT_COUNT, &spam_threshold.to_string()),
-            (KEY_REPEAT_WINDOW_SECS, &spam_window.to_string()),
-        ]);
-        let mut rng = Lcg(0x5EED_1234_ABCD_0306);
-        for seed in 0..2_000u64 {
-            let mut detector = Detector::new(settings);
-            let mut naive_joins = NaiveJoins {
-                joins: Vec::new(),
-                reported: false,
-            };
-            let mut naive_spam = NaiveSpam {
-                messages: Vec::new(),
-                reported: Vec::new(),
-            };
-            let mut clock = T;
-            for step in 0..24u64 {
-                let roll = rng.next();
-                let at = match roll % 6 {
-                    0 => clock + 2,
-                    1 => clock + 86_400,
-                    2 => clock - 5,
-                    _ => clock + (roll % 15) as i64,
-                };
-                clock = clock.max(at.min(clock + 20));
-                let hash = rng.next() % 3;
+    // ---- the re-arm rule is a function of the events, not of the prune schedule ----
+    //
+    // The rule: a report is lifted only by an event whose OWN window count is below
+    // the threshold AND whose stamp is not earlier than the newest event of the
+    // reported burst or run. `prune` never lifts a report; it only evicts state.
 
-                let found = detector.on_join(join(at));
-                let expected = naive_joins.observe(at, join_window, join_threshold);
-                assert_eq!(
-                    found.iter().filter(|f| f.code() == "join_burst").count(),
-                    usize::from(expected.is_some()),
-                    "seed {seed} step {step} at {at}"
-                );
-                if let Some(count) = expected {
-                    assert_eq!(found[0].count(), count, "seed {seed} step {step}");
+    /// One event of a mixed stream: a join, or a message (time, user offset, hash).
+    #[derive(Clone, Copy)]
+    enum Ev {
+        Join(i64),
+        Msg(i64, u64, u64),
+    }
+
+    impl Ev {
+        fn at(self) -> i64 {
+            match self {
+                Ev::Join(at) | Ev::Msg(at, _, _) => at,
+            }
+        }
+    }
+
+    /// One finding as the caller sees it: the event index, the code and the count.
+    type Seen = (usize, &'static str, u32);
+
+    fn tiny_settings(
+        join_count: u32,
+        join_secs: u32,
+        repeat_count: u32,
+        repeat_secs: u32,
+    ) -> RaidSettings {
+        let mut settings = observe_settings();
+        settings.join_burst_count = join_count;
+        settings.join_burst_secs = join_secs;
+        settings.repeat_count = repeat_count;
+        settings.repeat_window_secs = repeat_secs;
+        settings
+    }
+
+    fn feed(detector: &mut Detector, index: usize, event: Ev, out: &mut Vec<Seen>) {
+        let found = match event {
+            Ev::Join(at) => detector.on_join(join(at)),
+            Ev::Msg(at, user, hash) => {
+                let mut message_event = message(at, hash);
+                message_event.user_id = USER + user;
+                detector.on_message(message_event)
+            }
+        };
+        for finding in found {
+            out.push((index, finding.code(), finding.count()));
+        }
+    }
+
+    /// The reference: no prune, nothing evicted, the rule written out per scope.
+    fn reference_findings(stream: &[Ev], settings: &RaidSettings) -> Vec<Seen> {
+        let join_window = i64::from(settings.join_burst_secs);
+        let spam_window = i64::from(settings.repeat_window_secs);
+        let mut joins = NaiveJoins {
+            joins: Vec::new(),
+            reported: None,
+        };
+        let mut users: Vec<NaiveSpam> = Vec::new();
+        let mut out = Vec::new();
+        for (index, event) in stream.iter().enumerate() {
+            match *event {
+                Ev::Join(at) => {
+                    if let Some(count) = joins.observe(at, join_window, settings.join_burst_count) {
+                        out.push((index, "join_burst", count));
+                    }
                 }
-
-                let found = detector.on_message(message(at, hash));
-                let expected = naive_spam.observe(at, hash, spam_window, spam_threshold);
-                assert_eq!(
-                    found.iter().filter(|f| f.code() == "repeat_spam").count(),
-                    usize::from(expected.is_some()),
-                    "seed {seed} step {step} at {at}"
-                );
-                if let Some(count) = expected {
-                    assert_eq!(found[0].count(), count, "seed {seed} step {step}");
-                }
-
-                // Every third step the caller prunes with a clock that is sometimes
-                // behind the events and sometimes ahead of them.
-                if step % 3 == 0 {
-                    let now = clock + if roll.is_multiple_of(12) { 86_400 } else { 0 };
-                    detector.prune(now);
-                    naive_joins.prune(now, join_window, join_threshold);
-                    naive_spam.prune(now, spam_window, spam_threshold);
+                Ev::Msg(at, user, hash) => {
+                    let user = user as usize;
+                    while users.len() <= user {
+                        users.push(NaiveSpam {
+                            messages: Vec::new(),
+                            reported: Vec::new(),
+                        });
+                    }
+                    if let Some(count) =
+                        users[user].observe(at, hash, spam_window, settings.repeat_count)
+                    {
+                        out.push((index, "repeat_spam", count));
+                    }
                 }
             }
         }
+        out
+    }
+
+    /// The range of `now` values a caller may pass to `prune` before event `index`
+    /// (`index == stream.len()` is after the last event). `now` is the eviction
+    /// horizon: no stored stamp is later than it and no later event is stamped
+    /// before it. `None` when the stream has no such moment there.
+    fn safe_now(stream: &[Ev], index: usize) -> Option<(i64, i64)> {
+        let lo = stream[..index].iter().map(|event| event.at()).max()?;
+        let hi = stream[index..]
+            .iter()
+            .map(|event| event.at())
+            .min()
+            .unwrap_or(lo);
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Schedule {
+        Never,
+        /// Before every event, with the latest `now` that is still safe.
+        BeforeEach,
+        /// After every event, with the earliest `now` that is still safe.
+        AfterEach,
+        /// Whenever the stream clock has moved this many seconds since the last prune.
+        Timer(i64),
+        Random(u64),
+    }
+
+    /// Feeds the stream under one prune schedule. Returns the findings, the
+    /// detector at the end and the number of prunes that were called.
+    fn run_stream(
+        stream: &[Ev],
+        settings: RaidSettings,
+        schedule: Schedule,
+    ) -> (Vec<Seen>, Detector, usize) {
+        let mut detector = Detector::new(settings);
+        let mut out = Vec::new();
+        let mut prunes = 0usize;
+        let mut rng = Lcg(match schedule {
+            Schedule::Random(seed) => seed,
+            _ => 1,
+        });
+        let mut last_prune = i64::MIN;
+        for index in 0..=stream.len() {
+            if let Some((lo, hi)) = safe_now(stream, index) {
+                let now = match schedule {
+                    Schedule::Never => None,
+                    Schedule::BeforeEach => (index < stream.len()).then_some(hi),
+                    Schedule::AfterEach => Some(lo),
+                    Schedule::Timer(period) => {
+                        (lo.saturating_sub(last_prune) >= period).then_some(lo)
+                    }
+                    Schedule::Random(_) => match rng.next() % 4 {
+                        0 => None,
+                        1 => Some(lo),
+                        2 => Some(hi),
+                        _ => Some(lo + (hi - lo) / 2),
+                    },
+                };
+                if let Some(now) = now {
+                    detector.prune(now);
+                    prunes += 1;
+                    last_prune = now;
+                }
+            }
+            if let Some(event) = stream.get(index) {
+                feed(&mut detector, index, *event, &mut out);
+            }
+        }
+        (out, detector, prunes)
+    }
+
+    fn random_stream(rng: &mut Lcg) -> Vec<Ev> {
+        let length = 6 + (rng.next() % 22) as usize;
+        let mut clock = T;
+        let mut stream = Vec::new();
+        for _ in 0..length {
+            let roll = rng.next();
+            clock += match roll % 10 {
+                0 | 1 => 0,
+                2 | 3 => 1,
+                4 => 3,
+                5 => 5,
+                6 => 9,
+                7 => -4,
+                8 => 40,
+                _ => 2,
+            };
+            // A rare stamp a day in the future that does not move the clock.
+            let at = if roll % 53 == 0 {
+                clock + 86_400
+            } else {
+                clock
+            };
+            stream.push(if (roll >> 24) % 2 == 0 {
+                Ev::Join(at)
+            } else {
+                Ev::Msg(at, (roll >> 8) % 2, 1 + (roll >> 16) % 3)
+            });
+        }
+        stream
+    }
+
+    #[test]
+    fn the_findings_are_identical_under_every_prune_schedule() {
+        // The same event stream is fed under many prune schedules. The findings must
+        // be IDENTICAL for all of them, and equal to a reference that has no prune.
+        // Only the amount of kept state may differ.
+        let parameter_sets = [(3, 10, 3, 10), (2, 5, 2, 5), (4, 20, 3, 8)];
+        let mut rng = Lcg(0x5EED_1234_ABCD_0401);
+        let mut total_findings = 0usize;
+        let mut total_prunes = 0usize;
+        let mut evicted_somewhere = false;
+        for seed in 0..2_000u64 {
+            let (jt, jw, st, sw) = parameter_sets[(seed % 3) as usize];
+            let settings = tiny_settings(jt, jw, st, sw);
+            let stream = random_stream(&mut rng);
+            let expected = reference_findings(&stream, &settings);
+            total_findings += expected.len();
+            let (never, never_detector, _) = run_stream(&stream, settings, Schedule::Never);
+            assert_eq!(never, expected, "seed {seed}: no prune vs reference");
+            let schedules = [
+                Schedule::BeforeEach,
+                Schedule::AfterEach,
+                Schedule::Timer(1),
+                Schedule::Timer(10),
+                Schedule::Random(seed),
+                Schedule::Random(seed ^ 0xFFFF),
+            ];
+            for schedule in schedules {
+                let (found, detector, prunes) = run_stream(&stream, settings, schedule);
+                total_prunes += prunes;
+                assert_eq!(found, expected, "seed {seed}: {schedule:?}");
+                // Eviction is the only visible difference.
+                assert!(detector.tracked_user_count() <= never_detector.tracked_user_count());
+                assert!(
+                    detector.recent_join_count(GUILD) <= never_detector.recent_join_count(GUILD)
+                        || detector.newest_recent_join(GUILD)
+                            == never_detector.newest_recent_join(GUILD)
+                );
+                evicted_somewhere |=
+                    detector.tracked_user_count() < never_detector.tracked_user_count();
+            }
+        }
+        assert!(total_findings > 1_000, "the streams must produce findings");
+        assert!(total_prunes > 5_000, "the schedules must really prune");
+        assert!(evicted_somewhere, "pruning must evict some state");
+    }
+
+    #[test]
+    fn a_steady_stream_is_reported_once_under_every_prune_schedule() {
+        let settings = tiny_settings(8, 30, 5, 20);
+        let messages: Vec<Ev> = (0..30).map(|i| Ev::Msg(T + 5 * i, 0, 7)).collect();
+        let joins: Vec<Ev> = (0..30).map(|i| Ev::Join(T + 4 * i)).collect();
+        for stream in [&messages, &joins] {
+            for schedule in [
+                Schedule::Never,
+                Schedule::BeforeEach,
+                Schedule::AfterEach,
+                Schedule::Timer(1),
+                Schedule::Timer(10),
+                Schedule::Random(9),
+            ] {
+                let (found, _, _) = run_stream(stream, settings, schedule);
+                assert_eq!(found.len(), 1, "{schedule:?}: {found:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_exhaustive_tiny_parameter_join_check_matches_the_reference() {
+        // Threshold 2-3, window 2-4 s, six joins, EVERY spacing from 2 s back in time
+        // to one second past the window. The detector, without a prune and with a
+        // safe prune before every event, must equal the reference that has no prune.
+        let mut checked = 0usize;
+        for threshold in 2..=3u32 {
+            for window in 2..=4u32 {
+                let settings = tiny_settings(threshold, window, 2, 5);
+                let choices = i64::from(window) + 4; // gaps -2 ..= window + 1
+                for code in 0..choices.pow(5) {
+                    let mut stream = vec![Ev::Join(T)];
+                    let mut rest = code;
+                    let mut at = T;
+                    for _ in 0..5 {
+                        at += rest % choices - 2;
+                        rest /= choices;
+                        stream.push(Ev::Join(at));
+                    }
+                    let expected = reference_findings(&stream, &settings);
+                    let (plain, _, _) = run_stream(&stream, settings, Schedule::Never);
+                    assert_eq!(plain, expected, "t{threshold} w{window} code {code}");
+                    let (pruned, _, _) = run_stream(&stream, settings, Schedule::BeforeEach);
+                    assert_eq!(
+                        pruned, expected,
+                        "pruned t{threshold} w{window} code {code}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 2 * (6usize.pow(5) + 7usize.pow(5) + 8usize.pow(5)));
+    }
+
+    #[test]
+    fn the_exhaustive_tiny_parameter_message_check_matches_the_reference() {
+        // The same for messages: five messages of two hashes, every spacing from one
+        // second back in time to one second past the window.
+        let mut checked = 0usize;
+        for threshold in 2..=3u32 {
+            for window in 2..=4u32 {
+                let settings = tiny_settings(2, 5, threshold, window);
+                let choices = i64::from(window) + 3; // gaps -1 ..= window + 1
+                for code in 0..(choices.pow(4) * 32) {
+                    let mut hashes = code / choices.pow(4);
+                    let mut rest = code % choices.pow(4);
+                    let mut stream = vec![Ev::Msg(T, 0, (1 + hashes % 2) as u64)];
+                    let mut at = T;
+                    for _ in 0..4 {
+                        at += rest % choices - 1;
+                        rest /= choices;
+                        hashes /= 2;
+                        stream.push(Ev::Msg(at, 0, (1 + hashes % 2) as u64));
+                    }
+                    let expected = reference_findings(&stream, &settings);
+                    let (plain, _, _) = run_stream(&stream, settings, Schedule::Never);
+                    assert_eq!(plain, expected, "t{threshold} w{window} code {code}");
+                    let (pruned, _, _) = run_stream(&stream, settings, Schedule::BeforeEach);
+                    assert_eq!(
+                        pruned, expected,
+                        "pruned t{threshold} w{window} code {code}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(
+            checked,
+            2 * 32 * (5usize.pow(4) + 6usize.pow(4) + 7usize.pow(4))
+        );
     }
 
     // ---- regression: the qa-3 round 1 probes -------------------------------
@@ -2792,7 +3031,7 @@ mod tests {
     }
 
     #[test]
-    fn a_prune_arms_the_run_of_a_hash_whose_run_emptied() {
+    fn the_event_path_arms_a_run_that_a_prune_shrank_below_the_threshold() {
         // The user keeps another hash alive, so the user state stays and the run of
         // the first hash has to be re-armed by the prune itself. The event path would
         // never see this: the run only drops below the threshold when the prune ages
@@ -2818,10 +3057,11 @@ mod tests {
         detector.prune(T + 12);
         assert_eq!(detector.observation_count(GUILD, USER), 2);
         assert!(
-            !detector.spam_run_is_reported(GUILD, USER, 77),
-            "the prune must arm the run of hash 77 again"
+            detector.spam_run_is_reported(GUILD, USER, 77),
+            "the prune only evicts: the run still holds a message, so it stays reported"
         );
-        // So a new run of hash 77 fires again.
+        // The first message of a new run lifts the report on the event path (its own
+        // count is below the threshold), so a new run of hash 77 fires again.
         assert!(detector.on_message(message(T + 12, 77)).is_empty());
         assert!(detector.on_message(message(T + 13, 77)).is_empty());
         assert_eq!(
@@ -3233,40 +3473,6 @@ mod tests {
     }
 
     #[test]
-    fn a_prune_that_leaves_a_below_threshold_window_arms_the_burst_again() {
-        // The prune leaves five of the eight joins inside the window, so the burst
-        // is no longer above the threshold and the detector must be armed again.
-        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "8"), (KEY_JOIN_BURST_SECS, "30")]);
-        let mut detector = Detector::new(settings);
-        for index in 0..8i64 {
-            detector.on_join(join(T + index));
-        }
-        assert!(!detector.burst_is_armed(GUILD), "the burst was reported");
-        detector.prune(T + 33);
-        assert!(
-            detector.burst_is_armed(GUILD),
-            "a window below the threshold must arm the detector again"
-        );
-    }
-
-    #[test]
-    fn a_prune_that_leaves_a_below_threshold_window_arms_the_spam_again() {
-        // The same rule on the message path: the prune leaves two of the five
-        // messages of the run inside the window.
-        let settings = observe_with(&[(KEY_REPEAT_COUNT, "5"), (KEY_REPEAT_WINDOW_SECS, "20")]);
-        let mut detector = Detector::new(settings);
-        for index in 0..5i64 {
-            detector.on_message(message(T + index, 0xAAAA));
-        }
-        assert!(!detector.spam_is_armed(GUILD, USER), "the run was reported");
-        detector.prune(T + 22);
-        assert!(
-            detector.spam_is_armed(GUILD, USER),
-            "a run below the threshold must arm the detector again"
-        );
-    }
-
-    #[test]
     fn a_future_join_between_prunes_re_arms_the_burst_but_keeps_the_real_joins() {
         // The documented limit: the stamp has an empty window of its own, so it
         // re-arms the burst and one more finding can follow. The real joins
@@ -3293,6 +3499,186 @@ mod tests {
         assert_eq!(again, 1, "the documented limit: one more finding");
         detector.prune(T + 9);
         assert_eq!(detector.newest_recent_join(GUILD), Some(T + 8));
+    }
+
+    // ---- regression: the qa-3 round 3 findings -----------------------------
+
+    /// Feeds one message every 5 seconds and calls `prune` with the given clock rule.
+    fn steady_spam_findings(prune_every: Option<i64>, prune_before_each: bool) -> usize {
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "5"), (KEY_REPEAT_WINDOW_SECS, "20")]);
+        let mut detector = Detector::new(settings);
+        let mut fired = 0;
+        for second in 0..=65i64 {
+            let now = T + second;
+            if prune_every.is_some_and(|every| second % every == 0) {
+                detector.prune(now);
+            }
+            if second % 5 == 0 {
+                if prune_before_each {
+                    detector.prune(now);
+                }
+                fired += count_code(&detector.on_message(message(now, 0xAAAA)), "repeat_spam");
+            }
+        }
+        fired
+    }
+
+    /// The same for joins: one every 4 seconds, 8 inside 30 seconds.
+    fn steady_join_findings(prune_every: Option<i64>, prune_before_each: bool) -> usize {
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "8"), (KEY_JOIN_BURST_SECS, "30")]);
+        let mut detector = Detector::new(settings);
+        let mut fired = 0;
+        for second in 0..=120i64 {
+            let now = T + second;
+            if prune_every.is_some_and(|every| second % every == 0) {
+                detector.prune(now);
+            }
+            if second % 4 == 0 {
+                if prune_before_each {
+                    detector.prune(now);
+                }
+                fired += count_code(&detector.on_join(join(now)), "join_burst");
+            }
+        }
+        fired
+    }
+
+    #[test]
+    fn a_steady_spammer_is_reported_once_when_the_caller_prunes_before_every_message() {
+        assert_eq!(steady_spam_findings(None, true), 1);
+    }
+
+    #[test]
+    fn a_steady_joiner_is_reported_once_when_the_caller_prunes_before_every_join() {
+        assert_eq!(steady_join_findings(None, true), 1);
+    }
+
+    #[test]
+    fn a_steady_spammer_is_reported_once_under_a_timer_prune() {
+        assert_eq!(steady_spam_findings(Some(1), false), 1, "1 s timer");
+        assert_eq!(steady_spam_findings(Some(10), false), 1, "10 s timer");
+        assert_eq!(steady_spam_findings(None, false), 1, "no prune");
+    }
+
+    #[test]
+    fn a_steady_joiner_is_reported_once_under_a_timer_prune() {
+        assert_eq!(steady_join_findings(Some(1), false), 1, "1 s timer");
+        assert_eq!(steady_join_findings(Some(10), false), 1, "10 s timer");
+        assert_eq!(steady_join_findings(None, false), 1, "no prune");
+    }
+
+    #[test]
+    fn a_late_join_does_not_re_arm_the_burst() {
+        // A burst, then one join stamped long before it, then one real join. The late
+        // stamp has a window of its own that holds one join, but it is earlier than
+        // the reported burst, so it must not lift the report.
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "3"), (KEY_JOIN_BURST_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        let mut fired = 0;
+        for index in 0..3i64 {
+            fired += count_code(&detector.on_join(join(T + index)), "join_burst");
+        }
+        assert_eq!(fired, 1);
+        detector.on_join(join(T - 1_000));
+        fired += count_code(&detector.on_join(join(T + 3)), "join_burst");
+        assert_eq!(fired, 1, "one burst, one finding");
+    }
+
+    #[test]
+    fn a_late_message_does_not_re_arm_the_run() {
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "3"), (KEY_REPEAT_WINDOW_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        let mut fired = 0;
+        for index in 0..3i64 {
+            fired += count_code(&detector.on_message(message(T + index, 5)), "repeat_spam");
+        }
+        assert_eq!(fired, 1);
+        // The late message carries the SAME hash as the run.
+        detector.on_message(message(T - 1_000, 5));
+        fired += count_code(&detector.on_message(message(T + 3, 5)), "repeat_spam");
+        assert_eq!(fired, 1, "one run, one finding");
+    }
+
+    #[test]
+    fn repeated_late_joins_cannot_multiply_the_findings() {
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "3"), (KEY_JOIN_BURST_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        let mut fired = 0;
+        for index in 0..3i64 {
+            fired += count_code(&detector.on_join(join(T + index)), "join_burst");
+        }
+        for round in 0..10i64 {
+            detector.on_join(join(T - 1_000 - round));
+            fired += count_code(&detector.on_join(join(T + 3 + round)), "join_burst");
+        }
+        assert_eq!(fired, 1, "ten late stamps inside one window");
+    }
+
+    #[test]
+    fn repeated_late_messages_cannot_multiply_the_findings() {
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "3"), (KEY_REPEAT_WINDOW_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        let mut fired = 0;
+        for index in 0..3i64 {
+            fired += count_code(&detector.on_message(message(T + index, 5)), "repeat_spam");
+        }
+        for round in 0..10i64 {
+            detector.on_message(message(T - 1_000 - round, 5));
+            fired += count_code(
+                &detector.on_message(message(T + 3 + round, 5)),
+                "repeat_spam",
+            );
+        }
+        assert_eq!(fired, 1, "ten late stamps inside one window");
+    }
+
+    #[test]
+    fn a_prune_never_lifts_the_report_of_a_burst_that_still_holds_joins() {
+        // Five of the eight joins are still inside the window after the prune. The
+        // prune cannot know whether the next join keeps the window at the threshold,
+        // so only the event path may lift the report.
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "8"), (KEY_JOIN_BURST_SECS, "30")]);
+        let mut detector = Detector::new(settings);
+        for index in 0..8i64 {
+            detector.on_join(join(T + index));
+        }
+        detector.prune(T + 33);
+        assert_eq!(detector.recent_join_count(GUILD), 5);
+        assert!(!detector.burst_is_armed(GUILD), "the prune must not re-arm");
+    }
+
+    #[test]
+    fn a_prune_never_lifts_the_report_of_a_run_that_still_holds_messages() {
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "5"), (KEY_REPEAT_WINDOW_SECS, "20")]);
+        let mut detector = Detector::new(settings);
+        for index in 0..5i64 {
+            detector.on_message(message(T + index, 0xAAAA));
+        }
+        detector.prune(T + 22);
+        assert_eq!(detector.observation_count(GUILD, USER), 2);
+        assert!(
+            !detector.spam_is_armed(GUILD, USER),
+            "the prune must not re-arm"
+        );
+        assert!(detector.spam_run_is_reported(GUILD, USER, 0xAAAA));
+    }
+
+    #[test]
+    fn a_future_stamp_does_not_keep_the_report_after_the_prune_drops_it() {
+        // Three joins stamped a day ahead complete a burst; the report is anchored on
+        // that stamp. Once the prune drops the stamps, real joins must lift it.
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "3"), (KEY_JOIN_BURST_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        detector.on_join(join(T));
+        for index in 0..3i64 {
+            detector.on_join(join(T + 86_400 + index));
+        }
+        detector.prune(T + 1);
+        let mut fired = 0;
+        for index in 2..6i64 {
+            fired += count_code(&detector.on_join(join(T + index)), "join_burst");
+        }
+        assert_eq!(fired, 1, "the real burst of four joins is reported");
     }
 
     // -----------------------------------------------------------------------
