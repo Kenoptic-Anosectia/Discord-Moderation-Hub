@@ -18,6 +18,12 @@
 //! * The `Debug` of the detector and of the two event types is REDACTED: it prints
 //!   the shape of the value and never an id, a hash or a timestamp.
 //!
+//! Time is injected twice over. Every event carries the second it happened at, and
+//! [`Detector::prune`] carries the caller's clock. The window of a rule is anchored
+//! on the event that is being decided, never on the newest event the detector has
+//! seen, so an event with a wrong timestamp can neither complete a rule nor destroy
+//! the state that came before it.
+//!
 //! Wiring card W6 removes the module-level `allow(dead_code)` in `super::mod`.
 
 use std::collections::BTreeMap;
@@ -595,7 +601,11 @@ impl UserState {
     /// Marks the run of this hash as reported, with the time of the message that
     /// completed it.
     fn mark_reported(&mut self, hash: u64, at: i64) {
-        match self.reported.iter_mut().find(|(reported, _)| *reported == hash) {
+        match self
+            .reported
+            .iter_mut()
+            .find(|(reported, _)| *reported == hash)
+        {
             Some(entry) => entry.1 = at,
             None => self.reported.push((hash, at)),
         }
@@ -609,9 +619,7 @@ impl UserState {
     /// Remembers one message, oldest first, and drops the oldest ones when the
     /// user holds more than `cap`.
     fn remember_message(&mut self, at: i64, hash: u64, cap: usize) {
-        let position = self
-            .observations
-            .partition_point(|(sent, _)| *sent <= at);
+        let position = self.observations.partition_point(|(sent, _)| *sent <= at);
         self.observations.insert(position, (at, hash));
         if self.observations.len() > cap {
             let excess = self.observations.len() - cap;
@@ -640,6 +648,10 @@ impl UserState {
 /// tracked guilds, the number of tracked users, the number of recent joins per guild
 /// and the number of observations per user all have hard caps, and the oldest entry is
 /// dropped first when a cap is reached.
+///
+/// The event path never ages the remembered state out, because it cannot know the
+/// current time. [`Detector::prune`] is the one place that trusts the caller's clock
+/// and the one place that ages the state out.
 ///
 /// The detector is deterministic: the same events in the same order always produce the
 /// same findings.
@@ -816,9 +828,7 @@ impl Detector {
             reported.retain(|(hash, _)| {
                 observations
                     .iter()
-                    .filter(|(at, observed)| {
-                        *observed == *hash && *at >= spam_cutoff && *at <= now
-                    })
+                    .filter(|(at, observed)| *observed == *hash && *at >= spam_cutoff && *at <= now)
                     .count()
                     >= spam_threshold as usize
             });
@@ -989,7 +999,11 @@ impl Detector {
         }
 
         let state = self.users.entry(key).or_default();
-        state.remember_message(event.at, event.content_hash, MAX_REPEAT_OBSERVATIONS_PER_USER);
+        state.remember_message(
+            event.at,
+            event.content_hash,
+            MAX_REPEAT_OBSERVATIONS_PER_USER,
+        );
 
         let count = state.run_length(event.at, width, event.content_hash);
         if count < threshold {
@@ -2289,7 +2303,8 @@ mod tests {
         /// detector when the window holds fewer joins than the threshold.
         fn prune(&mut self, now: i64, window: i64, threshold: u32) {
             let cutoff = now.saturating_sub(window);
-            self.joins.retain(|joined| *joined >= cutoff && *joined <= now);
+            self.joins
+                .retain(|joined| *joined >= cutoff && *joined <= now);
             if (self.joins.len() as u32) < threshold {
                 self.reported = false;
             }
@@ -2455,11 +2470,6 @@ mod tests {
             (KEY_REPEAT_COUNT, &threshold.to_string()),
             (KEY_REPEAT_WINDOW_SECS, &window.to_string()),
         ]);
-        let mut detector = Detector::new(settings);
-        let mut naive = NaiveSpam {
-            messages: Vec::new(),
-            reported: Vec::new(),
-        };
         let mut rng = Lcg(0x5EED_1234_ABCD_0303);
         for seed in 0..2_000u64 {
             let mut detector = Detector::new(settings);
@@ -2531,7 +2541,7 @@ mod tests {
                 };
                 clock = clock.max(at.min(clock + 20));
                 let user = (roll % 4) as usize;
-                let hash = (rng.next() % 3) as u64;
+                let hash = rng.next() % 3;
                 let mut event = message(at, hash);
                 event.user_id = USER + user as u64;
                 let found = detector.on_message(event);
@@ -2593,7 +2603,7 @@ mod tests {
                 clock = clock.max(at.min(clock + 20));
                 let guild = (roll % 2) as usize;
                 let user = ((rng.next() % 2) as usize) + guild * 2;
-                let hash = (rng.next() % 3) as u64;
+                let hash = rng.next() % 3;
 
                 let mut join_event = join(at);
                 join_event.guild_id = if guild == 0 { GUILD } else { OTHER_GUILD };
@@ -2662,7 +2672,7 @@ mod tests {
                     _ => clock + (roll % 15) as i64,
                 };
                 clock = clock.max(at.min(clock + 20));
-                let hash = (rng.next() % 3) as u64;
+                let hash = rng.next() % 3;
 
                 let found = detector.on_join(join(at));
                 let expected = naive_joins.observe(at, join_window, join_threshold);
@@ -2689,7 +2699,7 @@ mod tests {
                 // Every third step the caller prunes with a clock that is sometimes
                 // behind the events and sometimes ahead of them.
                 if step % 3 == 0 {
-                    let now = clock + if roll % 12 == 0 { 86_400 } else { 0 };
+                    let now = clock + if roll.is_multiple_of(12) { 86_400 } else { 0 };
                     detector.prune(now);
                     naive_joins.prune(now, join_window, join_threshold);
                     naive_spam.prune(now, spam_window, spam_threshold);
@@ -2699,6 +2709,34 @@ mod tests {
     }
 
     // ---- regression: the qa-3 round 1 probes -------------------------------
+
+    #[test]
+    fn a_finding_display_shows_the_code_and_the_count_in_decimal() {
+        // The Display of a finding is what a log line carries, so it must show the
+        // stable code and the count and nothing else. The count is a plain decimal
+        // number, so a reader (and a log scraper) can read it.
+        let finding = Finding::RepeatSpam { count: 255 };
+        assert_eq!(finding.to_string(), "repeat_spam: 255");
+        let finding = Finding::JoinBurst { count: 8 };
+        assert_eq!(finding.to_string(), "join_burst: 8");
+        let finding = Finding::NewAccountJoin { age_days: 6 };
+        assert_eq!(finding.to_string(), "new_account_join: 6");
+        let finding = Finding::MassMention { count: 6 };
+        assert_eq!(finding.to_string(), "mass_mention: 6");
+    }
+
+    #[test]
+    fn a_settings_error_display_shows_the_key_and_the_reason_and_nothing_else() {
+        // The Display of a settings error is what a log line carries. It names the
+        // key and the stable reason code, and it never echoes the value: the error
+        // does not even hold the value, so it cannot be echoed.
+        let error = RaidSettings::parse(with_keys(&[(KEY_REPEAT_COUNT, "S3CR3T-VALUE")]))
+            .expect_err("the parse must fail");
+        assert_eq!(error.to_string(), "RAID_REPEAT_COUNT: not_a_number");
+        let error = RaidSettings::parse(with_keys(&[(KEY_REPEAT_COUNT, "999")]))
+            .expect_err("the parse must fail");
+        assert_eq!(error.to_string(), "RAID_REPEAT_COUNT: out_of_range");
+    }
 
     #[test]
     fn a_filler_hash_does_not_re_arm_the_repeat_spam_detector() {
@@ -3070,7 +3108,10 @@ mod tests {
 
     /// The number of findings with this code in a list of findings.
     fn count_code(findings: &[Finding], code: &str) -> usize {
-        findings.iter().filter(|finding| finding.code() == code).count()
+        findings
+            .iter()
+            .filter(|finding| finding.code() == code)
+            .count()
     }
 
     #[test]
@@ -3225,6 +3266,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_future_join_between_prunes_re_arms_the_burst_but_keeps_the_real_joins() {
+        // The documented limit: the stamp has an empty window of its own, so it
+        // re-arms the burst and one more finding can follow. The real joins
+        // before it are kept, and the next prune drops the stamp.
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "8"), (KEY_JOIN_BURST_SECS, "30")]);
+        let mut detector = Detector::new(settings);
+        let mut fired = 0;
+        for index in 0..8i64 {
+            fired += count_code(&detector.on_join(join(T + index)), "join_burst");
+        }
+        assert_eq!(fired, 1);
+        detector.on_join(join(T + 86_400));
+        assert_eq!(
+            detector.recent_join_count(GUILD),
+            1,
+            "the stamp is the newest"
+        );
+        assert_eq!(
+            detector.oldest_recent_join(GUILD),
+            Some(T),
+            "real joins kept"
+        );
+        let again = count_code(&detector.on_join(join(T + 8)), "join_burst");
+        assert_eq!(again, 1, "the documented limit: one more finding");
+        detector.prune(T + 9);
+        assert_eq!(detector.newest_recent_join(GUILD), Some(T + 8));
+    }
+
     // -----------------------------------------------------------------------
     // Mutation evidence.
     //
@@ -3357,4 +3427,93 @@ mod tests {
     //       a_join_burst_window_slides_forward
     // M60 the spam window edge becomes open
     //       a_message_exactly_at_the_window_edge_still_counts
+    //
+    // The mutations of the third round (the qa-3 round 2 findings). Each one was
+    // applied to this file, the suite was run, and the mutant was restored
+    // afterwards; all 42 were caught.
+    //
+    // M61 the join window is anchored on the guild instead of the event
+    //       a_join_burst_fires_once_and_stays_silent_until_the_window_empties
+    // M62 the join window counts the events after the event as well
+    //       a_seeded_sweep_matches_the_naive_join_model
+    // M63 the join window drops its lower edge
+    //       a_join_burst_window_slides_forward
+    // M64 the join window drops its upper edge
+    //       a_future_join_does_not_erase_the_real_joins_of_its_window
+    // M65 the burst threshold becomes exclusive
+    //       a_future_join_does_not_erase_the_real_joins_of_its_window
+    // M66 the one-finding rule on the join path is removed
+    //       a_future_join_does_not_silence_the_burst_detector_without_a_prune
+    // M67 the burst is never re-armed
+    //       a_join_burst_fires_once_and_stays_silent_until_the_window_empties
+    // M68 the spam run length counts the events after the event as well
+    //       a_seeded_sweep_matches_the_naive_models_across_two_guilds
+    // M69 the spam run length drops its lower edge
+    //       a_message_exactly_at_the_window_edge_still_counts
+    // M70 the spam threshold becomes exclusive
+    //       a_filler_hash_does_not_re_arm_the_repeat_spam_detector
+    // M71 the re-arm happens before the new message is counted
+    //       a_filler_hash_does_not_re_arm_the_repeat_spam_detector
+    // M72 the per-hash re-arm is removed
+    //       a_repeat_spam_fires_once_and_stays_silent_until_the_window_resets
+    // M73 the one-finding rule on the message path is removed
+    //       a_filler_hash_does_not_re_arm_the_repeat_spam_detector
+    // M74 the prune no longer re-arms the burst
+    //       a_prune_that_leaves_a_below_threshold_window_arms_the_burst_again
+    // M75 the prune no longer re-arms the runs
+    //       a_prune_arms_the_run_of_a_hash_whose_run_emptied
+    // M76 the prune keeps the joins stamped after now
+    //       a_future_join_does_not_stretch_the_window_of_a_guild_that_keeps_its_joins
+    // M77 the prune keeps the messages stamped after now
+    //       a_future_message_does_not_stretch_the_window_of_a_user_that_keeps_its_messages
+    // M78 the guild cap never evicts
+    //       the_guild_table_stays_bounded_under_a_flood_of_guilds
+    // M79 the user cap never evicts
+    //       the_detector_keeps_its_memory_bounded_under_a_hostile_flood
+    // M80 the join cap never evicts
+    //       the_join_cap_keeps_the_newest_joins
+    // M81 the message cap never evicts
+    //       the_observation_cap_is_reached_and_the_oldest_is_dropped
+    // M82 the guild scoping of the join state is removed
+    //       a_future_join_does_not_stretch_the_window_of_a_guild_that_keeps_its_joins
+    // M83 the user scoping of the spam state is removed
+    //       a_future_message_does_not_stretch_the_window_of_a_user_that_keeps_its_messages
+    // M84 the bot filter is removed from the join path
+    //       a_bot_join_is_ignored
+    // M85 the bot filter is removed from the message path
+    //       a_bot_message_is_ignored
+    // M86 the zero id filter is removed from the join path
+    //       a_zero_id_event_is_ignored
+    // M87 the mass mention threshold becomes exclusive
+    //       a_mass_mention_fires_at_exactly_the_threshold
+    // M88 the new account threshold becomes inclusive
+    //       a_zero_new_account_days_disables_the_new_account_rule
+    // M89 the account age wraps through `as u32` again
+    //       an_account_older_than_the_u32_range_is_not_a_new_account
+    // M90 the off mode is ignored on the join path
+    //       an_off_detector_finds_nothing_and_stores_nothing
+    // M91 the off mode is ignored on the message path
+    //       an_off_detector_finds_nothing_and_stores_nothing
+    // M92 the mode parser accepts `observe` again
+    //       an_unrecognised_mode_is_off
+    // M93 the settings clamp an out of range value
+    //       a_value_one_outside_the_bound_is_refused
+    // M94 the settings repair a malformed value
+    //       a_malformed_value_is_refused
+    // M95 the detector Debug prints the guild ids again
+    //       the_detector_debug_output_carries_no_id_and_no_hash
+    // M96 the message event Debug prints the hash again
+    //       the_message_event_debug_output_carries_no_id_and_no_hash
+    // M97 the finding Display prints the count as a hex word
+    //       a_finding_display_shows_the_code_and_the_count_in_decimal
+    // M98 the settings error Display grows a second clause
+    //       a_settings_error_display_shows_the_key_and_the_reason_and_nothing_else
+    // M99 the prune keeps the guild states that hold nothing
+    //       a_prune_drops_the_guild_states_that_hold_nothing
+    // M100 the prune keeps the users that hold nothing
+    //       a_prune_drops_a_user_whose_window_emptied
+    // M101 the oldest guild is not dropped first
+    //       the_oldest_guild_is_dropped_first_when_the_guild_cap_is_reached
+    // M102 the oldest user is not dropped first
+    //       the_oldest_tracked_user_is_dropped_first_when_the_user_cap_is_reached
 }
