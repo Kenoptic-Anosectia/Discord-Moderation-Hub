@@ -1,3 +1,4 @@
+use super::*;
 use crate::log_outbox::policy::EnqueueScope;
 use crate::log_outbox::runtime::{EnqueueRequest, LogPayload};
 use crate::log_outbox::store::{LogRow, NewLogRow};
@@ -60,4 +61,64 @@ fn log_row_debug_redacts() {
         next_at: 0,
         state: "pending".into(),
     });
+}
+
+fn config() -> Config {
+    Config {
+        discord_token: String::new(),
+        log_channel_id: CHANNEL,
+        age_role_1: 1,
+        age_role_2: 2,
+        reaction_role_db_path: "unused-reactions.sqlite".into(),
+        staff_role_id: None,
+        tickets: None,
+        ticket_archive_retention: crate::tickets::retention::RetentionPolicy::Disabled,
+        ticket_privacy_lockdown: false,
+        core_db_path: None,
+        guild_id: Some(GUILD),
+        staff_alert_channel_id: None,
+        log_excluded_channel_ids: vec![],
+        log_excluded_category_ids: vec![],
+        protected_role_ids: vec![],
+        invalid_core_keys: vec![],
+    }
+}
+
+fn from_keys(config: &Config, keys: &[(&str, &str)]) -> FeaturePlan {
+    plan_features(
+        &|key| {
+            keys.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).into())
+        },
+        config,
+    )
+}
+
+#[test]
+fn outbox_mode_on_requires_home_guild() {
+    for home in [None, Some(0)] {
+        let mut config = config();
+        config.guild_id = home;
+        assert!(from_keys(&config, &[("LOG_OUTBOX_MODE", "live")])
+            .lines
+            .join("\n")
+            .contains("home_guild_missing"));
+    }
+}
+
+#[test]
+fn outbox_bad_keys_report_codes_and_never_values() {
+    for key in [
+        "LOG_OUTBOX_MODE",
+        "LOG_OUTBOX_MAX_ROWS",
+        "LOG_OUTBOX_MAX_AGE_DAYS",
+    ] {
+        let plan = from_keys(&config(), &[(key, TEXT), ("LOG_OUTBOX_MODE", "live")]);
+        let lines = plan.lines.join("\n");
+        assert!(lines.contains(&format!("{key}: invalid_setting")));
+        for sentinel in [TEXT.to_string(), GUILD.to_string(), CHANNEL.to_string()] {
+            assert!(!lines.contains(&sentinel));
+        }
+    }
 }
