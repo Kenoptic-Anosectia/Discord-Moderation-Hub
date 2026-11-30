@@ -135,9 +135,9 @@ impl fmt::Debug for StarboardSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StarboardSettings")
             .field("mode", &self.mode)
-            .field("channel_configured", &self.channel_id)
+            .field("channel_configured", &self.channel_id.is_some())
             .field("threshold", &self.threshold)
-            .field("excluded_entries", &self.excluded_channel_ids)
+            .field("excluded_entries", &self.excluded_channel_ids.len())
             .finish()
     }
 }
@@ -676,20 +676,6 @@ fn is_valid_jump_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix(JUMP_URL_PREFIX) else {
         return false;
     };
-    !rest.is_empty() && !rest.chars().any(char::is_whitespace)
-}
-
-fn is_valid_image_url(url: &str) -> bool {
-    url.starts_with("https://")
-        && url.len() > "https://".len()
-        && !url.chars().any(char::is_whitespace)
-}
-
-#[allow(unused)]
-fn _unused_old_jump(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix(JUMP_URL_PREFIX) else {
-        return false;
-    };
     let segments: Vec<&str> = rest.split('/').collect();
     if !(2..=3).contains(&segments.len()) {
         return false;
@@ -699,8 +685,9 @@ fn _unused_old_jump(url: &str) -> bool {
         .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
 }
 
-#[allow(unused)]
-fn _unused_new_image(url: &str) -> bool {
+/// Accepts a plain `https://` URL of printable ASCII only, with a host part, at most
+/// [`MAX_IMAGE_URL_LEN`] bytes long.
+fn is_valid_image_url(url: &str) -> bool {
     url.len() <= MAX_IMAGE_URL_LEN
         && url
             .strip_prefix("https://")
@@ -714,6 +701,10 @@ fn truncate_body(text: &str) -> String {
     }
     let keep = MAX_BODY_CHARS - TRUNCATION_MARKER.chars().count();
     let mut out: String = text.chars().take(keep).collect();
+    // Never leave a bare `@` at the cut: its neutralising zero-width space may be cut away.
+    if out.ends_with('@') {
+        out.pop();
+    }
     out.push_str(TRUNCATION_MARKER);
     out
 }
@@ -1186,8 +1177,33 @@ mod tests {
             Event::BoardPostDeleted,
         ];
 
-        for row in &rows {
-            for &event in &events {
+        // Literal expected grid (rows x events), written by hand, NOT derived from decide().
+        // Threshold 3; the Posted row holds count 3.
+        const N: Decision = Decision::NoAction;
+        const P: Decision = Decision::Post;
+        let grid: [[Decision; 7]; 5] = [
+            // none
+            [N, N, P, P, N, N, N],
+            // pending
+            [N, N, P, P, N, N, N],
+            // posted(3)
+            [
+                Decision::UpdateCount(0),
+                Decision::UpdateCount(2),
+                N,
+                Decision::UpdateCount(5),
+                Decision::RemovePostAndRow,
+                N,
+                Decision::MarkRemovedByStaff,
+            ],
+            // deleted
+            [N, N, N, N, N, N, N],
+            // removed by staff
+            [N, N, N, N, N, N, N],
+        ];
+
+        for (ri, row) in rows.iter().enumerate() {
+            for (ei, &event) in events.iter().enumerate() {
                 // Off mode always ignores with ModeOff.
                 assert_eq!(
                     decide(event, row.as_ref(), &off, ok_facts),
@@ -1208,37 +1224,9 @@ mod tests {
                     Decision::Ignore(Reason::Ineligible(Ineligible::Ticket))
                 );
 
-                let expected = match (event, row.as_ref().map(|r| r.state)) {
-                    (Event::SourceEdited, _) => Decision::NoAction,
-                    (Event::SourceDeleted, Some(RowState::Posted)) => Decision::RemovePostAndRow,
-                    (Event::SourceDeleted, _) => Decision::NoAction,
-                    (Event::BoardPostDeleted, Some(RowState::Posted)) => {
-                        Decision::MarkRemovedByStaff
-                    }
-                    (Event::BoardPostDeleted, _) => Decision::NoAction,
-                    (Event::StarsChanged { count }, None | Some(RowState::Pending)) => {
-                        if count >= live.threshold() {
-                            Decision::Post
-                        } else {
-                            Decision::NoAction
-                        }
-                    }
-                    (Event::StarsChanged { count }, Some(RowState::Posted)) => {
-                        let current = row.as_ref().unwrap().count;
-                        if count != current {
-                            Decision::UpdateCount(count)
-                        } else {
-                            Decision::NoAction
-                        }
-                    }
-                    (
-                        Event::StarsChanged { .. },
-                        Some(RowState::Deleted | RowState::RemovedByStaff),
-                    ) => Decision::NoAction,
-                };
-
                 let live_decision = decide(event, row.as_ref(), &live, ok_facts);
                 let shadow_decision = decide(event, row.as_ref(), &shadow, ok_facts);
+                let expected = grid[ri][ei];
                 assert_eq!(live_decision, expected, "event={event:?} row={row:?}");
                 assert_eq!(shadow_decision, live_decision, "shadow must match live");
             }
@@ -1641,6 +1629,18 @@ mod tests {
         assert!(!combined.contains(sentinel_id));
         assert!(!combined.contains(sentinel_text));
         assert!(!combined.contains(sentinel_url));
+    }
+
+    #[test]
+    fn settings_present_but_malformed_value_is_an_error_even_when_mode_is_off() {
+        for (key, bad) in [
+            (KEY_THRESHOLD, "99"),
+            (KEY_CHANNEL_ID, "abc"),
+            (KEY_EXCLUDED_CHANNEL_IDS, "1,x"),
+        ] {
+            let err = StarboardSettings::parse(env(&[(KEY_MODE, "off"), (key, bad)])).unwrap_err();
+            assert_eq!(err.key, key);
+        }
     }
 
     #[test]
@@ -2269,8 +2269,8 @@ mod more_tests {
                         s.count = n;
                     }
                     (Decision::RemovePostAndRow, _) => {
-                        // The source message is gone: no further events can follow.
-                        store = None;
+                        // The source message is gone and the runtime deletes its row: no
+                        // further events can follow, so the sequence ends here.
                         break;
                     }
                     (Decision::MarkRemovedByStaff, _) => {
