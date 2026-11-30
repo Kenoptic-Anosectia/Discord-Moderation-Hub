@@ -51,8 +51,27 @@ impl FilterCode {
         FilterCode::UnverifiedBot,
     ];
 
+    /// Stable code for logs and staff-facing output. Never carries user text.
     pub fn code(self) -> &'static str {
-        ""
+        match self {
+            FilterCode::NoAvatar => "JG_NO_AVATAR",
+            FilterCode::YoungAccount => "JG_YOUNG_ACCOUNT",
+            FilterCode::AdName => "JG_AD_NAME",
+            FilterCode::UsernameList => "JG_USERNAME_LIST",
+            FilterCode::BotAdded => "JG_BOT_ADDED",
+            FilterCode::UnverifiedBot => "JG_UNVERIFIED_BOT",
+        }
+    }
+
+    fn action_key(self) -> &'static str {
+        match self {
+            FilterCode::NoAvatar => KEY_NO_AVATAR,
+            FilterCode::YoungAccount => KEY_YOUNG_ACCOUNT,
+            FilterCode::AdName => KEY_AD_NAME,
+            FilterCode::UsernameList => KEY_USERNAME_LIST_ACTION,
+            FilterCode::BotAdded => KEY_BOT_ADDED,
+            FilterCode::UnverifiedBot => KEY_UNVERIFIED_BOT,
+        }
     }
 }
 
@@ -136,11 +155,48 @@ impl fmt::Debug for JoinGateSettings {
 }
 
 impl JoinGateSettings {
-    pub fn from_lookup<F>(_lookup: F) -> Result<Self, SettingsError>
+    /// Reads and validates every key through `lookup`. An unset or blank key takes its
+    /// default. The first bad value is returned as an error naming the KEY only.
+    pub fn from_lookup<F>(lookup: F) -> Result<Self, SettingsError>
     where
         F: Fn(&str) -> Option<String>,
     {
-        Ok(Self::default())
+        let get = |key: &str| lookup(key).filter(|v| !v.trim().is_empty());
+        let mut s = Self::default();
+        if let Some(raw) = get(KEY_MODE) {
+            s.mode = match raw.trim().to_ascii_lowercase().as_str() {
+                "live" => Mode::Live,
+                "shadow" => Mode::Shadow,
+                _ => Mode::Off,
+            };
+        }
+        for code in FilterCode::ALL {
+            let key = code.action_key();
+            if let Some(raw) = get(key) {
+                s.actions[code as usize] = match raw.trim().to_ascii_lowercase().as_str() {
+                    "off" => FilterAction::Off,
+                    "log" => FilterAction::Log,
+                    "pending" => FilterAction::Pending,
+                    "timeout" => FilterAction::Timeout,
+                    "kick" => FilterAction::Kick,
+                    _ => return Err(SettingsError::new(key, SettingsErrorKind::Invalid)),
+                };
+            }
+        }
+        if let Some(raw) = get(KEY_MIN_ACCOUNT_DAYS) {
+            let n = parse_int(KEY_MIN_ACCOUNT_DAYS, &raw, 1, 365)?;
+            s.min_account_days = n as u32;
+        }
+        if let Some(raw) = get(KEY_TIMEOUT_SECS) {
+            s.timeout_secs = parse_int(KEY_TIMEOUT_SECS, &raw, 60, MAX_TIMEOUT_SECS)?;
+        }
+        if let Some(raw) = get(KEY_USERNAME_PATTERNS) {
+            s.username_patterns = parse_patterns(&raw)?;
+        }
+        if let Some(raw) = get(KEY_BOT_ADD_ALLOW_USER_IDS) {
+            s.bot_add_allow = parse_ids(&raw)?;
+        }
+        Ok(s)
     }
 
     pub fn action_for(&self, code: FilterCode) -> FilterAction {
@@ -190,15 +246,287 @@ pub struct Decision {
     pub shadow: bool,
 }
 
-pub fn normalise(name: &str) -> String {
-    name.to_string()
+const MAX_TIMEOUT_SECS: u64 = 2_419_200;
+const MAX_PATTERNS: usize = 50;
+const MAX_PATTERN_CHARS: usize = 64;
+const MAX_ALLOWED_ADDERS: usize = 20;
+const SECONDS_PER_DAY: i128 = 86_400;
+
+impl SettingsError {
+    fn new(key: &'static str, kind: SettingsErrorKind) -> Self {
+        Self { key, kind }
+    }
 }
 
-pub fn decide(_settings: &JoinGateSettings, _facts: &JoinFacts) -> Decision {
+/// Parses a plain decimal integer (digits only) and checks `min..=max`.
+fn parse_int(key: &'static str, raw: &str, min: u64, max: u64) -> Result<u64, SettingsError> {
+    let t = raw.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SettingsError::new(key, SettingsErrorKind::Invalid));
+    }
+    match t.parse::<u64>() {
+        Ok(n) if (min..=max).contains(&n) => Ok(n),
+        _ => Err(SettingsError::new(key, SettingsErrorKind::OutOfRange)),
+    }
+}
+
+fn parse_patterns(raw: &str) -> Result<Vec<UsernamePattern>, SettingsError> {
+    let key = KEY_USERNAME_PATTERNS;
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() > MAX_PATTERNS {
+        return Err(SettingsError::new(key, SettingsErrorKind::TooMany));
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        let chars = part.chars().count();
+        if chars == 0 {
+            return Err(SettingsError::new(key, SettingsErrorKind::Invalid));
+        }
+        if chars > MAX_PATTERN_CHARS {
+            return Err(SettingsError::new(key, SettingsErrorKind::OutOfRange));
+        }
+        let mut it = part.chars();
+        let first = it.next().unwrap_or(' ');
+        let (op, body) = match first {
+            '=' => (PatternOp::Exact, it.as_str()),
+            '$' => (PatternOp::EndsWith, it.as_str()),
+            '^' => (PatternOp::StartsWith, it.as_str()),
+            _ => (PatternOp::Contains, part),
+        };
+        let text = normalise(body);
+        if text.is_empty() {
+            // an empty body would match every name
+            return Err(SettingsError::new(key, SettingsErrorKind::Invalid));
+        }
+        out.push(UsernamePattern { op, text });
+    }
+    Ok(out)
+}
+
+fn parse_ids(raw: &str) -> Result<Vec<u64>, SettingsError> {
+    let key = KEY_BOT_ADD_ALLOW_USER_IDS;
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() > MAX_ALLOWED_ADDERS {
+        return Err(SettingsError::new(key, SettingsErrorKind::TooMany));
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        let ok = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        match part.parse::<u64>() {
+            Ok(id) if ok && id != 0 => out.push(id),
+            _ => return Err(SettingsError::new(key, SettingsErrorKind::Invalid)),
+        }
+    }
+    Ok(out)
+}
+
+/// Characters removed before matching: zero-width and invisible format characters,
+/// variation selectors, tag characters, combining marks and control characters.
+fn is_dropped(c: char) -> bool {
+    c.is_control()
+        || matches!(c as u32,
+            0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x3164 | 0xFEFF
+            | 0xFFA0
+            | 0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x180B..=0x180F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xE0000..=0xE007F
+            | 0xE0100..=0xE01EF)
+}
+
+/// Folds one character to its canonical look-alike, or `None` when it is stripped.
+fn fold_char(c: char) -> Option<char> {
+    // Full-width ASCII forms fold to plain ASCII (the NFKC part std can do).
+    let c = match c as u32 {
+        0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        _ => c,
+    };
+    if is_dropped(c) || c.is_whitespace() || matches!(c, '.' | '_' | '-') {
+        return None;
+    }
+    Some(match c {
+        '0' => 'o',
+        '1' => 'l',
+        '3' => 'e',
+        '4' => 'a',
+        '5' => 's',
+        '@' => 'a',
+        '$' => 's',
+        // Cyrillic letters that look like Latin ones
+        '\u{0430}' => 'a',
+        '\u{0435}' => 'e',
+        '\u{043E}' => 'o',
+        '\u{0440}' => 'p',
+        '\u{0441}' => 'c',
+        '\u{0445}' => 'x',
+        '\u{0443}' => 'y',
+        '\u{0456}' => 'i',
+        other => other,
+    })
+}
+
+/// Folds a name for matching: lowercase, drop invisible and combining characters, map common
+/// look-alikes and strip spaces and `._-`. Total and idempotent.
+pub fn normalise(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        let c = match c as u32 {
+            0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            _ => c,
+        };
+        for lower in c.to_lowercase() {
+            if let Some(f) = fold_char(lower) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
+/// Like [`normalise`] but keeps dots, so `.gg/` can be told apart from `gg/`.
+fn normalise_keep_dots(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        let c = match c as u32 {
+            0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            _ => c,
+        };
+        for lower in c.to_lowercase() {
+            if lower == '.' {
+                out.push('.');
+            } else if let Some(f) = fold_char(lower) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
+/// The ad filter also treats `i` and `l` as the same letter, so `d1sc0rd` (which folds to
+/// `dlscord`) still equals `discord`.
+fn ad_skeleton(s: &str) -> String {
+    s.replace('i', "l")
+}
+
+fn ad_patterns() -> [String; 4] {
+    [
+        "discord.gg/",
+        "discord.com/invite",
+        "discordapp.com/invite",
+        "dsc.gg/",
+    ]
+    .map(|p| ad_skeleton(&normalise(p)))
+}
+
+fn has_ad(name: &str) -> bool {
+    let folded = ad_skeleton(&normalise(name));
+    if ad_patterns().iter().any(|p| folded.contains(p.as_str())) {
+        return true;
+    }
+    // `.gg/` followed by two or more alphanumerics, with the dot still required.
+    let dotted = normalise_keep_dots(name);
+    let mut rest = dotted.as_str();
+    while let Some(pos) = rest.find(".gg/") {
+        let after = &rest[pos + 4..];
+        if after
+            .chars()
+            .take(2)
+            .filter(|c| c.is_alphanumeric())
+            .count()
+            == 2
+        {
+            return true;
+        }
+        rest = &rest[pos + 1..];
+    }
+    false
+}
+
+fn pattern_matches(p: &UsernamePattern, text: &str) -> bool {
+    match p.op {
+        PatternOp::Contains => text.contains(p.text.as_str()),
+        PatternOp::Exact => text == p.text,
+        PatternOp::EndsWith => text.ends_with(p.text.as_str()),
+        PatternOp::StartsWith => text.starts_with(p.text.as_str()),
+    }
+}
+
+fn is_young(settings: &JoinGateSettings, facts: &JoinFacts) -> bool {
+    match facts.account_created_at {
+        None => true,
+        Some(created) => {
+            let age = i128::from(facts.at) - i128::from(created);
+            age < i128::from(settings.min_account_days) * SECONDS_PER_DAY
+        }
+    }
+}
+
+fn triggers(code: FilterCode, settings: &JoinGateSettings, facts: &JoinFacts) -> bool {
+    match code {
+        FilterCode::NoAvatar => !facts.is_bot && facts.has_avatar == Tri::No,
+        FilterCode::YoungAccount => !facts.is_bot && is_young(settings, facts),
+        FilterCode::AdName => {
+            !facts.is_bot && (has_ad(&facts.username) || has_ad(&facts.display_name))
+        }
+        FilterCode::UsernameList => {
+            if facts.is_bot || settings.username_patterns.is_empty() {
+                return false;
+            }
+            let names = [normalise(&facts.username), normalise(&facts.display_name)];
+            settings
+                .username_patterns
+                .iter()
+                .any(|p| names.iter().any(|n| pattern_matches(p, n)))
+        }
+        FilterCode::BotAdded => {
+            facts.is_bot
+                && !facts
+                    .added_by
+                    .is_some_and(|id| settings.bot_add_allow.contains(&id))
+        }
+        FilterCode::UnverifiedBot => facts.is_bot && facts.bot_verified == Tri::No,
+    }
+}
+
+/// Decides what the join gate would do for one joining account or added bot. Pure and total.
+pub fn decide(settings: &JoinGateSettings, facts: &JoinFacts) -> Decision {
+    if settings.mode == Mode::Off {
+        return Decision {
+            action: Action::Allow,
+            matched: Vec::new(),
+            shadow: false,
+        };
+    }
+    let mut matched = Vec::new();
+    let mut worst = FilterAction::Off;
+    for code in FilterCode::ALL {
+        let configured = settings.action_for(code);
+        if configured != FilterAction::Off && triggers(code, settings, facts) {
+            matched.push(code);
+            worst = worst.max(configured);
+        }
+    }
+    let action = match worst {
+        FilterAction::Off => Action::Allow,
+        FilterAction::Log => Action::Log,
+        FilterAction::Pending => Action::Pending,
+        FilterAction::Timeout => Action::Timeout {
+            secs: settings.timeout_secs,
+        },
+        FilterAction::Kick => Action::Kick,
+    };
     Decision {
-        action: Action::Allow,
-        matched: Vec::new(),
-        shadow: false,
+        action,
+        matched,
+        shadow: settings.mode == Mode::Shadow,
     }
 }
 
@@ -468,7 +796,8 @@ mod tests {
         let hits = [
             "join discord.gg/abc",
             "discord.gg/",
-            "d1sc0rd . gg / x1",
+            "d1sc0rd . gg /",
+            "D1SC0RDAPP.com/1nvite/zz",
             "Discord.com/invite/zz",
             "discordapp.com/invite/zz",
             "dsc.gg/cool",
@@ -925,7 +1254,7 @@ mod tests {
             let name: String = (0..len)
                 .map(|_| {
                     let r = rng.next();
-                    if r % 3 == 0 {
+                    if r.is_multiple_of(3) {
                         char::from_u32((rng.next() % 0x11_0000) as u32).unwrap_or('?')
                     } else {
                         pool[(r as usize) % pool.len()]
