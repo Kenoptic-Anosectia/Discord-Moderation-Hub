@@ -537,11 +537,13 @@ impl fmt::Display for Finding {
 struct GuildState {
     /// The remembered join times of this guild, oldest first.
     joins: Vec<i64>,
-    /// True while the join burst has NOT yet been reported for the current window.
+    /// True while the join burst is reported.
     ///
-    /// The flag is set once the threshold is reached and cleared only when the
-    /// window empties below the threshold again, so one burst produces one finding.
+    /// The flag is set when the threshold is first reached and is lifted only by the
+    /// event path (see `Detector::record_join`), so one burst produces one finding.
     burst_reported: bool,
+    /// The newest stamp of the reported burst; meaningful only while it is reported.
+    reported_at: i64,
 }
 
 impl GuildState {
@@ -581,14 +583,12 @@ impl GuildState {
 struct UserState {
     /// The remembered message times and their hashes, oldest first.
     observations: Vec<(i64, u64)>,
-    /// The hashes whose run is currently reported, with the time of the newest
-    /// message of that run.
+    /// The hashes whose run is currently reported, with the newest stamp of that run.
     ///
     /// The one-finding rule belongs to the RUN of one hash, not to the user: a run
-    /// is reported once when it reaches the threshold and stays reported until that
-    /// run drops below the threshold again. A different hash is a different run, and
-    /// a filler hash in between must not re-arm a run that is still above the
-    /// threshold.
+    /// is reported once when it reaches the threshold and stays reported until the
+    /// event path lifts it (see `Detector::record_message`). A different hash is a
+    /// different run, and a filler hash in between must not re-arm a run.
     reported: Vec<(u64, i64)>,
 }
 
@@ -598,22 +598,24 @@ impl UserState {
         self.reported.iter().any(|(reported, _)| *reported == hash)
     }
 
-    /// Marks the run of this hash as reported, with the time of the message that
-    /// completed it.
+    /// Marks the run of this hash as reported, or moves its newest stamp forward.
+    /// The stamp never moves back.
     fn mark_reported(&mut self, hash: u64, at: i64) {
         match self
             .reported
             .iter_mut()
             .find(|(reported, _)| *reported == hash)
         {
-            Some(entry) => entry.1 = at,
+            Some(entry) => entry.1 = entry.1.max(at),
             None => self.reported.push((hash, at)),
         }
     }
 
-    /// Forgets the run of this hash, so it is armed again.
-    fn forget_reported(&mut self, hash: u64) {
-        self.reported.retain(|(reported, _)| *reported != hash);
+    /// Lifts the report of this hash when `at` is not earlier than the newest stamp
+    /// of the reported run. An earlier (late) stamp leaves the report alone.
+    fn lift_reported(&mut self, hash: u64, at: i64) {
+        self.reported
+            .retain(|(reported, since)| *reported != hash || at < *since);
     }
 
     /// Remembers one message, oldest first, and drops the oldest ones when the
@@ -791,50 +793,47 @@ impl Detector {
     /// A guild whose window emptied is dropped too, so the guild table cannot grow
     /// without limit.
     ///
-    /// The prune is NOT optional for a caller that wants a bounded state: the event
-    /// path never ages the remembered state out, because it cannot know the current
-    /// time. A caller that only ever feeds events therefore sees the remembered
-    /// state grow until the caps drop the oldest entries. A caller that calls
-    /// `prune(now)` regularly keeps the state small and gets the window edges
-    /// exactly.
+    /// The prune only EVICTS. It never lifts the report of a burst or a run that
+    /// still holds events, so the findings do not depend on when or how often it is
+    /// called. `now` is the eviction horizon: the caller promises that no later event
+    /// is stamped before `now` and that no stored stamp is later than `now` (a stamp
+    /// later than `now` is dropped). A caller that only feeds events sees the state
+    /// grow until the caps drop the oldest entries.
     pub fn prune(&mut self, now: i64) {
         if self.settings.is_off() {
             return;
         }
         let join_width = i64::from(self.settings.join_burst_secs);
-        let join_threshold = self.settings.join_burst_count;
         let join_cutoff = now.saturating_sub(join_width);
         for state in self.guilds.values_mut() {
             state.joins.retain(|at| *at >= join_cutoff && *at <= now);
-            // A window that holds fewer joins than the threshold is not a burst any
-            // more, so the detector is armed again.
-            if state.joins.len() < join_threshold as usize {
-                state.burst_reported = false;
-            }
+            // The prune only evicts. It never lifts a report, because it cannot know
+            // whether the next join keeps the window at the threshold. The one
+            // exception is a stamp the clock has not reached: the report is anchored
+            // no later than `now`, so a future stamp cannot hold it for ever.
+            state.reported_at = state.reported_at.min(now);
         }
         // A guild that holds no join left is dropped, so its state does not stay in
         // the table for ever.
         self.guilds.retain(|_, state| !state.joins.is_empty());
         let spam_width = i64::from(self.settings.repeat_window_secs);
-        let spam_threshold = self.settings.repeat_count;
         let spam_cutoff = now.saturating_sub(spam_width);
         for state in self.users.values_mut() {
             state
                 .observations
                 .retain(|(at, _)| *at >= spam_cutoff && *at <= now);
-            // A run that dropped below the threshold is armed again.
-            let reported = &mut state.reported;
+            // A run with no message left is gone. A run that still holds messages
+            // stays reported, whatever it holds: only the event path lifts a report.
             let observations = &state.observations;
-            reported.retain(|(hash, _)| {
-                observations
-                    .iter()
-                    .filter(|(at, observed)| *observed == *hash && *at >= spam_cutoff && *at <= now)
-                    .count()
-                    >= spam_threshold as usize
-            });
+            state
+                .reported
+                .retain(|(hash, _)| observations.iter().any(|(_, observed)| observed == hash));
+            for (_, since) in &mut state.reported {
+                *since = (*since).min(now);
+            }
         }
         // A user with no observation left is dropped, so its reported runs go with
-        // it and the detector is armed again for that user.
+        // it.
         self.users.retain(|_, state| !state.observations.is_empty());
     }
 
@@ -962,15 +961,21 @@ impl Detector {
 
         let count = state.count_in_window(event.at, width);
         if count < threshold {
-            // The window holds fewer joins than the threshold, so the detector is
-            // armed again.
-            state.burst_reported = false;
+            // The window of THIS join, which includes the join itself, holds fewer
+            // joins than the threshold. That lifts the report, but only for a join
+            // that is not earlier than the reported burst: a late stamp is not
+            // evidence that the burst is over.
+            if state.burst_reported && event.at >= state.reported_at {
+                state.burst_reported = false;
+            }
             return None;
         }
         if state.burst_reported {
+            state.reported_at = state.reported_at.max(event.at);
             return None;
         }
         state.burst_reported = true;
+        state.reported_at = event.at;
         Some(count)
     }
 
@@ -1007,10 +1012,10 @@ impl Detector {
 
         let count = state.run_length(event.at, width, event.content_hash);
         if count < threshold {
-            // The run of this hash is below the threshold, so it is armed again. The
-            // count INCLUDES the message that was just recorded, so a run that is
-            // still at the threshold is never re-armed by this message.
-            state.forget_reported(event.content_hash);
+            // The count INCLUDES the message that was just recorded, so a run that is
+            // still at the threshold is never lifted by this message. A late stamp
+            // is not evidence that the run is over either.
+            state.lift_reported(event.content_hash, event.at);
             return None;
         }
         if state.is_reported(event.content_hash) {
@@ -3655,7 +3660,8 @@ mod tests {
             detector.on_message(message(T + index, 0xAAAA));
         }
         detector.prune(T + 22);
-        assert_eq!(detector.observation_count(GUILD, USER), 2);
+        // The window [T + 2, T + 22] keeps three of the five messages.
+        assert_eq!(detector.observation_count(GUILD, USER), 3);
         assert!(
             !detector.spam_is_armed(GUILD, USER),
             "the prune must not re-arm"
