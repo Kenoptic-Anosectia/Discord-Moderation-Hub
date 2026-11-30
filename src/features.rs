@@ -1805,6 +1805,9 @@ impl JobStarter for TokioJobStarter {
 mod tests;
 
 #[cfg(test)]
+mod al2_tests;
+
+#[cfg(test)]
 mod wiring_tests;
 
 #[cfg(test)]
