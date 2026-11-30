@@ -100,8 +100,7 @@ impl From<rusqlite::Error> for StoreError {
 
 /// One pending audit-log message.
 ///
-/// `Debug` is derived but the payload is deliberately NOT printed: this struct is the
-/// only thing that holds message text, and its `Debug` output must never leak it.
+/// `Debug` prints no identifiers or payload content.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LogRow {
     /// The row id. Stable for the life of the row.
@@ -125,20 +124,14 @@ pub struct LogRow {
 impl std::fmt::Debug for LogRow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LogRow")
-            .field("id", &self.id)
-            .field("guild", &self.guild)
-            .field("channel", &self.channel)
             .field("payload", &"<redacted>")
-            .field("created_at", &self.created_at)
             .field("attempts", &self.attempts)
-            .field("next_at", &self.next_at)
-            .field("state", &self.state)
             .finish()
     }
 }
 
 /// What a caller wants stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct NewLogRow<'a> {
     /// The guild the message belongs to.
     pub guild: u64,
@@ -158,6 +151,12 @@ pub struct NewLogRow<'a> {
     pub max_rows: u32,
     /// The maximum payload size in bytes.
     pub max_payload_bytes: usize,
+}
+
+impl std::fmt::Debug for NewLogRow<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewLogRow").finish_non_exhaustive()
+    }
 }
 
 /// The raw columns of one row, as they come out of SQLite.

@@ -81,6 +81,7 @@ struct WiredFeatures {
     /// The running `/embed` runtime. `None` when embeds are off or were dropped at start-up.
     embeds: Option<Arc<embeds::discord::EmbedRuntime>>,
     bump: Option<Arc<bump::discord::BumpRuntime>>,
+    log_outbox: Option<Arc<log_outbox::wiring::Handle>>,
 }
 
 /// The feature registry as the running bot uses it.
@@ -1724,16 +1725,29 @@ async fn log_to_channel_with_files(
     log_channel_id: u64,
     embed: CreateEmbed,
     files: Vec<CreateAttachment>,
+    route: log_outbox::wiring::Route,
+    outbox: Option<Arc<log_outbox::wiring::Handle>>,
 ) -> Result<(), Box<serenity::Error>> {
-    let channel_id = serenity::ChannelId::new(log_channel_id);
-
-    let mut message = CreateMessage::new().embed(embed);
-    for file in files {
-        message = message.add_file(file);
-    }
-
-    channel_id.send_message(&ctx.http, message).await?;
-    Ok(())
+    let had_files = !files.is_empty();
+    log_outbox::wiring::send_with_fallback(
+        embed,
+        |embed| async move {
+            let channel_id = serenity::ChannelId::new(log_channel_id);
+            let mut message = CreateMessage::new().embed(embed);
+            for file in files {
+                message = message.add_file(file);
+            }
+            channel_id.send_message(&ctx.http, message).await?;
+            Ok(())
+        },
+        outbox.map(|handle| {
+            move |embed| {
+                handle.defer_failure(ctx.clone(), log_channel_id, route, embed, had_files);
+                std::future::ready(())
+            }
+        }),
+    )
+    .await
 }
 
 fn build_author(name: &str, avatar_url: Option<&str>) -> CreateEmbedAuthor {
@@ -1968,18 +1982,79 @@ async fn insert_cache(data: &Data, message_id: serenity::MessageId, cached: Cach
     cache.insert(message_id, cached);
 }
 
+tokio::task_local! {
+    static AUDIT_OUTBOX: (Arc<log_outbox::wiring::Handle>, Option<u64>);
+}
+
 async fn log_to_channel(
     ctx: &serenity::Context,
     log_channel_id: u64,
     embed: CreateEmbed,
 ) -> Result<(), Box<serenity::Error>> {
-    let channel_id = serenity::ChannelId::new(log_channel_id);
+    if let Ok((handle, guild)) = AUDIT_OUTBOX.try_with(Clone::clone) {
+        return log_to_channel_with_files(
+            ctx,
+            log_channel_id,
+            embed,
+            vec![],
+            log_outbox::wiring::Route::Metadata(guild),
+            Some(handle),
+        )
+        .await;
+    }
+    log_to_channel_best_effort(ctx, log_channel_id, embed).await
+}
 
-    channel_id
-        .send_message(&ctx.http, CreateMessage::new().embed(embed))
-        .await?;
+async fn log_message_event_to_channel(
+    ctx: &serenity::Context,
+    destination: u64,
+    embed: CreateEmbed,
+    files: Vec<CreateAttachment>,
+    origin: (Option<serenity::GuildId>, serenity::ChannelId),
+    outbox: Option<Arc<log_outbox::wiring::Handle>>,
+) -> Result<(), Box<serenity::Error>> {
+    log_to_channel_with_files(
+        ctx,
+        destination,
+        embed,
+        files,
+        log_outbox::wiring::Route::Message {
+            guild: origin.0.map(|id| id.get()),
+            channel: origin.1.get(),
+        },
+        outbox,
+    )
+    .await
+}
 
-    Ok(())
+async fn log_to_channel_best_effort(
+    ctx: &impl AuditPost,
+    log_channel_id: u64,
+    embed: CreateEmbed,
+) -> Result<(), Box<serenity::Error>> {
+    ctx.post_audit(log_channel_id, CreateMessage::new().embed(embed))
+        .await
+}
+
+trait AuditPost {
+    fn post_audit(
+        &self,
+        destination: u64,
+        message: CreateMessage,
+    ) -> impl std::future::Future<Output = Result<(), Box<serenity::Error>>> + Send;
+}
+
+impl AuditPost for serenity::Context {
+    async fn post_audit(
+        &self,
+        destination: u64,
+        message: CreateMessage,
+    ) -> Result<(), Box<serenity::Error>> {
+        serenity::ChannelId::new(destination)
+            .send_message(&self.http, message)
+            .await?;
+        Ok(())
+    }
 }
 
 async fn find_recent_audit_actor(
@@ -2609,6 +2684,7 @@ fn app_wiring(
             safeword: safeword.filter(|_| decided.safeword_active),
             embeds: embeds.filter(|_| decided.embeds_active),
             bump: bump.filter(|_| decided.bump_active),
+            log_outbox: None,
         },
     }
 }
@@ -2767,7 +2843,22 @@ async fn log_event(
     // must not reach the guild log channel. Its content must never appear there either, so
     // the whole logger body - cache insertion, embed construction and the log write - runs
     // only behind this guard.
-    let outcome = guarded_log(event, || log_event_body(ctx, event, data)).await;
+    let outcome = guarded_log(event, || async {
+        let body = log_event_body(ctx, event, data);
+        if let Some(handle) = &data.wired.log_outbox {
+            let guild = match (event, features::event_guild(event)) {
+                (serenity::FullEvent::GuildEmojisUpdate { guild_id, .. }, _) => {
+                    Some(guild_id.get())
+                }
+                (_, features::EventGuild::Guild(id)) => Some(id),
+                _ => None,
+            };
+            AUDIT_OUTBOX.scope((handle.clone(), guild), body).await
+        } else {
+            body.await
+        }
+    })
+    .await;
     outcome.unwrap_or(Ok(()))
 }
 
@@ -2885,6 +2976,8 @@ async fn log_event_body(
             deleted_message_id,
             guild_id,
         } => {
+            let origin = (*guild_id, *channel_id);
+            let outbox = data.wired.log_outbox.clone();
             let cached = data.message_cache.write().await.remove(deleted_message_id);
 
             if let Some(cached) = cached {
@@ -2927,7 +3020,15 @@ async fn log_event_body(
                         .footer(build_log_footer())
                         .timestamp(event_time);
 
-                    let _ = log_to_channel(&ctx, log_channel_id, embed).await;
+                    let _ = log_message_event_to_channel(
+                        &ctx,
+                        log_channel_id,
+                        embed,
+                        vec![],
+                        origin,
+                        outbox,
+                    )
+                    .await;
                 });
             } else {
                 let embed = CreateEmbed::new()
@@ -2948,14 +3049,22 @@ async fn log_event_body(
                     .footer(build_log_footer())
                     .timestamp(serenity::Timestamp::now());
 
-                let _ = log_to_channel(ctx, log_channel_id, embed).await;
+                let _ = log_message_event_to_channel(
+                    ctx,
+                    log_channel_id,
+                    embed,
+                    vec![],
+                    origin,
+                    outbox,
+                )
+                .await;
             }
         }
 
         serenity::FullEvent::MessageDeleteBulk {
             channel_id,
             multiple_deleted_messages_ids,
-            guild_id: _,
+            guild_id,
         } => {
             if channel_id.get() == log_channel_id {
                 return Ok(());
@@ -2997,7 +3106,15 @@ async fn log_event_body(
                 .footer(build_log_footer())
                 .timestamp(serenity::Timestamp::now());
 
-            let _ = log_to_channel(ctx, log_channel_id, embed).await;
+            let _ = log_message_event_to_channel(
+                ctx,
+                log_channel_id,
+                embed,
+                vec![],
+                (*guild_id, *channel_id),
+                data.wired.log_outbox.clone(),
+            )
+            .await;
         }
 
         serenity::FullEvent::MessageUpdate {
@@ -3152,6 +3269,13 @@ async fn log_event_body(
                 .footer(build_log_footer())
                 .timestamp(serenity::Timestamp::now());
 
+            let origin = (
+                event
+                    .guild_id
+                    .or_else(|| new.as_ref().and_then(|message| message.guild_id)),
+                event.channel_id,
+            );
+            let outbox = data.wired.log_outbox.clone();
             if embeds_changed {
                 let mut files = Vec::new();
 
@@ -3163,9 +3287,19 @@ async fn log_event_body(
                     files.push(json_bytes_file("after_embeds.json", &after_embed_json));
                 }
 
-                let _ = log_to_channel_with_files(ctx, log_channel_id, embed, files).await;
+                let _ =
+                    log_message_event_to_channel(ctx, log_channel_id, embed, files, origin, outbox)
+                        .await;
             } else {
-                let _ = log_to_channel(ctx, log_channel_id, embed).await;
+                let _ = log_message_event_to_channel(
+                    ctx,
+                    log_channel_id,
+                    embed,
+                    vec![],
+                    origin,
+                    outbox,
+                )
+                .await;
             }
 
             let cached = CachedMessage {
@@ -3267,7 +3401,7 @@ async fn log_event_body(
                 .footer(build_log_footer())
                 .timestamp(serenity::Timestamp::now());
 
-            let _ = log_to_channel(ctx, log_channel_id, embed).await;
+            let _ = log_to_channel_best_effort(ctx, log_channel_id, embed).await;
         }
 
         serenity::FullEvent::ChannelDelete {
@@ -3293,7 +3427,7 @@ async fn log_event_body(
                 .footer(build_log_footer())
                 .timestamp(serenity::Timestamp::now());
 
-            let _ = log_to_channel(ctx, log_channel_id, embed).await;
+            let _ = log_to_channel_best_effort(ctx, log_channel_id, embed).await;
         }
 
         serenity::FullEvent::ChannelUpdate { old, new } => {
@@ -3353,7 +3487,7 @@ async fn log_event_body(
                 .footer(build_log_footer())
                 .timestamp(serenity::Timestamp::now());
 
-            let _ = log_to_channel(ctx, log_channel_id, embed).await;
+            let _ = log_to_channel_best_effort(ctx, log_channel_id, embed).await;
         }
 
         serenity::FullEvent::GuildRoleCreate { new } => {
@@ -3772,7 +3906,7 @@ async fn log_event_body(
                 .footer(build_log_footer())
                 .timestamp(serenity::Timestamp::now());
 
-            let _ = log_to_channel(ctx, log_channel_id, embed).await;
+            let _ = log_to_channel_best_effort(ctx, log_channel_id, embed).await;
         }
 
         serenity::FullEvent::InviteDelete { data } => {
@@ -3788,7 +3922,7 @@ async fn log_event_body(
                 .footer(build_log_footer())
                 .timestamp(serenity::Timestamp::now());
 
-            let _ = log_to_channel(ctx, log_channel_id, embed).await;
+            let _ = log_to_channel_best_effort(ctx, log_channel_id, embed).await;
         }
 
         serenity::FullEvent::GuildBanAddition {
@@ -3987,7 +4121,7 @@ async fn log_event_body(
                 .footer(build_log_footer())
                 .timestamp(serenity::Timestamp::now());
 
-            let _ = log_to_channel(ctx, log_channel_id, embed).await;
+            let _ = log_to_channel_best_effort(ctx, log_channel_id, embed).await;
         }
 
         serenity::FullEvent::AutoModRuleUpdate { rule } => {
@@ -4031,7 +4165,7 @@ async fn log_event_body(
                 .footer(build_log_footer())
                 .timestamp(serenity::Timestamp::now());
 
-            let _ = log_to_channel(ctx, log_channel_id, embed).await;
+            let _ = log_to_channel_best_effort(ctx, log_channel_id, embed).await;
         }
 
         serenity::FullEvent::AutoModRuleDelete { rule } => {
@@ -4061,7 +4195,7 @@ async fn log_event_body(
                 .footer(build_log_footer())
                 .timestamp(serenity::Timestamp::now());
 
-            let _ = log_to_channel(ctx, log_channel_id, embed).await;
+            let _ = log_to_channel_best_effort(ctx, log_channel_id, embed).await;
         }
 
         _ => {}
@@ -4163,7 +4297,11 @@ async fn main() -> Result<(), Error> {
     let plan = Arc::new(features::plan_features(
         &|key| match std::env::var(key) {
             Ok(value) => Some(value),
-            Err(std::env::VarError::NotUnicode(_)) if key.starts_with("BUMP_") => Some("\0".into()),
+            Err(std::env::VarError::NotUnicode(_))
+                if key.starts_with("BUMP_") || key.starts_with("LOG_OUTBOX_") =>
+            {
+                Some("\0".into())
+            }
             Err(_) => None,
         },
         &config,
@@ -4219,7 +4357,10 @@ async fn main() -> Result<(), Error> {
                     }
                     if config.ticket_privacy_lockdown { println!("Ticket privacy lockdown: channel events in private ticket scope are skipped fail-closed; ticket opening remains gated."); }
 
-                    let feature_settings = features::Settings::from_config(&config);
+                    let mut feature_settings = features::Settings::from_config(&config);
+                    if let Some(path) = plan.log_outbox.as_ref().and_then(|outbox| outbox.ticket_path.as_ref()) {
+                        feature_settings.reserved_db_paths.push(std::path::PathBuf::from(path));
+                    }
                     println!("{}", feature_settings.summary());
                     for line in &plan.lines {
                         println!("{line}");
@@ -4293,13 +4434,14 @@ async fn main() -> Result<(), Error> {
                         println!("{line}");
                     }
                     let _ = features_slot.set(features.clone());
-                    let wiring = app_wiring(
+                    let mut wiring = app_wiring(
                         &plan,
                         &|name| features.is_active(name),
                         safeword,
                         embeds,
                         bump,
                     );
+                    wiring.wired.log_outbox = composed.log_outbox.filter(|_| features.is_active(log_outbox::wiring::NAME));
 
                     Ok(build_data(
                         config,

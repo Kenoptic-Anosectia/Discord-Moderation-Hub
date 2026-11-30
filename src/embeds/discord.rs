@@ -1619,6 +1619,7 @@ mod tests {
             welcome: None,
             embeds: Some(embeds),
             bump: None,
+            log_outbox: None,
             staff_alert_channel: alert,
             home_guild: Some(HOME),
             lines: Vec::new(),
