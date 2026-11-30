@@ -2901,6 +2901,165 @@ mod tests {
         );
     }
 
+    // ---- regression: the qa-3 round 2 probes -------------------------------
+
+    /// The number of findings with this code in a list of findings.
+    fn count_code(findings: &[Finding], code: &str) -> usize {
+        findings.iter().filter(|finding| finding.code() == code).count()
+    }
+
+    #[test]
+    fn a_steady_spammer_gets_exactly_one_finding() {
+        // The same message every 5 seconds. The window is 20 seconds wide and the
+        // threshold is 5, so the run never leaves the window: the count stays at the
+        // threshold for every message after the fifth. The one-finding rule says the
+        // detector reports the run ONCE, so a steady spammer must not produce one
+        // alert per message.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "5"), (KEY_REPEAT_WINDOW_SECS, "20")]);
+        let mut detector = Detector::new(settings);
+        let mut findings = Vec::new();
+        for index in 0..13i64 {
+            let found = detector.on_message(message(T + 5 * index, 0xAAAA));
+            findings.push(count_code(&found, "repeat_spam"));
+        }
+        assert_eq!(
+            findings.iter().sum::<usize>(),
+            1,
+            "a steady spammer must be reported once, not once per message"
+        );
+    }
+
+    #[test]
+    fn a_steady_joiner_gets_exactly_one_finding() {
+        // The same on the join path: a join every 4 seconds with a 30 second window
+        // and a threshold of 8. The burst must be reported once.
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "8"), (KEY_JOIN_BURST_SECS, "30")]);
+        let mut detector = Detector::new(settings);
+        let mut findings = Vec::new();
+        for index in 0..30i64 {
+            let found = detector.on_join(join(T + 4 * index));
+            findings.push(count_code(&found, "join_burst"));
+        }
+        assert_eq!(
+            findings.iter().sum::<usize>(),
+            1,
+            "a steady stream of joins must be reported once"
+        );
+    }
+
+    #[test]
+    fn a_future_join_does_not_silence_the_burst_detector_without_a_prune() {
+        // A join stamped a day in the future must not switch the burst detector off
+        // for that guild. The caller is not required to prune before every event, so
+        // the event path itself has to stay safe.
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "8"), (KEY_JOIN_BURST_SECS, "30")]);
+        let mut detector = Detector::new(settings);
+        detector.on_join(join(T + 86_400));
+        let mut findings = Vec::new();
+        for index in 0..20i64 {
+            let found = detector.on_join(join(T + index));
+            findings.push(count_code(&found, "join_burst"));
+        }
+        assert_eq!(
+            findings.iter().sum::<usize>(),
+            1,
+            "the burst must still fire exactly once"
+        );
+    }
+
+    #[test]
+    fn a_future_message_does_not_silence_the_spam_detector_without_a_prune() {
+        // The same rule on the message path.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "5"), (KEY_REPEAT_WINDOW_SECS, "20")]);
+        let mut detector = Detector::new(settings);
+        detector.on_message(message(T + 86_400, 0xBBBB));
+        let mut findings = Vec::new();
+        for index in 0..10i64 {
+            let found = detector.on_message(message(T + index, 0xAAAA));
+            findings.push(count_code(&found, "repeat_spam"));
+        }
+        assert_eq!(
+            findings.iter().sum::<usize>(),
+            1,
+            "the run must still fire exactly once"
+        );
+    }
+
+    #[test]
+    fn a_future_join_does_not_erase_the_real_joins_of_its_window() {
+        // Seven real joins, then one join stamped a day in the future, then a prune
+        // that tells the detector the current time. The bad timestamp must not
+        // destroy the seven real joins, or eight real joins inside nine seconds are
+        // never seen as a burst.
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "8"), (KEY_JOIN_BURST_SECS, "30")]);
+        let mut detector = Detector::new(settings);
+        for index in 0..7i64 {
+            assert!(detector.on_join(join(T + index)).is_empty());
+        }
+        detector.on_join(join(T + 86_400));
+        detector.prune(T + 7);
+        let found = detector.on_join(join(T + 8));
+        assert_eq!(
+            count_code(&found, "join_burst"),
+            1,
+            "eight real joins inside nine seconds are a burst"
+        );
+    }
+
+    #[test]
+    fn a_future_message_does_not_erase_the_real_messages_of_its_window() {
+        // The same rule on the message path: four real messages of one hash, one
+        // message stamped a day in the future, a prune, and then the fifth real
+        // message. The bad timestamp must not destroy the four real messages.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "5"), (KEY_REPEAT_WINDOW_SECS, "20")]);
+        let mut detector = Detector::new(settings);
+        for index in 0..4i64 {
+            assert!(detector.on_message(message(T + index, 0xAAAA)).is_empty());
+        }
+        detector.on_message(message(T + 86_400, 0xBBBB));
+        detector.prune(T + 4);
+        let found = detector.on_message(message(T + 5, 0xAAAA));
+        assert_eq!(
+            count_code(&found, "repeat_spam"),
+            1,
+            "five real messages of one hash are a run"
+        );
+    }
+
+    #[test]
+    fn a_prune_that_leaves_a_below_threshold_window_arms_the_burst_again() {
+        // The prune leaves five of the eight joins inside the window, so the burst
+        // is no longer above the threshold and the detector must be armed again.
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "8"), (KEY_JOIN_BURST_SECS, "30")]);
+        let mut detector = Detector::new(settings);
+        for index in 0..8i64 {
+            detector.on_join(join(T + index));
+        }
+        assert!(!detector.burst_is_armed(GUILD), "the burst was reported");
+        detector.prune(T + 33);
+        assert!(
+            detector.burst_is_armed(GUILD),
+            "a window below the threshold must arm the detector again"
+        );
+    }
+
+    #[test]
+    fn a_prune_that_leaves_a_below_threshold_window_arms_the_spam_again() {
+        // The same rule on the message path: the prune leaves two of the five
+        // messages of the run inside the window.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "5"), (KEY_REPEAT_WINDOW_SECS, "20")]);
+        let mut detector = Detector::new(settings);
+        for index in 0..5i64 {
+            detector.on_message(message(T + index, 0xAAAA));
+        }
+        assert!(!detector.spam_is_armed(GUILD, USER), "the run was reported");
+        detector.prune(T + 22);
+        assert!(
+            detector.spam_is_armed(GUILD, USER),
+            "a run below the threshold must arm the detector again"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Mutation evidence.
     //
