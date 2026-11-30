@@ -1088,7 +1088,13 @@ async fn main_destination_helper_uses_guild_of_non_emoji_events() {
     let effects = Arc::new(Effects::default());
     let handle = make_handle(&disk, "live", &time, &effects).await;
     let _features = disk
-        .start(handle.clone(), &Starter { time, claims: false })
+        .start(
+            handle.clone(),
+            &Starter {
+                time,
+                claims: false,
+            },
+        )
         .await;
     let broken = AuditIo::default();
 
@@ -1134,7 +1140,8 @@ async fn main_destination_helper_uses_guild_of_non_emoji_events() {
         ]
     };
     let send = |title| crate::log_to_channel(&broken, CHANNEL, CreateEmbed::new().title(title));
-    for (title, event) in events(GUILD + 1) {
+    // Include a foreign guild that would look like home if the scope shifted its ID by 7.
+    for (title, event) in events(GUILD - 7) {
         assert_original_failure(
             crate::with_audit_scope(&event, Some(&handle), || send(title))
                 .await
@@ -1148,14 +1155,14 @@ async fn main_destination_helper_uses_guild_of_non_emoji_events() {
             "foreign {title}"
         );
     }
-    for (i, (title, event)) in events(GUILD).into_iter().enumerate() {
+    for (rows, (title, event)) in (1_i64..).zip(events(GUILD)) {
         assert_original_failure(
             crate::with_audit_scope(&event, Some(&handle), || send(title))
                 .await
                 .unwrap(),
         );
-        assert_eq!(disk.count("log_outbox"), i + 1, "home {title}");
-        assert_eq!(disk.count("jobs"), i + 1, "home {title}");
+        assert_eq!(disk.count("log_outbox"), rows, "home {title}");
+        assert_eq!(disk.count("jobs"), rows, "home {title}");
         assert_eq!(broken.outcomes.lock().unwrap().pop(), Some(Ok(())));
     }
 }
