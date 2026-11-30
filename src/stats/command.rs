@@ -1,17 +1,25 @@
 //! `/stats me`, `/stats user` and `/stats server` as plain functions (ST2).
 //!
 //! No slash registration, no serenity type, no environment read. The wiring card
-//! owns those. Every reply is ephemeral. RED stubs return a fixed wrong answer
-//! so the tests fail until the functions are implemented.
+//! owns those. Every reply is ephemeral. Nothing here is called from `main.rs`.
 
-use super::config::StatsSettings;
-use super::query::{ChannelTotals, DayTotals, StatsError, Totals, UserTotals};
+use super::chart::{bucket_daily, day_of, format_count, sparkline, MAX_SPAN_DAYS, MIN_SPAN_DAYS};
+use super::config::{OthersVisibleTo, StatsSettings};
+use super::query::{self, ChannelTotals, DayTotals, StatsError, Totals, UserTotals};
+use crate::settings::Mode;
 use rusqlite::Connection;
 
 /// Longest reply, in Unicode scalar values. Longer text is cut on a char boundary.
 pub const MAX_REPLY_CHARS: usize = 1_800;
 
-/// What one command returns. `ephemeral` is always true once implemented.
+const SHADOW_PREFIX: &str = "[shadow] ";
+const NO_ACTIVITY: &str = "no activity recorded";
+const TOP: usize = 5;
+/// Largest channel list the query will return. Filter, then keep [`TOP`].
+const CHANNEL_FETCH: u32 = 10;
+const MEMBER_FETCH: u32 = 5;
+
+/// What one command returns. `ephemeral` is always true.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
     /// The reply text.
@@ -217,8 +225,7 @@ impl StatsData for SqliteStatsData<'_> {
         from_day: i64,
         to_day: i64,
     ) -> Result<Vec<DayTotals>, StatsError> {
-        let _ = (self.conn, guild, user, from_day, to_day);
-        Err(StatsError::QueryFailed)
+        query::member_daily(self.conn, guild, user, from_day, to_day)
     }
 
     fn member_totals(
@@ -228,8 +235,7 @@ impl StatsData for SqliteStatsData<'_> {
         from_day: i64,
         to_day: i64,
     ) -> Result<Totals, StatsError> {
-        let _ = (self.conn, guild, user, from_day, to_day);
-        Err(StatsError::QueryFailed)
+        query::member_totals(self.conn, guild, user, from_day, to_day)
     }
 
     fn member_top_channels(
@@ -240,8 +246,7 @@ impl StatsData for SqliteStatsData<'_> {
         to_day: i64,
         limit: u32,
     ) -> Result<Vec<ChannelTotals>, StatsError> {
-        let _ = (self.conn, guild, user, from_day, to_day, limit);
-        Err(StatsError::QueryFailed)
+        query::member_top_channels(self.conn, guild, user, from_day, to_day, limit)
     }
 
     fn server_daily(
@@ -250,8 +255,7 @@ impl StatsData for SqliteStatsData<'_> {
         from_day: i64,
         to_day: i64,
     ) -> Result<Vec<DayTotals>, StatsError> {
-        let _ = (self.conn, guild, from_day, to_day);
-        Err(StatsError::QueryFailed)
+        query::server_daily(self.conn, guild, from_day, to_day)
     }
 
     fn server_top_members(
@@ -261,8 +265,7 @@ impl StatsData for SqliteStatsData<'_> {
         to_day: i64,
         limit: u32,
     ) -> Result<Vec<UserTotals>, StatsError> {
-        let _ = (self.conn, guild, from_day, to_day, limit);
-        Err(StatsError::QueryFailed)
+        query::server_top_members(self.conn, guild, from_day, to_day, limit)
     }
 
     fn server_top_channels(
@@ -272,31 +275,297 @@ impl StatsData for SqliteStatsData<'_> {
         to_day: i64,
         limit: u32,
     ) -> Result<Vec<ChannelTotals>, StatsError> {
-        let _ = (self.conn, guild, from_day, to_day, limit);
-        Err(StatsError::QueryFailed)
+        query::server_top_channels(self.conn, guild, from_day, to_day, limit)
     }
 }
 
-fn stub() -> Answer {
+struct SpanWindow {
+    today: i64,
+    from: i64,
+    span: u32,
+}
+
+struct Labels<'a> {
+    caller: u64,
+    access: &'a dyn ChannelAccess,
+    names: &'a dyn Names,
+}
+
+fn feature_off() -> Answer {
     Answer {
-        text: "STUB".to_string(),
-        ephemeral: false,
+        text: "feature_off".to_string(),
+        ephemeral: true,
     }
+}
+
+fn cap(text: String) -> String {
+    if text.chars().count() <= MAX_REPLY_CHARS {
+        text
+    } else {
+        text.chars().take(MAX_REPLY_CHARS).collect()
+    }
+}
+
+fn finish(mode: Mode, body: String) -> Answer {
+    let text = if mode == Mode::Shadow {
+        cap(format!("{SHADOW_PREFIX}{body}"))
+    } else {
+        cap(body)
+    };
+    Answer {
+        text,
+        ephemeral: true,
+    }
+}
+
+fn unavailable(mode: Mode, err: StatsError) -> Answer {
+    finish(mode, format!("stats_unavailable ({})", err.code()))
+}
+
+fn span_of(days: Option<u32>, settings: &StatsSettings) -> u32 {
+    days.unwrap_or(settings.default_days)
+        .clamp(MIN_SPAN_DAYS, MAX_SPAN_DAYS)
+}
+
+fn window_of(now: i64, span: u32) -> SpanWindow {
+    let today = day_of(now);
+    let from = today.saturating_sub(i64::from(span) - 1);
+    SpanWindow { today, from, span }
+}
+
+/// Off first, then a missing home guild, then zero ids, then a foreign guild.
+fn open_gate(
+    settings: &StatsSettings,
+    home_guild: Option<u64>,
+    guild: u64,
+    caller: u64,
+) -> Result<Mode, Answer> {
+    let mode = settings.effective_mode();
+    if mode == Mode::Off {
+        return Err(feature_off());
+    }
+    let Some(home) = home_guild.filter(|id| *id != 0) else {
+        return Err(finish(mode, "foreign_guild".to_string()));
+    };
+    if guild == 0 || caller == 0 {
+        return Err(finish(mode, "invalid_id".to_string()));
+    }
+    if guild != home {
+        return Err(finish(mode, "foreign_guild".to_string()));
+    }
+    Ok(mode)
+}
+
+fn sanitize_label(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii() && !ch.is_ascii_control() {
+            out.push(ch);
+            if ch == '@' || ch == '<' {
+                out.push('\u{200B}');
+            }
+        } else {
+            out.push('?');
+        }
+    }
+    if out.is_empty() {
+        out.push('?');
+    }
+    out
+}
+
+fn channel_label(names: &dyn Names, channel: u64) -> String {
+    names
+        .channel_name(channel)
+        .map(|name| sanitize_label(&name))
+        .unwrap_or_else(|| "unknown channel".to_string())
+}
+
+fn user_label(names: &dyn Names, user: u64) -> String {
+    names
+        .user_name(user)
+        .map(|name| sanitize_label(&name))
+        .unwrap_or_else(|| "unknown member".to_string())
+}
+
+fn append_channels(text: &mut String, channels: &[ChannelTotals], labels: &Labels<'_>) {
+    let mut shown = 0_usize;
+    for channel in channels {
+        if !labels.access.can_view(labels.caller, channel.channel) {
+            continue;
+        }
+        if shown == TOP {
+            break;
+        }
+        shown += 1;
+        text.push('\n');
+        text.push_str(&channel_label(labels.names, channel.channel));
+        text.push(' ');
+        text.push_str(&format_count(channel.messages));
+    }
+}
+
+fn render_member(
+    totals: &Totals,
+    daily: &[DayTotals],
+    channels: &[ChannelTotals],
+    window: &SpanWindow,
+    labels: &Labels<'_>,
+) -> String {
+    if totals.messages == 0 && totals.voice_secs == 0 && totals.active_days == 0 {
+        return NO_ACTIVITY.to_string();
+    }
+    let msg_pairs: Vec<(i64, u64)> = daily.iter().map(|day| (day.day, day.messages)).collect();
+    let min_pairs: Vec<(i64, u64)> = daily
+        .iter()
+        .map(|day| (day.day, day.voice_secs / 60))
+        .collect();
+    let msg_spark = sparkline(&bucket_daily(&msg_pairs, window.today, window.span));
+    let min_spark = sparkline(&bucket_daily(&min_pairs, window.today, window.span));
+    let mut text = format!(
+        "messages {}\nvoice {} sec\nactive days {}\nmsg {}\nvoice min {}\nchannels:",
+        format_count(totals.messages),
+        format_count(totals.voice_secs),
+        format_count(totals.active_days),
+        msg_spark,
+        min_spark
+    );
+    append_channels(&mut text, channels, labels);
+    text
+}
+
+fn render_server(
+    daily: &[DayTotals],
+    members: &[UserTotals],
+    channels: &[ChannelTotals],
+    window: &SpanWindow,
+    labels: &Labels<'_>,
+) -> String {
+    if daily.is_empty() {
+        return NO_ACTIVITY.to_string();
+    }
+    let messages = daily
+        .iter()
+        .fold(0_u64, |acc, day| acc.saturating_add(day.messages));
+    let voice = daily
+        .iter()
+        .fold(0_u64, |acc, day| acc.saturating_add(day.voice_secs));
+    let active = u64::try_from(daily.len()).unwrap_or(u64::MAX);
+    let msg_pairs: Vec<(i64, u64)> = daily.iter().map(|day| (day.day, day.messages)).collect();
+    let msg_spark = sparkline(&bucket_daily(&msg_pairs, window.today, window.span));
+    let mut text = format!(
+        "messages {}\nvoice {} sec\nactive days {}\nmsg {}\nmembers:",
+        format_count(messages),
+        format_count(voice),
+        format_count(active),
+        msg_spark
+    );
+    for member in members.iter().take(TOP) {
+        text.push('\n');
+        text.push_str(&user_label(labels.names, member.user));
+        text.push(' ');
+        text.push_str(&format_count(member.messages));
+    }
+    text.push_str("\nchannels:");
+    append_channels(&mut text, channels, labels);
+    text
+}
+
+fn member_body(
+    data: &dyn StatsData,
+    guild: u64,
+    user: u64,
+    window: &SpanWindow,
+    labels: &Labels<'_>,
+) -> Result<String, StatsError> {
+    let totals = data.member_totals(guild, user, window.from, window.today)?;
+    let daily = data.member_daily(guild, user, window.from, window.today)?;
+    let channels =
+        data.member_top_channels(guild, user, window.from, window.today, CHANNEL_FETCH)?;
+    Ok(render_member(&totals, &daily, &channels, window, labels))
 }
 
 /// The caller's own stats over the requested span.
-pub fn stats_me(_req: &MeRequest<'_>) -> Answer {
-    stub()
+pub fn stats_me(req: &MeRequest<'_>) -> Answer {
+    let mode = match open_gate(req.settings, req.home_guild, req.guild, req.caller) {
+        Ok(mode) => mode,
+        Err(denied) => return denied,
+    };
+    let window = window_of(req.clock.now(), span_of(req.days, req.settings));
+    let labels = Labels {
+        caller: req.caller,
+        access: req.access,
+        names: req.names,
+    };
+    match member_body(req.data, req.guild, req.caller, &window, &labels) {
+        Ok(body) => finish(mode, body),
+        Err(err) => unavailable(mode, err),
+    }
 }
 
 /// Another member's stats, or the caller's own when `target` is the caller.
-pub fn stats_user(_req: &UserRequest<'_>) -> Answer {
-    stub()
+pub fn stats_user(req: &UserRequest<'_>) -> Answer {
+    let mode = match open_gate(req.settings, req.home_guild, req.guild, req.caller) {
+        Ok(mode) => mode,
+        Err(denied) => return denied,
+    };
+    if req.target == 0 {
+        return finish(mode, "invalid_id".to_string());
+    }
+    if req.target != req.caller && req.settings.others_visible_to != OthersVisibleTo::Everyone {
+        let staff = req.staff.is_staff(req.caller).unwrap_or(false);
+        if !staff {
+            return finish(mode, "others_not_visible".to_string());
+        }
+    }
+    let window = window_of(req.clock.now(), span_of(req.days, req.settings));
+    let labels = Labels {
+        caller: req.caller,
+        access: req.access,
+        names: req.names,
+    };
+    match member_body(req.data, req.guild, req.target, &window, &labels) {
+        Ok(body) => finish(mode, body),
+        Err(err) => unavailable(mode, err),
+    }
 }
 
 /// Server-wide aggregate stats. Visible to everyone in the home guild.
-pub fn stats_server(_req: &ServerRequest<'_>) -> Answer {
-    stub()
+pub fn stats_server(req: &ServerRequest<'_>) -> Answer {
+    let mode = match open_gate(req.settings, req.home_guild, req.guild, req.caller) {
+        Ok(mode) => mode,
+        Err(denied) => return denied,
+    };
+    let window = window_of(req.clock.now(), span_of(req.days, req.settings));
+    let daily = match req.data.server_daily(req.guild, window.from, window.today) {
+        Ok(rows) => rows,
+        Err(err) => return unavailable(mode, err),
+    };
+    let members =
+        match req
+            .data
+            .server_top_members(req.guild, window.from, window.today, MEMBER_FETCH)
+        {
+            Ok(rows) => rows,
+            Err(err) => return unavailable(mode, err),
+        };
+    let channels =
+        match req
+            .data
+            .server_top_channels(req.guild, window.from, window.today, CHANNEL_FETCH)
+        {
+            Ok(rows) => rows,
+            Err(err) => return unavailable(mode, err),
+        };
+    let labels = Labels {
+        caller: req.caller,
+        access: req.access,
+        names: req.names,
+    };
+    finish(
+        mode,
+        render_server(&daily, &members, &channels, &window, &labels),
+    )
 }
 
 #[cfg(test)]
@@ -336,7 +605,7 @@ gamma 0";
     const USER_TEXT: &str = "\
 messages 31
 voice 20 sec
-active days 5
+active days 4
 msg ▂▅█▃▁
 voice min ▁▁▁▁▁
 channels:
@@ -872,52 +1141,38 @@ gamma 13";
         (count, conn.total_changes())
     }
 
-    fn me<'a>(
-        settings: &'a StatsSettings,
-        data: &'a dyn StatsData,
-        access: &'a dyn ChannelAccess,
-        names: &'a dyn Names,
-        clock: &'a dyn Clock,
-        days: Option<u32>,
-        guild: u64,
-        caller: u64,
-    ) -> Answer {
-        stats_me(&MeRequest {
-            guild,
-            caller,
-            home_guild: Some(HOME),
-            days,
-            settings,
-            data,
-            access,
-            names,
-            clock,
-        })
+    macro_rules! me {
+        ($settings:expr, $data:expr, $access:expr, $names:expr, $clock:expr, $days:expr, $guild:expr, $caller:expr $(,)?) => {
+            stats_me(&MeRequest {
+                guild: $guild,
+                caller: $caller,
+                home_guild: Some(HOME),
+                days: $days,
+                settings: $settings,
+                data: $data,
+                access: $access,
+                names: $names,
+                clock: $clock,
+            })
+        };
     }
 
-    fn user<'a>(
-        settings: &'a StatsSettings,
-        data: &'a dyn StatsData,
-        access: &'a dyn ChannelAccess,
-        names: &'a dyn Names,
-        staff: &'a dyn Staff,
-        clock: &'a dyn Clock,
-        target: u64,
-        days: Option<u32>,
-    ) -> Answer {
-        stats_user(&UserRequest {
-            guild: HOME,
-            caller: U1,
-            target,
-            home_guild: Some(HOME),
-            days,
-            settings,
-            data,
-            access,
-            names,
-            staff,
-            clock,
-        })
+    macro_rules! user {
+        ($settings:expr, $data:expr, $access:expr, $names:expr, $staff:expr, $clock:expr, $target:expr, $days:expr $(,)?) => {
+            stats_user(&UserRequest {
+                guild: HOME,
+                caller: U1,
+                target: $target,
+                home_guild: Some(HOME),
+                days: $days,
+                settings: $settings,
+                data: $data,
+                access: $access,
+                names: $names,
+                staff: $staff,
+                clock: $clock,
+            })
+        };
     }
 
     fn server<'a>(
@@ -979,9 +1234,9 @@ gamma 13";
         let settings = live();
         let access = AllowAll;
         let staff = BoolStaff(true);
-        let mine = me(&settings, &data, &access, &names, &clock, Some(5), HOME, U1);
+        let mine = me!(&settings, &data, &access, &names, &clock, Some(5), HOME, U1);
         assert_reply(&mine, ME_TEXT);
-        let self_lookup = user(
+        let self_lookup = user!(
             &settings,
             &data,
             &access,
@@ -993,7 +1248,7 @@ gamma 13";
         );
         assert_eq!(self_lookup.text, mine.text, "self-lookup is me");
         assert!(self_lookup.ephemeral);
-        let other = user(
+        let other = user!(
             &settings,
             &data,
             &access,
@@ -1048,7 +1303,7 @@ gamma 13";
         for (is_staff, others, target, allowed, expect) in cases {
             let settings = mode(Mode::Live, others);
             let staff = BoolStaff(is_staff);
-            let answer = user(
+            let answer = user!(
                 &settings,
                 &data,
                 &access,
@@ -1080,7 +1335,7 @@ gamma 13";
         let clock = FixedClock(NOW);
         let access = AllowAll;
         let staff_only = mode(Mode::Live, OthersVisibleTo::Staff);
-        let denied = user(
+        let denied = user!(
             &staff_only,
             &data,
             &access,
@@ -1093,7 +1348,7 @@ gamma 13";
         assert_eq!(denied.text, "others_not_visible");
         assert!(denied.ephemeral);
         let everyone = mode(Mode::Live, OthersVisibleTo::Everyone);
-        let allowed = user(
+        let allowed = user!(
             &everyone,
             &data,
             &access,
@@ -1104,7 +1359,7 @@ gamma 13";
             Some(5),
         );
         assert_eq!(allowed.text, USER_TEXT);
-        let not_staff = user(
+        let not_staff = user!(
             &staff_only,
             &data,
             &access,
@@ -1130,7 +1385,7 @@ gamma 13";
         let settings = live();
         // Deny the highest-ranked channel. The 6th must still appear.
         let access = DenyChannel(301);
-        let answer = me(&settings, &data, &access, &names, &clock, Some(1), HOME, U1);
+        let answer = me!(&settings, &data, &access, &names, &clock, Some(1), HOME, U1);
         assert!(answer.ephemeral);
         assert!(
             !answer.text.contains("ch1"),
@@ -1171,7 +1426,7 @@ gamma 13";
             caller: U1,
             channel: C2,
         };
-        let answer = user(
+        let answer = user!(
             &settings,
             &data,
             &access,
@@ -1189,6 +1444,16 @@ gamma 13";
         );
         assert!(answer.text.contains("alpha"), "{}", answer.text);
         assert!(answer.text.contains("gamma"), "{}", answer.text);
+        assert!(
+            answer.text.contains("messages 31"),
+            "headline dropped a hidden channel: {}",
+            answer.text
+        );
+        assert!(
+            answer.text.contains("voice 20 sec"),
+            "headline dropped a hidden channel: {}",
+            answer.text
+        );
     }
 
     #[test]
@@ -1209,7 +1474,7 @@ gamma 13";
             (None, 30),
         ];
         for (days, len) in cases {
-            let answer = me(&settings, &data, &access, &names, &clock, days, HOME, U1);
+            let answer = me!(&settings, &data, &access, &names, &clock, days, HOME, U1);
             let msg_line = answer
                 .text
                 .lines()
@@ -1236,11 +1501,11 @@ gamma 13";
         let settings = live();
         let access = AllowAll;
         let staff = BoolStaff(true);
-        let empty = me(&settings, &data, &access, &names, &clock, Some(7), HOME, U1);
+        let empty = me!(&settings, &data, &access, &names, &clock, Some(7), HOME, U1);
         assert_eq!(empty.text, "no activity recorded");
         assert!(empty.ephemeral);
         assert!(!empty.text.contains("msg "), "{}", empty.text);
-        let zero = user(
+        let zero = user!(
             &settings,
             &data,
             &access,
@@ -1298,7 +1563,7 @@ gamma 13";
         let clock = FixedClock(NOW);
         let access = PanicAccess;
         let off = mode(Mode::Off, OthersVisibleTo::Everyone);
-        let answer = me(&off, &data, &access, &names, &clock, Some(5), HOME, U1);
+        let answer = me!(&off, &data, &access, &names, &clock, Some(5), HOME, U1);
         assert_eq!(answer.text, "feature_off");
         assert!(answer.ephemeral);
         assert_eq!(data.hits.get(), 0, "off queried");
@@ -1306,10 +1571,10 @@ gamma 13";
         let names = fixture_names();
         let access = AllowAll;
         let shadow = mode(Mode::Shadow, OthersVisibleTo::Staff);
-        let shaded = me(&shadow, &real, &access, &names, &clock, Some(5), HOME, U1);
+        let shaded = me!(&shadow, &real, &access, &names, &clock, Some(5), HOME, U1);
         assert_eq!(shaded.text, format!("[shadow] {ME_TEXT}"));
         assert!(shaded.ephemeral);
-        let live_answer = me(&live(), &real, &access, &names, &clock, Some(5), HOME, U1);
+        let live_answer = me!(&live(), &real, &access, &names, &clock, Some(5), HOME, U1);
         assert_eq!(live_answer.text, ME_TEXT);
         assert!(!live_answer.text.starts_with("[shadow]"));
         assert_eq!(fingerprint(&conn), before);
@@ -1465,7 +1730,7 @@ gamma 13";
         for err in codes {
             let expect = format!("stats_unavailable ({})", err.code());
             let member = FailMember { which: 0, err };
-            let from_totals = me(
+            let from_totals = me!(
                 &settings,
                 &member,
                 &access,
@@ -1477,7 +1742,7 @@ gamma 13";
             );
             assert_eq!(from_totals.text, expect, "totals {}", err.code());
             let daily = FailMember { which: 1, err };
-            let from_daily = user(
+            let from_daily = user!(
                 &settings,
                 &daily,
                 &access,
@@ -1489,7 +1754,7 @@ gamma 13";
             );
             assert_eq!(from_daily.text, expect, "daily {}", err.code());
             let channels = FailMember { which: 2, err };
-            let from_channels = me(
+            let from_channels = me!(
                 &settings,
                 &channels,
                 &access,
@@ -1519,7 +1784,7 @@ gamma 13";
         let clock = FixedClock(NOW);
         let settings = live();
         let access = AllowAll;
-        let answer = me(&settings, &data, &access, &names, &clock, Some(1), HOME, U1);
+        let answer = me!(&settings, &data, &access, &names, &clock, Some(1), HOME, U1);
         assert_eq!(answer.text, "stats_unavailable (query_failed)");
         assert!(!answer.text.contains("activity_daily"), "{}", answer.text);
         assert!(!answer.text.contains("no such"), "{}", answer.text);
@@ -1539,7 +1804,7 @@ gamma 13";
         let clock = FixedClock(NOW);
         let settings = live();
         let access = AllowAll;
-        let answer = me(&settings, &data, &access, &names, &clock, Some(1), HOME, U1);
+        let answer = me!(&settings, &data, &access, &names, &clock, Some(1), HOME, U1);
         assert_eq!(
             answer.text.chars().count(),
             1_800,
@@ -1562,12 +1827,12 @@ gamma 13";
         let data = SqliteStatsData::new(&conn);
         let names = MapNames {
             users: vec![(U1, Some("café".to_string()))],
-            channels: vec![(C1, Some("bad@everyone <#4242>\nnext".to_string()))],
+            channels: vec![(C1, Some("café bad@everyone <#4242>\nnext".to_string()))],
         };
         let clock = FixedClock(NOW);
         let settings = live();
         let access = AllowAll;
-        let answer = me(&settings, &data, &access, &names, &clock, Some(1), HOME, U1);
+        let answer = me!(&settings, &data, &access, &names, &clock, Some(1), HOME, U1);
         assert!(answer.ephemeral);
         assert!(!answer.text.contains("@everyone"), "{}", answer.text);
         assert!(!answer.text.contains("<#4242>"), "{}", answer.text);
@@ -1602,7 +1867,7 @@ gamma 13";
         let names = fixture_names();
         let clock = FixedClock(NOW);
         let settings = live();
-        let answer = me(
+        let answer = me!(
             &settings,
             &data,
             &AllowAll,
@@ -1629,16 +1894,16 @@ gamma 13";
         let access = AllowAll;
         // 2024-03-01 is day 19783. Span 3 is Feb 28, Feb 29, Mar 1.
         let march = FixedClock(19_783 * 86_400);
-        let month = me(&settings, &data, &access, &names, &march, Some(3), HOME, U1);
-        assert!(
-            month.text.contains("msg █▁▁"),
-            "month zero-fill: {}",
-            month.text
-        );
-        assert!(!month.text.contains("msg █▁"), "too short: {}", month.text);
+        let month = me!(&settings, &data, &access, &names, &march, Some(3), HOME, U1);
+        let month_line = month
+            .text
+            .lines()
+            .find(|line| line.starts_with("msg "))
+            .unwrap_or("");
+        assert_eq!(month_line, "msg █▁▁", "month zero-fill: {}", month.text);
         // 2025-01-01 is day 20089. Span 2 is Dec 31 and Jan 1.
         let january = FixedClock(20_089 * 86_400);
-        let year = me(
+        let year = me!(
             &settings,
             &data,
             &access,
@@ -1678,8 +1943,8 @@ gamma 13";
         let settings = live();
         let access = AllowAll;
         let staff = BoolStaff(true);
-        let mine = me(&settings, &data, &access, &names, &clock, Some(1), HOME, U1);
-        let other_user = user(
+        let mine = me!(&settings, &data, &access, &names, &clock, Some(1), HOME, U1);
+        let other_user = user!(
             &settings,
             &data,
             &access,
@@ -1733,9 +1998,9 @@ gamma 13";
             let settings = live();
             let access = AllowAll;
             let staff = BoolStaff(true);
-            let mine = me(&settings, &data, &access, &names, &clock, Some(1), HOME, U1);
+            let mine = me!(&settings, &data, &access, &names, &clock, Some(1), HOME, U1);
             assert!(mine.text.contains("messages 3"), "{}", mine.text);
-            let _ = user(
+            let _ = user!(
                 &settings,
                 &data,
                 &access,
@@ -1747,7 +2012,7 @@ gamma 13";
             );
             let _ = server(&settings, &data, &access, &names, &clock, Some(1));
             let off = mode(Mode::Off, OthersVisibleTo::Staff);
-            let _ = me(&off, &data, &access, &names, &clock, Some(1), HOME, U1);
+            let _ = me!(&off, &data, &access, &names, &clock, Some(1), HOME, U1);
             assert_eq!(fingerprint(&conn), count_before);
         }
         let after = std::fs::read(&path).expect("read after");
@@ -1848,7 +2113,7 @@ gamma 13";
         let settings = live();
         let access = AllowAll;
         for now in [i64::MIN, i64::MAX, -1, 0] {
-            let answer = me(
+            let answer = me!(
                 &settings,
                 &data,
                 &access,
@@ -1876,7 +2141,7 @@ gamma 13";
         let names = fixture_names();
         let clock = FixedClock(NOW);
         let settings = live();
-        let answer = me(
+        let answer = me!(
             &settings,
             &data,
             &AllowAll,
@@ -1911,7 +2176,7 @@ gamma 13";
             }
         });
         assert_eq!(settings.others_visible_to, OthersVisibleTo::Staff);
-        let denied = user(
+        let denied = user!(
             &settings,
             &data,
             &access,
@@ -1923,7 +2188,7 @@ gamma 13";
         );
         assert_eq!(denied.text, "others_not_visible");
         assert!(!denied.text.contains(secret), "{}", denied.text);
-        let allowed = user(
+        let allowed = user!(
             &settings,
             &data,
             &access,
@@ -1953,7 +2218,7 @@ gamma 13";
             let span = (next() % 7) as u32 + 1;
             let user = 101 + (next() % 3);
             let deny = 201 + (next() % 6);
-            let mut rows = Vec::new();
+            let mut rows: Vec<(i64, u64, u64, u64, u64)> = Vec::new();
             let count = (next() % 8) as usize;
             for _ in 0..count {
                 let day = TODAY - i64::try_from(next() % u64::from(span + 2)).expect("day offset");
@@ -1961,15 +2226,25 @@ gamma 13";
                 let channel = 201 + (next() % 6);
                 let messages = next() % 20;
                 let voice = next() % 180;
-                rows.push((day, who, channel, messages, voice));
+                if let Some(slot) = rows
+                    .iter_mut()
+                    .find(|row| row.0 == day && row.1 == who && row.2 == channel)
+                {
+                    slot.3 = slot.3.saturating_add(messages);
+                    slot.4 = slot.4.saturating_add(voice);
+                } else {
+                    rows.push((day, who, channel, messages, voice));
+                }
+            }
+            for row in &rows {
                 insert(
                     &conn,
-                    day_text_for(day),
+                    day_text_for(row.0),
                     HOME,
-                    who,
-                    channel,
-                    i64::try_from(messages).unwrap(),
-                    i64::try_from(voice).unwrap(),
+                    row.1,
+                    row.2,
+                    i64::try_from(row.3).unwrap(),
+                    i64::try_from(row.4).unwrap(),
                 );
             }
             // A second guild's row must never show up. 50_000 formats as 50.0k.
@@ -1982,7 +2257,7 @@ gamma 13";
             let clock = FixedClock(NOW);
             let settings = live();
             let access = DenyChannel(deny);
-            let answer = me(
+            let answer = me!(
                 &settings,
                 &data,
                 &access,

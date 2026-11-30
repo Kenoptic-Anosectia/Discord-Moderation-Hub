@@ -72,13 +72,61 @@ fn present(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String
 /// - `STATS_DEFAULT_DAYS` unset: 30. A present value outside 1..=90, or not a
 ///   plain decimal without a leading zero, is 30 and names the key.
 pub fn parse(lookup: impl Fn(&str) -> Option<String>) -> StatsSettings {
-    let _ = lookup;
-    // RED stub: wrong on purpose so the config tests fail until the parser lands.
+    let mut invalid: Vec<&'static str> = Vec::new();
+
+    let mode_raw = present(&lookup, KEY_MODE);
+    let mode = parse_mode(KEY_MODE, mode_raw.as_deref()).unwrap_or(Mode::Off);
+    if mode_raw.is_some() && mode == Mode::Off {
+        let trimmed = mode_raw.as_deref().unwrap_or_default().trim();
+        if !trimmed.eq_ignore_ascii_case("off") {
+            invalid.push(KEY_MODE);
+        }
+    }
+
+    let others_visible_to = match present(&lookup, KEY_OTHERS) {
+        None => OthersVisibleTo::Staff,
+        Some(raw) => match raw.trim().to_lowercase().as_str() {
+            "staff" => OthersVisibleTo::Staff,
+            "everyone" => OthersVisibleTo::Everyone,
+            _ => {
+                invalid.push(KEY_OTHERS);
+                OthersVisibleTo::Staff
+            }
+        },
+    };
+
+    let default_days = match present(&lookup, KEY_DAYS) {
+        None => DEFAULT_DAYS,
+        Some(raw) => match parse_days(raw.trim()) {
+            Some(days) => days,
+            None => {
+                invalid.push(KEY_DAYS);
+                DEFAULT_DAYS
+            }
+        },
+    };
+
     StatsSettings {
-        mode: Mode::Live,
-        others_visible_to: OthersVisibleTo::Everyone,
-        default_days: 7,
-        invalid_keys: Vec::new(),
+        mode,
+        others_visible_to,
+        default_days,
+        invalid_keys: invalid,
+    }
+}
+
+/// Plain decimal in 1..=90, no sign and no leading zero.
+fn parse_days(raw: &str) -> Option<u32> {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if raw.len() > 1 && raw.starts_with('0') {
+        return None;
+    }
+    let value = raw.parse::<u32>().ok()?;
+    if (MIN_DAYS..=MAX_DAYS).contains(&value) {
+        Some(value)
+    } else {
+        None
     }
 }
 
@@ -209,12 +257,16 @@ mod tests {
             let settings = parse(env(&[(KEY_DAYS, secret)]));
             assert_eq!(settings.default_days, 30, "{secret}");
             assert_eq!(settings.invalid_keys, vec![KEY_DAYS], "{secret}");
+            let text = shown(&settings);
             assert!(
-                !shown(&settings).contains(secret),
-                "{} in {}",
-                secret,
-                shown(&settings)
+                !text.contains(&format!("\"{secret}\"")),
+                "{secret} quoted in {text}"
             );
+            // "0" is a substring of the default 30. A quoted value is the leak.
+            let benign = ["30", "Off", "Staff", KEY_DAYS];
+            if benign.iter().all(|part| !part.contains(secret)) {
+                assert!(!text.contains(secret), "{secret} in {text}");
+            }
         }
     }
 
