@@ -2800,12 +2800,12 @@ mod tests {
                 _ => 2,
             };
             // A rare stamp a day in the future that does not move the clock.
-            let at = if roll % 53 == 0 {
+            let at = if roll.is_multiple_of(53) {
                 clock + 86_400
             } else {
                 clock
             };
-            stream.push(if (roll >> 24) % 2 == 0 {
+            stream.push(if (roll >> 24).is_multiple_of(2) {
                 Ev::Join(at)
             } else {
                 Ev::Msg(at, (roll >> 8) % 2, 1 + (roll >> 16) % 3)
@@ -3850,10 +3850,8 @@ mod tests {
     //       a_repeat_spam_fires_once_and_stays_silent_until_the_window_resets
     // M73 the one-finding rule on the message path is removed
     //       a_filler_hash_does_not_re_arm_the_repeat_spam_detector
-    // M74 the prune no longer re-arms the burst
-    //       a_prune_that_leaves_a_below_threshold_window_arms_the_burst_again
-    // M75 the prune no longer re-arms the runs
-    //       a_prune_arms_the_run_of_a_hash_whose_run_emptied
+    // M74 (superseded in round 4: the prune never re-arms; see M103 and M104)
+    // M75 (superseded in round 4: the prune never re-arms; see M103 and M104)
     // M76 the prune keeps the joins stamped after now
     //       a_future_join_does_not_stretch_the_window_of_a_guild_that_keeps_its_joins
     // M77 the prune keeps the messages stamped after now
@@ -3908,4 +3906,33 @@ mod tests {
     //       the_oldest_guild_is_dropped_first_when_the_guild_cap_is_reached
     // M102 the oldest user is not dropped first
     //       the_oldest_tracked_user_is_dropped_first_when_the_user_cap_is_reached
+    //
+    // The mutations of the fourth round (one schedule-independent re-arm rule). Each
+    // was applied, the suite was run, and the mutant was restored afterwards.
+    //
+    // M103 the prune lifts the burst report
+    //       a_prune_never_lifts_the_report_of_a_burst_that_still_holds_joins
+    //       a_steady_joiner_is_reported_once_when_the_caller_prunes_before_every_join
+    //       the_findings_are_identical_under_every_prune_schedule
+    // M104 the prune lifts the run reports
+    //       a_prune_never_lifts_the_report_of_a_run_that_still_holds_messages
+    //       a_steady_spammer_is_reported_once_when_the_caller_prunes_before_every_message
+    //       the_exhaustive_tiny_parameter_message_check_matches_the_reference
+    // M105 the join window edge becomes open
+    //       a_join_burst_window_slides_forward
+    //       the_exhaustive_tiny_parameter_join_check_matches_the_reference
+    // M106 the spam window edge becomes open
+    //       a_message_exactly_at_the_window_edge_still_counts
+    // M107 a late join lifts the burst report
+    //       a_late_join_does_not_re_arm_the_burst
+    // M108 a late message lifts the run report
+    //       a_late_message_does_not_re_arm_the_run
+    // M109 the join state is shared by every guild
+    //       a_join_burst_fires_once_and_stays_silent_until_the_window_empties
+    // M110 the spam state is shared by every guild
+    //       a_future_message_does_not_stretch_the_window_of_a_user_that_keeps_its_messages
+    // M111 the bot filter is removed from the join path
+    //       a_bot_join_is_ignored
+    // M112 the bot filter is removed from the message path
+    //       a_bot_message_is_ignored
 }

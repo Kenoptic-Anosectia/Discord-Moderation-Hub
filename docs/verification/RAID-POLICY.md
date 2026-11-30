@@ -23,15 +23,18 @@ RULES
 - Mass mention: a message mentioning `RAID_MASS_MENTION_COUNT` users plus roles makes one finding.
 - Repeat spam: `RAID_REPEAT_COUNT` messages with the SAME hash by the SAME user inside
   `RAID_REPEAT_WINDOW_SECS`, across channels, make one finding. The one-finding rule belongs to the
-  RUN of one hash: it is re-armed only when the count INCLUDING the message just recorded falls
-  below the threshold. A filler hash does not re-arm it, and a steady spammer is reported ONCE.
-- `prune(now)` is the ONLY place that trusts the caller's clock: it drops state older than the
-  window or stamped after `now`, re-arms runs and bursts below the threshold, and drops empty
-  guild and user states. The event path never ages state out, so AM2 MUST call `prune(now)`
+  RUN of one hash. ONE re-arm rule covers joins and messages: a report is lifted only by an event
+  whose own window count (itself included) is below the threshold AND whose stamp is not earlier
+  than the newest event of the reported burst or run. A late stamp never re-arms; a filler hash
+  does not re-arm; a steady spammer or joiner is reported ONCE, however the caller prunes.
+- `prune(now)` only EVICTS: events older than the window or stamped after `now`, then empty
+  guild and user states. It never lifts a report, so the findings are a pure function of the
+  event stamps and do not depend on when or how often `prune` runs. Contract: no later event is
+  stamped before `now`. The event path never ages state out, so AM2 MUST call `prune(now)`
   regularly; without it state grows until a cap drops the oldest entry.
-- KNOWN LIMIT: a future-stamped event between prunes does not harm the state kept before it, but
-  its own window is empty, so it re-arms that guild's burst or that user's run for that hash and
-  one more finding can follow. The next `prune(now)` drops the stamp.
+- KNOWN LIMIT: a future-stamped event does not harm the state kept before it, but its own window
+  is empty, so it re-arms that guild's burst or that user's run for that hash and one more
+  finding can follow. `prune(now)` drops that stamp and clamps the report anchor to `now`.
 - Memory: at most 256 guilds, 4,096 users, 1,024 joins per guild and 256 messages per user; the
   OLDEST entry is dropped first. The caps are per quantity, NOT one cap on the total. A flood of
   fresh users can evict a spammer's state, and then its run fires again. All time is injected and
@@ -49,13 +52,15 @@ default `8`, 2..=200. `RAID_JOIN_BURST_SECS` default `30`, 5..=3600. `RAID_NEW_A
 default `5`, 2..=50. `RAID_REPEAT_WINDOW_SECS` default `20`, 5..=600.
 TESTED
 Unit tests in `src/raid/policy.rs`. RED evidence: `6222040` failed `18 passed; 31 failed`; `227c73c`
-`74 passed; 15 failed`; `680327e` `94 passed; 6 failed`; each was then fixed by the next GREEN
-commit. Covered: settings table, off detector, every rule at and one under its threshold, window
-edges, re-arm rules, two-guild isolation, bot and zero-id filters, privacy sentinels, the four
-caps, `i64` extremes, a steady spammer and joiner, a future stamp with and without a prune, and
-five seeded sweeps of 2,000 sequences each against naive models (they share the window rule
-with the code, so they catch implementation slips, not a wrong rule). Mutations are listed at the
-end of the test module, each with the test that catches it.
+`74 passed; 15 failed`; `680327e` `94 passed; 6 failed`; `17139e8` is the round-4 RED; each was
+fixed by the next GREEN commit. Covered: settings table, off detector, each rule at and one under
+its threshold, window edges, two-guild isolation, bot and zero-id filters, privacy sentinels, the
+four caps, `i64` extremes, steady spam every 5 s and a join every 4 s with `prune` before each
+event, a late stamp, and a future stamp. Schedule independence: one stream under six prune
+schedules (none, before, after, 1 s, 10 s, random) must give identical findings equal to a
+no-prune reference, and an exhaustive tiny-parameter check (threshold 2-3, window 2-4 s, all
+spacings). The reference shares the window rule with the code, so it catches slips, not a wrong
+rule. Mutations are listed at the end of the test module, with the test that catches each.
 NOT DONE
 No runtime, no Discord registration, no commands, no event wiring, no alert delivery, no `.env` /
 `config.rs` / `features.rs` change, no persistence, no home guild scope, no enforcement path. The
