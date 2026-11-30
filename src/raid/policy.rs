@@ -15,6 +15,8 @@
 //! * The policy reads no environment variable and no file. The configuration keys are
 //!   listed as constants so the wiring card can read them.
 //! * Findings are stable enum codes. They never carry ids, hashes, names or text.
+//! * The `Debug` of the detector and of the two event types is REDACTED: it prints
+//!   the shape of the value and never an id, a hash or a timestamp.
 //!
 //! Wiring card W6 removes the module-level `allow(dead_code)` in `super::mod`.
 
@@ -2587,6 +2589,46 @@ mod tests {
     }
 
     #[test]
+    fn a_prune_arms_the_run_of_a_hash_whose_run_emptied() {
+        // The user keeps another hash alive, so the user state stays and the run of
+        // the first hash has to be re-armed by the prune itself. The event path would
+        // never see this: the run only drops below the threshold when the prune ages
+        // the observations out.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "3"), (KEY_REPEAT_WINDOW_SECS, "10")]);
+        let mut detector = Detector::new(settings);
+        // Three messages of hash 77 complete a run.
+        assert!(detector.on_message(message(T, 77)).is_empty());
+        assert!(detector.on_message(message(T + 1, 77)).is_empty());
+        assert_eq!(
+            codes(&detector.on_message(message(T + 2, 77))),
+            vec!["repeat_spam"]
+        );
+        // A different hash keeps the user alive across the prune.
+        assert!(detector.on_message(message(T + 3, 88)).is_empty());
+        assert!(
+            detector.spam_run_is_reported(GUILD, USER, 77),
+            "the run of hash 77 is still reported"
+        );
+        // The prune ages two of the three messages of hash 77 out of the window, so
+        // the run drops below the threshold and the prune must arm it again. The user
+        // stays, because the message of hash 88 is still inside the window.
+        detector.prune(T + 12);
+        assert_eq!(detector.observation_count(GUILD, USER), 2);
+        assert!(
+            !detector.spam_run_is_reported(GUILD, USER, 77),
+            "the prune must arm the run of hash 77 again"
+        );
+        // So a new run of hash 77 fires again.
+        assert!(detector.on_message(message(T + 12, 77)).is_empty());
+        assert!(detector.on_message(message(T + 13, 77)).is_empty());
+        assert_eq!(
+            codes(&detector.on_message(message(T + 14, 77))),
+            vec!["repeat_spam"],
+            "the pruned run must fire again"
+        );
+    }
+
+    #[test]
     fn the_reported_state_belongs_to_one_hash_and_not_to_the_user() {
         // Two hashes of the SAME user are two runs. Each run is reported on its own.
         let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_REPEAT_WINDOW_SECS, "10")]);
@@ -2653,6 +2695,46 @@ mod tests {
     }
 
     #[test]
+    fn a_future_join_does_not_stretch_the_window_of_a_guild_that_keeps_its_joins() {
+        // The guild keeps a join that is inside the window, so the guild state stays
+        // and the anchor has to be reset to the newest TRUSTED join. Without the
+        // reset the stale future anchor would narrow the window and swallow the
+        // oldest join.
+        let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "3"), (KEY_JOIN_BURST_SECS, "30")]);
+        let mut detector = Detector::new(settings);
+        detector.on_join(join(T));
+        // A join a few seconds in the future is still inside the window, so the join
+        // at T survives and the anchor moves to the future time.
+        detector.on_join(join(T + 5));
+        assert_eq!(detector.newest_recent_join(GUILD), Some(T + 5));
+        // The prune is told that the current time is T + 3, so the join at T + 5 is
+        // not trusted and is dropped, and the anchor falls back to the join at T.
+        detector.prune(T + 3);
+        assert_eq!(detector.recent_join_count(GUILD), 1);
+        assert_eq!(
+            detector.newest_recent_join(GUILD),
+            Some(T),
+            "the anchor must fall back to the newest trusted join"
+        );
+        // A join that is 28 seconds old is inside the window anchored on T (the
+        // window is 30 seconds wide) and outside the window anchored on T + 5. It
+        // must be remembered, or the stale anchor silently narrowed the window.
+        detector.on_join(join(T - 28));
+        assert_eq!(
+            detector.recent_join_count(GUILD),
+            2,
+            "the join 28 seconds old is inside the window anchored on the trusted join"
+        );
+        // The window is anchored on the trusted join at T, so the third join inside
+        // it completes a burst.
+        assert_eq!(
+            codes(&detector.on_join(join(T + 1))),
+            vec!["join_burst"],
+            "the burst must still fire"
+        );
+    }
+
+    #[test]
     fn a_join_stamped_at_the_largest_i64_does_not_silence_the_burst_detector() {
         let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "3"), (KEY_JOIN_BURST_SECS, "30")]);
         let mut detector = Detector::new(settings);
@@ -2685,10 +2767,44 @@ mod tests {
     }
 
     #[test]
+    fn a_future_message_does_not_stretch_the_window_of_a_user_that_keeps_its_messages() {
+        // The user keeps a message that is inside the window, so the user state
+        // stays and the anchor has to be reset to the newest TRUSTED message.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "3"), (KEY_REPEAT_WINDOW_SECS, "20")]);
+        let mut detector = Detector::new(settings);
+        detector.on_message(message(T, 99));
+        // A message a few seconds in the future is still inside the window, so the
+        // message at T survives and the anchor moves to the future time.
+        detector.on_message(message(T + 5, 99));
+        // The prune is told that the current time is T + 3, so the message at T + 5 is
+        // not trusted and is dropped, and the anchor falls back to the message at T.
+        detector.prune(T + 3);
+        assert_eq!(detector.observation_count(GUILD, USER), 1);
+        // A message that is 18 seconds old is inside the window anchored on T (the
+        // window is 20 seconds wide) and outside the window anchored on T + 5. It
+        // must be remembered, or the stale anchor silently narrowed the window.
+        detector.on_message(message(T - 18, 99));
+        assert_eq!(
+            detector.observation_count(GUILD, USER),
+            2,
+            "the message 18 seconds old is inside the window anchored on the trusted one"
+        );
+        // The window is anchored on the trusted message at T, so the third message
+        // of that hash inside it completes a run.
+        assert_eq!(
+            codes(&detector.on_message(message(T + 1, 99))),
+            vec!["repeat_spam"],
+            "the run must still fire"
+        );
+    }
+
+    #[test]
     fn the_detector_debug_output_carries_no_id_and_no_hash() {
         // The card requires that no id, hash or user content reaches a Debug output.
         // The hash is printed in DECIMAL by the derived Debug, so the sentinel has to
-        // look for the decimal spelling and not for the hex spelling.
+        // look for the decimal spelling and not for the hex spelling. The guild id
+        // and the channel id are checked too, because the detector holds the guild
+        // ids as the keys of its guild table.
         let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_MASS_MENTION_COUNT, "2")]);
         let mut detector = Detector::new(settings);
         let mut message_event = message(T, 0xDEAD_BEEF_CAFE_BABE);
@@ -2700,8 +2816,10 @@ mod tests {
         let _ = detector.on_join(join_event);
         let shown = format!("{detector:?}");
         assert!(!shown.contains("4242424242424242424"), "{shown}");
-        assert!(!shown.contains("16045690984503097344"), "{shown}");
+        assert!(!shown.contains("16045690984503098046"), "{shown}");
         assert!(!shown.contains("DEADBEEF"), "{shown}");
+        assert!(!shown.contains("900000000000000001"), "{shown}");
+        assert!(!shown.contains("900000000000000003"), "{shown}");
     }
 
     #[test]
@@ -2719,7 +2837,7 @@ mod tests {
         event.user_id = 4_242_424_242_424_242_424;
         let shown = format!("{event:?}");
         assert!(!shown.contains("4242424242424242424"), "{shown}");
-        assert!(!shown.contains("16045690984503097344"), "{shown}");
+        assert!(!shown.contains("16045690984503098046"), "{shown}");
         assert!(!shown.contains("DEADBEEF"), "{shown}");
     }
 
@@ -2763,19 +2881,21 @@ mod tests {
     fn the_oldest_guild_is_dropped_first_when_the_guild_cap_is_reached() {
         let settings = observe_with(&[(KEY_JOIN_BURST_COUNT, "2")]);
         let mut detector = Detector::new(settings);
-        for index in 0..(MAX_TRACKED_GUILDS as u64 + 10) {
+        // The cap is spelled out here on purpose: a test that reads the constant
+        // cannot see the constant change.
+        for index in 0..266u64 {
             let mut event = join(T + index as i64);
             event.guild_id = 800_000_000_000_000_000 + index;
             detector.on_join(event);
         }
-        assert_eq!(detector.tracked_guild_count(), MAX_TRACKED_GUILDS);
+        assert_eq!(detector.tracked_guild_count(), 256);
         assert_eq!(
             detector.recent_join_count(800_000_000_000_000_000),
             0,
             "the oldest guild is the one that was dropped"
         );
         assert_eq!(
-            detector.recent_join_count(800_000_000_000_000_000 + MAX_TRACKED_GUILDS as u64 + 9),
+            detector.recent_join_count(800_000_000_000_000_000 + 265),
             1,
             "the newest guild is kept"
         );
@@ -2844,4 +2964,73 @@ mod tests {
     //       a_mass_mention_fires_at_exactly_the_threshold
     // M28 the account age measured in hours instead of whole days
     //       the_account_age_is_measured_in_whole_days
+    //
+    // The mutations of the second round (the qa-3 round 1 findings). Each one was
+    // applied to this file, the suite was run, and the mutant was restored
+    // afterwards; all 32 were caught.
+    //
+    // M29 the event path no longer re-arms the runs that dropped below the threshold
+    //       a_filler_hash_does_not_re_arm_the_repeat_spam_detector
+    // M30 the account age wraps through `as u32` again
+    //       an_account_older_than_the_u32_range_is_not_a_new_account
+    // M31 the prune keeps the joins stamped after `now`
+    //       a_future_join_does_not_silence_the_burst_detector
+    // M32 the prune does not reset the guild anchor
+    //       a_future_join_does_not_stretch_the_window_of_a_guild_that_keeps_its_joins
+    // M33 the prune keeps the observations stamped after `now`
+    //       a_future_message_does_not_silence_the_spam_detector
+    // M34 the guild table has no cap
+    //       the_guild_table_stays_bounded_under_a_flood_of_guilds
+    // M35 the prune never drops the empty guild states
+    //       a_prune_drops_the_guild_states_that_hold_nothing
+    // M36 the detector Debug prints the guild ids again
+    //       the_detector_debug_output_carries_no_id_and_no_hash
+    // M37 the join event Debug prints the ids again
+    //       the_join_event_debug_output_carries_no_id
+    // M38 the message event Debug prints the hash again
+    //       the_message_event_debug_output_carries_no_id_and_no_hash
+    // M39 the mode parser accepts `observe` again
+    //       an_unrecognised_mode_is_off
+    // M40 the re-arm runs after the new message is counted
+    //       a_filler_hash_does_not_re_arm_the_repeat_spam_detector
+    // M41 the reported state is per user again
+    //       the_reported_state_belongs_to_one_hash_and_not_to_the_user
+    // M42 the guild eviction never happens
+    //       the_oldest_guild_is_dropped_first_when_the_guild_cap_is_reached
+    // M43 the run length counts every hash
+    //       two_different_hashes_do_not_combine_into_repeat_spam
+    // M44 the account age is measured in hours
+    //       the_account_age_is_measured_in_whole_days
+    // M45 the prune does not re-arm the dropped runs
+    //       a_prune_arms_the_run_of_a_hash_whose_run_emptied
+    // M46 the account age cast saturates to zero instead of the maximum
+    //       an_account_older_than_the_u32_range_is_not_a_new_account
+    // M47 the per-hash reported check is removed
+    //       the_reported_state_belongs_to_one_hash_and_not_to_the_user
+    // M48 the guild cap is one guild too small
+    //       the_oldest_guild_is_dropped_first_when_the_guild_cap_is_reached
+    // M49 the prune does not reset the user anchor
+    //       a_future_message_does_not_stretch_the_window_of_a_user_that_keeps_its_messages
+    // M50 the re-arm keeps a run that dropped below the threshold
+    //       a_prune_arms_the_run_of_a_hash_whose_run_emptied
+    // M51 the run length is off by one
+    //       a_repeat_spam_fires_at_exactly_the_threshold
+    // M52 the bot filter is removed from the message path
+    //       a_bot_message_is_ignored
+    // M53 the bot filter is removed from the join path
+    //       a_bot_join_is_ignored
+    // M54 the zero channel id filter is removed from the join path
+    //       a_zero_id_event_is_ignored
+    // M55 the mass mention threshold becomes exclusive
+    //       a_mass_mention_fires_at_exactly_the_threshold
+    // M56 the join burst threshold becomes exclusive
+    //       a_join_burst_fires_at_exactly_the_threshold
+    // M57 the new account threshold becomes inclusive
+    //       an_account_exactly_at_the_threshold_age_is_not_new
+    // M58 the repeat spam threshold becomes exclusive
+    //       a_repeat_spam_fires_at_exactly_the_threshold
+    // M59 the join window edge becomes open
+    //       a_join_burst_window_slides_forward
+    // M60 the spam window edge becomes open
+    //       a_message_exactly_at_the_window_edge_still_counts
 }

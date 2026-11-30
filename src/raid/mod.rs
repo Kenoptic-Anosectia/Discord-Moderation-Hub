@@ -19,6 +19,6 @@
 //!
 //! Unwired building block: no production caller exists yet. The wiring card removes
 //! this allow once the runtime calls into the policy.
-#![allow(dead_code)]
+#![allow(dead_code)] // wired by AM2
 
 pub mod policy;
