@@ -9,4 +9,5 @@
 //! allow once a runtime calls into the module.
 #![allow(dead_code)]
 
+pub mod bulk;
 pub mod command;
