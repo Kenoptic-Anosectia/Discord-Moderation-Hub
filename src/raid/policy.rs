@@ -521,74 +521,116 @@ impl fmt::Display for Finding {
 // ---------------------------------------------------------------------------
 
 /// The state one guild keeps.
+///
+/// The remembered joins are the join times of that guild, oldest first. They are
+/// NOT trimmed while the guild is busy: the detector only ages them out in
+/// [`Detector::prune`], which is the one place that trusts the caller's clock. A
+/// join stamped in the future therefore cannot erase the joins that came before
+/// it.
 #[derive(Clone, Default)]
 struct GuildState {
-    /// The times of the recent joins inside the join-burst window, oldest first.
+    /// The remembered join times of this guild, oldest first.
     joins: Vec<i64>,
-    /// The latest join time seen for this guild.
-    ///
-    /// The window is anchored on this time, so it only moves forward: an out-of-order
-    /// join never moves the window backwards.
-    anchor: Option<i64>,
     /// True while the join burst has NOT yet been reported for the current window.
     ///
-    /// The flag is set once the threshold is reached and cleared only when the window
-    /// empties below the threshold again, so one burst produces one finding.
+    /// The flag is set once the threshold is reached and cleared only when the
+    /// window empties below the threshold again, so one burst produces one finding.
     burst_reported: bool,
+}
+
+impl GuildState {
+    /// Remembers one join time, oldest first, and drops the oldest ones when the
+    /// guild holds more than `cap`.
+    fn remember_join(&mut self, at: i64, cap: usize) {
+        let position = self.joins.partition_point(|joined| *joined <= at);
+        self.joins.insert(position, at);
+        if self.joins.len() > cap {
+            let excess = self.joins.len() - cap;
+            self.joins.drain(0..excess);
+        }
+    }
+
+    /// The number of remembered joins inside the closed window that ends at `at`.
+    ///
+    /// The window is `[at - width, at]`: a join that happened exactly `width`
+    /// seconds before `at` is still inside it, and a join that happens AFTER `at`
+    /// is not. The window is anchored on the event that is being decided, not on
+    /// the newest join the guild has seen, so a join stamped in the future can
+    /// neither inflate nor shrink the count of a later event.
+    fn count_in_window(&self, at: i64, width: i64) -> u32 {
+        let low = at.saturating_sub(width);
+        let first = self.joins.partition_point(|joined| *joined < low);
+        let last = self.joins.partition_point(|joined| *joined <= at);
+        u32::try_from(last.saturating_sub(first)).unwrap_or(u32::MAX)
+    }
 }
 
 /// One tracked user.
 ///
-/// The observations are the recent message hashes of this user, oldest first.
+/// The observations are the remembered messages of this user, oldest first: the
+/// time and the content hash. They are NOT trimmed while the user is busy: the
+/// detector only ages them out in [`Detector::prune`], which is the one place
+/// that trusts the caller's clock.
 #[derive(Clone, Default)]
 struct UserState {
-    /// The recent message times and their hashes, oldest first.
+    /// The remembered message times and their hashes, oldest first.
     observations: Vec<(i64, u64)>,
-    /// The latest message time seen for this user.
+    /// The hashes whose run is currently reported, with the time of the newest
+    /// message of that run.
     ///
-    /// The window is anchored on this time, so it only moves forward: an out-of-order
-    /// message never moves the window backwards.
-    anchor: Option<i64>,
-    /// The hashes whose run is currently reported.
-    ///
-    /// The one-finding rule belongs to the RUN of one hash, not to the user: a run is
-    /// reported once when it reaches the threshold and stays reported until that run
-    /// drops below the threshold again. A different hash is a different run, and a
-    /// filler hash in between must not re-arm a run that is still above the
+    /// The one-finding rule belongs to the RUN of one hash, not to the user: a run
+    /// is reported once when it reaches the threshold and stays reported until that
+    /// run drops below the threshold again. A different hash is a different run, and
+    /// a filler hash in between must not re-arm a run that is still above the
     /// threshold.
-    reported: Vec<u64>,
+    reported: Vec<(u64, i64)>,
 }
 
 impl UserState {
     /// True when the run of this hash is currently reported.
     fn is_reported(&self, hash: u64) -> bool {
-        self.reported.contains(&hash)
+        self.reported.iter().any(|(reported, _)| *reported == hash)
     }
 
-    /// Marks the run of this hash as reported.
-    fn mark_reported(&mut self, hash: u64) {
-        if !self.reported.contains(&hash) {
-            self.reported.push(hash);
+    /// Marks the run of this hash as reported, with the time of the message that
+    /// completed it.
+    fn mark_reported(&mut self, hash: u64, at: i64) {
+        match self.reported.iter_mut().find(|(reported, _)| *reported == hash) {
+            Some(entry) => entry.1 = at,
+            None => self.reported.push((hash, at)),
         }
     }
 
-    /// The number of remembered observations with this hash.
-    fn run_length(&self, hash: u64) -> u32 {
-        self.observations
-            .iter()
-            .filter(|(_, observed)| *observed == hash)
-            .count() as u32
+    /// Forgets the run of this hash, so it is armed again.
+    fn forget_reported(&mut self, hash: u64) {
+        self.reported.retain(|(reported, _)| *reported != hash);
     }
 
-    /// Drops the runs that dropped below the threshold, so they are armed again.
-    fn rearm_dropped_runs(&mut self, threshold: u32) {
-        let still_reported: Vec<u64> = self
-            .reported
+    /// Remembers one message, oldest first, and drops the oldest ones when the
+    /// user holds more than `cap`.
+    fn remember_message(&mut self, at: i64, hash: u64, cap: usize) {
+        let position = self
+            .observations
+            .partition_point(|(sent, _)| *sent <= at);
+        self.observations.insert(position, (at, hash));
+        if self.observations.len() > cap {
+            let excess = self.observations.len() - cap;
+            self.observations.drain(0..excess);
+        }
+    }
+
+    /// The number of remembered messages with this hash inside the closed window
+    /// that ends at `at`.
+    ///
+    /// The window is `[at - width, at]`, the same window the burst rule uses.
+    fn run_length(&self, at: i64, width: i64, hash: u64) -> u32 {
+        let low = at.saturating_sub(width);
+        let count = self
+            .observations
             .iter()
-            .copied()
-            .filter(|hash| self.run_length(*hash) >= threshold)
-            .collect();
-        self.reported = still_reported;
+            .filter(|(sent, observed)| *observed == hash && *sent >= low && *sent <= at)
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
     }
 }
 
@@ -726,44 +768,60 @@ impl Detector {
 
     /// Drops the state that is older than `now`.
     ///
-    /// A join older than the join-burst window and a message older than the
-    /// repeat-spam window are dropped, and a user with no observations left is dropped
-    /// too. The call is optional: the detector prunes on its own while it works.
+    /// `now` is the caller's clock, and it is the ONLY trustworthy time the detector
+    /// ever sees. The prune is what ages the remembered state out: a join older than
+    /// the join-burst window and a message older than the repeat-spam window are
+    /// dropped, and a user with no observations left is dropped too.
     ///
-    /// `now` is the caller's clock, and it is the only trustworthy time the detector
-    /// ever sees. A join or a message stamped LATER than `now` is dropped and the
-    /// anchor is reset, because otherwise one bad timestamp would stretch the window
-    /// of its guild or user forward and silence that detector for good.
+    /// A join or a message stamped LATER than `now` is dropped as well, because a
+    /// timestamp the caller has not reached yet cannot be trusted.
     ///
     /// A guild whose window emptied is dropped too, so the guild table cannot grow
     /// without limit.
+    ///
+    /// The prune is NOT optional for a caller that wants a bounded state: the event
+    /// path never ages the remembered state out, because it cannot know the current
+    /// time. A caller that only ever feeds events therefore sees the remembered
+    /// state grow until the caps drop the oldest entries. A caller that calls
+    /// `prune(now)` regularly keeps the state small and gets the window edges
+    /// exactly.
     pub fn prune(&mut self, now: i64) {
         if self.settings.is_off() {
             return;
         }
-        let join_cutoff = now.saturating_sub(i64::from(self.settings.join_burst_secs));
+        let join_width = i64::from(self.settings.join_burst_secs);
+        let join_threshold = self.settings.join_burst_count;
+        let join_cutoff = now.saturating_sub(join_width);
         for state in self.guilds.values_mut() {
             state.joins.retain(|at| *at >= join_cutoff && *at <= now);
-            // The anchor is the newest join that is still trusted. A join stamped
-            // after `now` is not trusted, so it must not anchor the window.
-            state.anchor = state.joins.last().copied();
-            if state.joins.is_empty() {
-                // The window is empty, so the detector is armed again.
+            // A window that holds fewer joins than the threshold is not a burst any
+            // more, so the detector is armed again.
+            if state.joins.len() < join_threshold as usize {
                 state.burst_reported = false;
             }
         }
         // A guild that holds no join left is dropped, so its state does not stay in
         // the table for ever.
         self.guilds.retain(|_, state| !state.joins.is_empty());
-        let spam_cutoff = now.saturating_sub(i64::from(self.settings.repeat_window_secs));
-        let threshold = self.settings.repeat_count;
+        let spam_width = i64::from(self.settings.repeat_window_secs);
+        let spam_threshold = self.settings.repeat_count;
+        let spam_cutoff = now.saturating_sub(spam_width);
         for state in self.users.values_mut() {
             state
                 .observations
                 .retain(|(at, _)| *at >= spam_cutoff && *at <= now);
-            state.anchor = state.observations.last().map(|(at, _)| *at);
             // A run that dropped below the threshold is armed again.
-            state.rearm_dropped_runs(threshold);
+            let reported = &mut state.reported;
+            let observations = &state.observations;
+            reported.retain(|(hash, _)| {
+                observations
+                    .iter()
+                    .filter(|(at, observed)| {
+                        *observed == *hash && *at >= spam_cutoff && *at <= now
+                    })
+                    .count()
+                    >= spam_threshold as usize
+            });
         }
         // A user with no observation left is dropped, so its reported runs go with
         // it and the detector is armed again for that user.
@@ -784,11 +842,19 @@ impl Detector {
         self.guilds.len()
     }
 
-    /// The number of recent joins the detector keeps for one guild.
+    /// The number of joins inside the current join-burst window of one guild.
+    ///
+    /// The window is the closed interval that ends at the newest join the detector
+    /// remembers for that guild, so this is the number of joins a burst would be
+    /// counted from right now. A guild the detector does not track has no window.
     pub fn recent_join_count(&self, guild_id: u64) -> usize {
-        self.guilds
-            .get(&guild_id)
-            .map_or(0, |state| state.joins.len())
+        let Some(state) = self.guilds.get(&guild_id) else {
+            return 0;
+        };
+        let Some(newest) = state.joins.last().copied() else {
+            return 0;
+        };
+        state.count_in_window(newest, i64::from(self.settings.join_burst_secs)) as usize
     }
 
     /// The oldest join time the detector still remembers for one guild.
@@ -808,11 +874,25 @@ impl Detector {
             .and_then(|state| state.joins.last().copied())
     }
 
-    /// The number of recent message observations the detector keeps for one user.
+    /// The number of messages inside the current repeat-spam window of one user.
+    ///
+    /// The window is the closed interval that ends at the newest message the
+    /// detector remembers for that user, so this is the number of messages a run
+    /// would be counted from right now. A user the detector does not track has no
+    /// window.
     pub fn observation_count(&self, guild_id: u64, user_id: u64) -> usize {
-        self.users
-            .get(&(guild_id, user_id))
-            .map_or(0, |state| state.observations.len())
+        let Some(state) = self.users.get(&(guild_id, user_id)) else {
+            return 0;
+        };
+        let Some(newest) = state.observations.last().map(|(at, _)| *at) else {
+            return 0;
+        };
+        let low = newest.saturating_sub(i64::from(self.settings.repeat_window_secs));
+        state
+            .observations
+            .iter()
+            .filter(|(at, _)| *at >= low && *at <= newest)
+            .count()
     }
 
     /// True when the join burst of one guild is armed to report a finding.
@@ -847,11 +927,15 @@ impl Detector {
 
     /// Records one join and reports a burst when the threshold is reached.
     ///
-    /// The window is anchored on the latest join time seen for the guild, so an
-    /// out-of-order event cannot move the window backwards or drop newer joins. The
-    /// count is the number of joins inside that window.
+    /// The window is the closed interval `[at - width, at]`, anchored on the join
+    /// that is being decided. The count is the number of remembered joins of that
+    /// guild inside that window.
+    ///
+    /// The window is NOT anchored on the newest join the guild has seen. A join
+    /// stamped in the future is simply outside the window of every earlier join, so
+    /// it can neither complete a burst nor destroy the joins that came before it.
     fn record_join(&mut self, event: JoinEvent) -> Option<u32> {
-        let window = i64::from(self.settings.join_burst_secs);
+        let width = i64::from(self.settings.join_burst_secs);
         let threshold = self.settings.join_burst_count;
 
         // The guild table is bounded. When it is full the oldest guild is dropped
@@ -864,34 +948,12 @@ impl Detector {
         }
 
         let state = self.guilds.entry(event.guild_id).or_default();
+        state.remember_join(event.at, MAX_RECENT_JOINS_PER_GUILD);
 
-        // The anchor is the latest join time known for this guild. It only moves
-        // forward, so an out-of-order join never shrinks the window around the newer
-        // joins.
-        let anchor = match state.anchor {
-            Some(anchor) => anchor.max(event.at),
-            None => event.at,
-        };
-        state.anchor = Some(anchor);
-        // The window is the closed interval `[anchor - window, anchor]`: a join that
-        // happened exactly `window` seconds ago is still inside it.
-        let cutoff = anchor.saturating_sub(window);
-        state.joins.retain(|at| *at >= cutoff);
-        // A join that arrived out of order and falls outside the window is not part of
-        // the window, so it is neither remembered nor counted.
-        if event.at < cutoff {
-            return None;
-        }
-        state.joins.push(event.at);
-        state.joins.sort_unstable();
-        if state.joins.len() > MAX_RECENT_JOINS_PER_GUILD {
-            let excess = state.joins.len() - MAX_RECENT_JOINS_PER_GUILD;
-            state.joins.drain(0..excess);
-        }
-
-        let count = state.joins.len() as u32;
+        let count = state.count_in_window(event.at, width);
         if count < threshold {
-            // The window emptied below the threshold, so the detector is armed again.
+            // The window holds fewer joins than the threshold, so the detector is
+            // armed again.
             state.burst_reported = false;
             return None;
         }
@@ -904,17 +966,17 @@ impl Detector {
 
     /// Records one message and reports repeat spam when the threshold is reached.
     ///
-    /// The window is anchored on the latest message time seen for the user, so an
-    /// out-of-order event cannot move the window backwards. The count is the number of
-    /// messages with the SAME hash inside that window, so a different message never
-    /// counts towards the run.
+    /// The window is the closed interval `[at - width, at]`, anchored on the message
+    /// that is being decided. The count is the number of remembered messages of the
+    /// SAME hash inside that window, so a different message never counts towards the
+    /// run.
     ///
     /// The one-finding rule belongs to the RUN of one hash: the run is reported once
-    /// when it reaches the threshold and stays reported until that run drops below the
-    /// threshold again. A filler hash in between therefore does not re-arm a run that
-    /// is still above the threshold, and a second hash has its own run.
+    /// when it reaches the threshold and stays reported until that run drops below
+    /// the threshold again. A filler hash in between therefore does not re-arm a run
+    /// that is still above the threshold, and a second hash has its own run.
     fn record_message(&mut self, event: MessageEvent) -> Option<u32> {
-        let window = i64::from(self.settings.repeat_window_secs);
+        let width = i64::from(self.settings.repeat_window_secs);
         let threshold = self.settings.repeat_count;
         let key = (event.guild_id, event.user_id);
 
@@ -927,42 +989,23 @@ impl Detector {
         }
 
         let state = self.users.entry(key).or_default();
-        let anchor = match state.anchor {
-            Some(anchor) => anchor.max(event.at),
-            None => event.at,
-        };
-        state.anchor = Some(anchor);
-        let cutoff = anchor.saturating_sub(window);
-        // The window is the closed interval `[anchor - window, anchor]`: a message
-        // that was sent exactly `window` seconds ago is still inside it.
-        state.observations.retain(|(at, _)| *at >= cutoff);
-        // A run that dropped below the threshold because of the pruning above is
-        // armed again. This happens BEFORE the new message is counted, so the run of
-        // the new hash is judged on the state that is left.
-        state.rearm_dropped_runs(threshold);
-        // A message that arrived out of order and falls outside the window is not part
-        // of the window, so it is neither remembered nor counted.
-        if event.at < cutoff {
-            return None;
-        }
-        state.observations.push((event.at, event.content_hash));
-        state.observations.sort_unstable();
-        if state.observations.len() > MAX_REPEAT_OBSERVATIONS_PER_USER {
-            let excess = state.observations.len() - MAX_REPEAT_OBSERVATIONS_PER_USER;
-            state.observations.drain(0..excess);
-        }
+        state.remember_message(event.at, event.content_hash, MAX_REPEAT_OBSERVATIONS_PER_USER);
 
-        let count = state.run_length(event.content_hash);
+        let count = state.run_length(event.at, width, event.content_hash);
         if count < threshold {
-            // The run of this hash is below the threshold, so nothing is reported.
+            // The run of this hash is below the threshold, so it is armed again. The
+            // count INCLUDES the message that was just recorded, so a run that is
+            // still at the threshold is never re-armed by this message.
+            state.forget_reported(event.content_hash);
             return None;
         }
         if state.is_reported(event.content_hash) {
             // This run is already reported, so the detector stays silent until the run
             // drops below the threshold again.
+            state.mark_reported(event.content_hash, event.at);
             return None;
         }
-        state.mark_reported(event.content_hash);
+        state.mark_reported(event.content_hash, event.at);
         Some(count)
     }
 
@@ -2212,25 +2255,25 @@ mod tests {
     ///
     /// It keeps EVERY join of the guild in a plain list and recounts the window from
     /// scratch on every event, so it shares no incremental-pruning code with the
-    /// detector. The rule it models is the same one: the window is the closed interval
-    /// `[latest - window, latest]` and the burst is reported once per window.
+    /// detector. The rule it models is the same one: the window is the closed
+    /// interval `[at - width, at]`, anchored on the join that is being decided, and
+    /// the burst is reported once per window.
     #[derive(Clone)]
     struct NaiveJoins {
+        /// Every join of the guild, oldest first.
         joins: Vec<i64>,
+        /// True while the burst of the current window is not reported yet.
         reported: bool,
     }
 
     impl NaiveJoins {
         fn observe(&mut self, at: i64, window: i64, threshold: u32) -> Option<u32> {
-            let latest = self.joins.iter().copied().max().unwrap_or(at).max(at);
-            let cutoff = latest.saturating_sub(window);
-            // A join that falls outside the window is neither remembered nor counted.
-            self.joins.retain(|joined| *joined >= cutoff);
-            if at < cutoff {
-                return None;
-            }
             self.joins.push(at);
-            let count = self.joins.len() as u32;
+            let count = self
+                .joins
+                .iter()
+                .filter(|joined| at.saturating_sub(window) <= **joined && **joined <= at)
+                .count() as u32;
             if count < threshold {
                 self.reported = false;
                 return None;
@@ -2241,36 +2284,58 @@ mod tests {
             self.reported = true;
             Some(count)
         }
+
+        /// The prune drops the joins outside the window of `now` and re-arms the
+        /// detector when the window holds fewer joins than the threshold.
+        fn prune(&mut self, now: i64, window: i64, threshold: u32) {
+            let cutoff = now.saturating_sub(window);
+            self.joins.retain(|joined| *joined >= cutoff && *joined <= now);
+            if (self.joins.len() as u32) < threshold {
+                self.reported = false;
+            }
+        }
     }
 
     #[test]
     fn a_seeded_sweep_matches_the_naive_join_model() {
+        // The sweep mixes steady rates, out-of-order joins and future stamps, so the
+        // window rules are exercised and not just the happy path.
         let window = 10i64;
         let threshold = 3u32;
         let settings = observe_with(&[
             (KEY_JOIN_BURST_COUNT, &threshold.to_string()),
             (KEY_JOIN_BURST_SECS, &window.to_string()),
         ]);
-        let mut detector = Detector::new(settings);
-        let mut naive = NaiveJoins {
-            joins: Vec::new(),
-            reported: false,
-        };
         let mut rng = Lcg(0x5EED_1234_ABCD_0301);
-        for _ in 0..2_000 {
-            let at = (rng.next() % 60) as i64;
-            let found = detector.on_join(join(at));
-            let expected = naive.observe(at, window, threshold);
-            match expected {
-                Some(count) => {
-                    assert_eq!(codes(&found), vec!["join_burst"], "at {at}");
-                    assert_eq!(found[0].count(), count, "at {at}");
-                }
-                None => {
-                    assert!(
-                        found.iter().all(|finding| finding.code() != "join_burst"),
-                        "at {at}: unexpected burst {found:?}"
-                    );
+        for seed in 0..2_000u64 {
+            let mut detector = Detector::new(settings);
+            let mut naive = NaiveJoins {
+                joins: Vec::new(),
+                reported: false,
+            };
+            let mut clock = T;
+            for step in 0..24u64 {
+                let roll = rng.next();
+                // A steady rate, an out-of-order join, a future stamp or a plain
+                // random join, so every shape of the window rule is reached.
+                let at = match roll % 8 {
+                    0 => clock,
+                    1 => clock + 2,
+                    2 => clock - 5,
+                    3 => clock + 86_400,
+                    4 => clock + 86_400 + 1,
+                    _ => clock + (roll % 15) as i64,
+                };
+                clock = clock.max(at.min(clock + 20));
+                let found = detector.on_join(join(at));
+                let expected = naive.observe(at, window, threshold);
+                assert_eq!(
+                    found.iter().filter(|f| f.code() == "join_burst").count(),
+                    usize::from(expected.is_some()),
+                    "seed {seed} step {step} at {at}"
+                );
+                if let Some(count) = expected {
+                    assert_eq!(found[0].count(), count, "seed {seed} step {step}");
                 }
             }
         }
@@ -2323,9 +2388,10 @@ mod tests {
     /// It keeps EVERY message of one user in a plain list and recounts the run of one
     /// hash from scratch on every event, so it shares no incremental-counting code
     /// with the detector. The rule it models is the same one: the window is the
-    /// closed interval `[latest - window, latest]`, the count is the number of
-    /// messages with the SAME hash inside it, and a run is reported once at the
-    /// threshold and stays reported until the run drops below the threshold again.
+    /// closed interval `[at - width, at]`, anchored on the message that is being
+    /// decided, the count is the number of messages with the SAME hash inside it,
+    /// and a run is reported once at the threshold and stays reported until the run
+    /// drops below the threshold again.
     #[derive(Clone)]
     struct NaiveSpam {
         /// Every message of the user, oldest first.
@@ -2336,31 +2402,11 @@ mod tests {
 
     impl NaiveSpam {
         fn observe(&mut self, at: i64, hash: u64, window: i64, threshold: u32) -> Option<u32> {
-            let latest = self
-                .messages
-                .iter()
-                .map(|(at, _)| *at)
-                .max()
-                .unwrap_or(at)
-                .max(at);
-            let cutoff = latest.saturating_sub(window);
-            // A message that falls outside the window is neither remembered nor
-            // counted.
-            self.messages.retain(|(sent, _)| *sent >= cutoff);
-            if at < cutoff {
-                return None;
-            }
-            // A run that dropped below the threshold is armed again.
-            let still_reported: Vec<u64> = self
-                .reported
-                .iter()
-                .copied()
-                .filter(|reported| self.run_length(*reported) >= threshold)
-                .collect();
-            self.reported = still_reported;
             self.messages.push((at, hash));
-            let count = self.run_length(hash);
+            let count = self.run_length(at, window, hash);
             if count < threshold {
+                // The run dropped below the threshold, so it is armed again.
+                self.reported.retain(|reported| *reported != hash);
                 return None;
             }
             if self.reported.contains(&hash) {
@@ -2370,11 +2416,31 @@ mod tests {
             Some(count)
         }
 
-        /// The number of messages with this hash that are inside the window.
-        fn run_length(&self, hash: u64) -> u32 {
+        /// The prune drops the messages outside the window of `now` and re-arms the
+        /// runs that dropped below the threshold.
+        fn prune(&mut self, now: i64, window: i64, threshold: u32) {
+            let cutoff = now.saturating_sub(window);
+            self.messages
+                .retain(|(sent, _)| *sent >= cutoff && *sent <= now);
+            let messages = &self.messages;
+            self.reported.retain(|reported_hash| {
+                messages
+                    .iter()
+                    .filter(|(sent, sent_hash)| {
+                        *sent_hash == *reported_hash && *sent >= cutoff && *sent <= now
+                    })
+                    .count()
+                    >= threshold as usize
+            });
+        }
+
+        /// The number of messages with this hash inside the window that ends at
+        /// `at`.
+        fn run_length(&self, at: i64, window: i64, hash: u64) -> u32 {
+            let low = at.saturating_sub(window);
             self.messages
                 .iter()
-                .filter(|(_, sent_hash)| *sent_hash == hash)
+                .filter(|(sent, sent_hash)| *sent_hash == hash && *sent >= low && *sent <= at)
                 .count() as u32
         }
     }
@@ -2395,22 +2461,38 @@ mod tests {
             reported: Vec::new(),
         };
         let mut rng = Lcg(0x5EED_1234_ABCD_0303);
-        for _ in 0..2_000 {
-            let at = (rng.next() % 120) as i64;
-            // Three hashes, so a filler hash lands between two runs from time to time.
-            let hash = rng.next() % 3;
-            let found = detector.on_message(message(T + at, hash));
-            let expected = naive.observe(T + at, hash, window, threshold);
-            match expected {
-                Some(count) => {
-                    assert_eq!(codes(&found), vec!["repeat_spam"], "at {at}");
-                    assert_eq!(found[0].count(), count, "at {at}");
-                }
-                None => {
-                    assert!(
-                        found.iter().all(|finding| finding.code() != "repeat_spam"),
-                        "at {at}: unexpected spam {found:?}"
-                    );
+        for seed in 0..2_000u64 {
+            let mut detector = Detector::new(settings);
+            let mut naive = NaiveSpam {
+                messages: Vec::new(),
+                reported: Vec::new(),
+            };
+            let mut clock = T;
+            for step in 0..24u64 {
+                let roll = rng.next();
+                // A steady rate, an out-of-order message, a future stamp or a plain
+                // random message, so every shape of the window rule is reached.
+                let at = match roll % 8 {
+                    0 => clock,
+                    1 => clock + 3,
+                    2 => clock - 5,
+                    3 => clock + 86_400,
+                    4 => clock + 86_400 + 1,
+                    _ => clock + (roll % 15) as i64,
+                };
+                clock = clock.max(at.min(clock + 20));
+                // Three hashes, so a filler hash lands between two runs from time to
+                // time.
+                let hash = roll % 3;
+                let found = detector.on_message(message(at, hash));
+                let expected = naive.observe(at, hash, window, threshold);
+                assert_eq!(
+                    found.iter().filter(|f| f.code() == "repeat_spam").count(),
+                    usize::from(expected.is_some()),
+                    "seed {seed} step {step} at {at}"
+                );
+                if let Some(count) = expected {
+                    assert_eq!(found[0].count(), count, "seed {seed} step {step}");
                 }
             }
         }
@@ -2426,33 +2508,41 @@ mod tests {
             (KEY_REPEAT_COUNT, &threshold.to_string()),
             (KEY_REPEAT_WINDOW_SECS, &window.to_string()),
         ]);
-        let mut detector = Detector::new(settings);
-        let mut naive: Vec<NaiveSpam> = vec![
-            NaiveSpam {
-                messages: Vec::new(),
-                reported: Vec::new(),
-            };
-            4
-        ];
         let mut rng = Lcg(0x5EED_1234_ABCD_0304);
-        for _ in 0..2_000 {
-            let at = (rng.next() % 120) as i64;
-            let user = (rng.next() % 4) as usize;
-            let hash = rng.next() % 3;
-            let mut event = message(T + at, hash);
-            event.user_id = USER + user as u64;
-            let found = detector.on_message(event);
-            let expected = naive[user].observe(T + at, hash, window, threshold);
-            match expected {
-                Some(count) => {
-                    assert_eq!(codes(&found), vec!["repeat_spam"], "at {at}");
-                    assert_eq!(found[0].count(), count, "at {at}");
-                }
-                None => {
-                    assert!(
-                        found.iter().all(|finding| finding.code() != "repeat_spam"),
-                        "at {at}: unexpected spam {found:?}"
-                    );
+        for seed in 0..2_000u64 {
+            let mut detector = Detector::new(settings);
+            let mut naive: Vec<NaiveSpam> = vec![
+                NaiveSpam {
+                    messages: Vec::new(),
+                    reported: Vec::new(),
+                };
+                4
+            ];
+            let mut clock = T;
+            for step in 0..24u64 {
+                let roll = rng.next();
+                let at = match roll % 8 {
+                    0 => clock,
+                    1 => clock + 3,
+                    2 => clock - 5,
+                    3 => clock + 86_400,
+                    4 => clock + 86_400 + 1,
+                    _ => clock + (roll % 15) as i64,
+                };
+                clock = clock.max(at.min(clock + 20));
+                let user = (roll % 4) as usize;
+                let hash = (rng.next() % 3) as u64;
+                let mut event = message(at, hash);
+                event.user_id = USER + user as u64;
+                let found = detector.on_message(event);
+                let expected = naive[user].observe(at, hash, window, threshold);
+                assert_eq!(
+                    found.iter().filter(|f| f.code() == "repeat_spam").count(),
+                    usize::from(expected.is_some()),
+                    "seed {seed} step {step} at {at}"
+                );
+                if let Some(count) = expected {
+                    assert_eq!(found[0].count(), count, "seed {seed} step {step}");
                 }
             }
         }
@@ -2472,62 +2562,137 @@ mod tests {
             (KEY_REPEAT_COUNT, &spam_threshold.to_string()),
             (KEY_REPEAT_WINDOW_SECS, &spam_window.to_string()),
         ]);
-        let mut detector = Detector::new(settings);
-        let mut naive_joins = vec![
-            NaiveJoins {
+        let mut rng = Lcg(0x5EED_1234_ABCD_0305);
+        for seed in 0..2_000u64 {
+            let mut detector = Detector::new(settings);
+            let mut naive_joins = vec![
+                NaiveJoins {
+                    joins: Vec::new(),
+                    reported: false,
+                };
+                2
+            ];
+            let mut naive_spam = vec![
+                NaiveSpam {
+                    messages: Vec::new(),
+                    reported: Vec::new(),
+                };
+                4
+            ];
+            let mut clock = T;
+            for step in 0..24u64 {
+                let roll = rng.next();
+                let at = match roll % 8 {
+                    0 => clock,
+                    1 => clock + 4,
+                    2 => clock - 5,
+                    3 => clock + 86_400,
+                    4 => clock + 86_400 + 1,
+                    _ => clock + (roll % 15) as i64,
+                };
+                clock = clock.max(at.min(clock + 20));
+                let guild = (roll % 2) as usize;
+                let user = ((rng.next() % 2) as usize) + guild * 2;
+                let hash = (rng.next() % 3) as u64;
+
+                let mut join_event = join(at);
+                join_event.guild_id = if guild == 0 { GUILD } else { OTHER_GUILD };
+                join_event.user_id = USER + user as u64;
+                let found = detector.on_join(join_event);
+                let expected = naive_joins[guild].observe(at, join_window, join_threshold);
+                assert_eq!(
+                    found.iter().filter(|f| f.code() == "join_burst").count(),
+                    usize::from(expected.is_some()),
+                    "seed {seed} step {step} at {at}"
+                );
+                if let Some(count) = expected {
+                    assert_eq!(found[0].count(), count, "seed {seed} step {step}");
+                }
+
+                let mut message_event = message(at, hash);
+                message_event.guild_id = join_event.guild_id;
+                message_event.user_id = USER + user as u64;
+                let found = detector.on_message(message_event);
+                let expected = naive_spam[user].observe(at, hash, spam_window, spam_threshold);
+                assert_eq!(
+                    found.iter().filter(|f| f.code() == "repeat_spam").count(),
+                    usize::from(expected.is_some()),
+                    "seed {seed} step {step} at {at}"
+                );
+                if let Some(count) = expected {
+                    assert_eq!(found[0].count(), count, "seed {seed} step {step}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_seeded_sweep_matches_the_naive_models_when_the_caller_prunes() {
+        // The prune is the one place that trusts the caller's clock, so the sweep
+        // calls it with a clock that moves forward, sometimes ahead of the events
+        // and sometimes behind them.
+        let join_window = 30i64;
+        let join_threshold = 3u32;
+        let spam_window = 20i64;
+        let spam_threshold = 3u32;
+        let settings = observe_with(&[
+            (KEY_JOIN_BURST_COUNT, &join_threshold.to_string()),
+            (KEY_JOIN_BURST_SECS, &join_window.to_string()),
+            (KEY_REPEAT_COUNT, &spam_threshold.to_string()),
+            (KEY_REPEAT_WINDOW_SECS, &spam_window.to_string()),
+        ]);
+        let mut rng = Lcg(0x5EED_1234_ABCD_0306);
+        for seed in 0..2_000u64 {
+            let mut detector = Detector::new(settings);
+            let mut naive_joins = NaiveJoins {
                 joins: Vec::new(),
                 reported: false,
             };
-            2
-        ];
-        let mut naive_spam = vec![
-            NaiveSpam {
+            let mut naive_spam = NaiveSpam {
                 messages: Vec::new(),
                 reported: Vec::new(),
             };
-            4
-        ];
-        let mut rng = Lcg(0x5EED_1234_ABCD_0305);
-        for _ in 0..2_000 {
-            let at = T + (rng.next() % 120) as i64;
-            let guild = (rng.next() % 2) as usize;
-            let user = (rng.next() % 2) as usize;
-            let hash = rng.next() % 3;
+            let mut clock = T;
+            for step in 0..24u64 {
+                let roll = rng.next();
+                let at = match roll % 6 {
+                    0 => clock + 2,
+                    1 => clock + 86_400,
+                    2 => clock - 5,
+                    _ => clock + (roll % 15) as i64,
+                };
+                clock = clock.max(at.min(clock + 20));
+                let hash = (rng.next() % 3) as u64;
 
-            let mut join_event = join(at);
-            join_event.guild_id = if guild == 0 { GUILD } else { OTHER_GUILD };
-            join_event.user_id = USER + user as u64;
-            let found = detector.on_join(join_event);
-            let expected = naive_joins[guild].observe(at, join_window, join_threshold);
-            match expected {
-                Some(count) => {
-                    assert_eq!(codes(&found), vec!["join_burst"], "at {at}");
-                    assert_eq!(found[0].count(), count, "at {at}");
+                let found = detector.on_join(join(at));
+                let expected = naive_joins.observe(at, join_window, join_threshold);
+                assert_eq!(
+                    found.iter().filter(|f| f.code() == "join_burst").count(),
+                    usize::from(expected.is_some()),
+                    "seed {seed} step {step} at {at}"
+                );
+                if let Some(count) = expected {
+                    assert_eq!(found[0].count(), count, "seed {seed} step {step}");
                 }
-                None => {
-                    assert!(
-                        found.iter().all(|finding| finding.code() != "join_burst"),
-                        "at {at}: unexpected burst {found:?}"
-                    );
-                }
-            }
 
-            let mut message_event = message(at, hash);
-            message_event.guild_id = join_event.guild_id;
-            message_event.user_id = USER + user as u64;
-            let found = detector.on_message(message_event);
-            let slot = guild * 2 + user;
-            let expected = naive_spam[slot].observe(at, hash, spam_window, spam_threshold);
-            match expected {
-                Some(count) => {
-                    assert_eq!(codes(&found), vec!["repeat_spam"], "at {at}");
-                    assert_eq!(found[0].count(), count, "at {at}");
+                let found = detector.on_message(message(at, hash));
+                let expected = naive_spam.observe(at, hash, spam_window, spam_threshold);
+                assert_eq!(
+                    found.iter().filter(|f| f.code() == "repeat_spam").count(),
+                    usize::from(expected.is_some()),
+                    "seed {seed} step {step} at {at}"
+                );
+                if let Some(count) = expected {
+                    assert_eq!(found[0].count(), count, "seed {seed} step {step}");
                 }
-                None => {
-                    assert!(
-                        found.iter().all(|finding| finding.code() != "repeat_spam"),
-                        "at {at}: unexpected spam {found:?}"
-                    );
+
+                // Every third step the caller prunes with a clock that is sometimes
+                // behind the events and sometimes ahead of them.
+                if step % 3 == 0 {
+                    let now = clock + if roll % 12 == 0 { 86_400 } else { 0 };
+                    detector.prune(now);
+                    naive_joins.prune(now, join_window, join_threshold);
+                    naive_spam.prune(now, spam_window, spam_threshold);
                 }
             }
         }
