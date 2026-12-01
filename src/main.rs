@@ -7,6 +7,7 @@ mod embeds;
 mod features;
 mod flash;
 mod jobs;
+mod join_gate;
 mod levels;
 mod log_outbox;
 mod moderation;
