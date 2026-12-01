@@ -567,10 +567,11 @@ pub fn effective_category(facts: &TicketFacts) -> Category {
 ///
 /// The order of the checks is fixed:
 /// 1. a legal hold is `Held`;
-/// 2. an active ban keeps every ticket of that member;
+/// 2. an active ban keeps every ticket of that member, and a ticket that is
+///    older than the tiering clock is reduced to its summary;
 /// 3. a timestamp in the future relative to `now` is `Blocked(clock)`;
-/// 4. member history the effective clock needs and does not have is
-///    `Blocked(history_missing)`;
+/// 4. member history the effective clock needs and does not have, or history
+///    that is not credible, is `Blocked(history_missing)`;
 /// 5. the clock of the effective category decides `Due` or `Keep`;
 /// 6. a kept ticket past the tiering clock becomes `ReduceToSummary`.
 pub fn decide(
@@ -583,6 +584,11 @@ pub fn decide(
         return Verdict::Held;
     }
     if history.ban_active {
+        // An active ban keeps the ticket, but it does not keep the full
+        // transcript for ever: past the tiering clock it is reduced.
+        if ban_tier_applies(facts.closed_at, now, settings) {
+            return Verdict::ReduceToSummary;
+        }
         return Verdict::Keep {
             reason: KeepReason::BanActive,
         };
@@ -608,6 +614,14 @@ pub fn decide(
                     code: BlockedCode::HistoryMissing,
                 };
             };
+            // A sanction is itself an event, so the last event of a member can
+            // never be older than the last sanction. History that says
+            // otherwise is not credible and is never due.
+            if event < sanction {
+                return Verdict::Blocked {
+                    code: BlockedCode::HistoryMissing,
+                };
+            }
             // Three years after the member's last sanction, never later than the cap
             // after the member's last event, never earlier than the general clock of
             // this ticket's own close.
@@ -653,6 +667,18 @@ fn tier_applies(closed_at: i64, now: i64, settings: &RetentionSettings) -> bool 
     }
     let elapsed = now.saturating_sub(closed_at);
     elapsed >= i64::from(settings.tier_days).saturating_mul(SECONDS_PER_DAY)
+}
+
+/// True when a ticket under an active ban is older than the tiering clock.
+///
+/// The reduction starts one second after the tiering clock, so a ticket that is
+/// exactly `tier_days` old is still kept whole.
+fn ban_tier_applies(closed_at: i64, now: i64, settings: &RetentionSettings) -> bool {
+    if !settings.tiering_enabled() {
+        return false;
+    }
+    let elapsed = now.saturating_sub(closed_at);
+    elapsed > i64::from(settings.tier_days).saturating_mul(SECONDS_PER_DAY)
 }
 
 /// Adds whole days with saturating arithmetic (never panics, never wraps).
@@ -1467,15 +1493,10 @@ mod tests {
             last_event_at: Some(T0),
             ..history()
         };
-        assert_eq!(
-            decide(&f, &h, T0_Y3, &settings()),
-            Verdict::ReduceToSummary
-        );
+        assert_eq!(decide(&f, &h, T0_Y3, &settings()), Verdict::ReduceToSummary);
         assert_eq!(
             decide(&f, &h, T0_Y3 + 1, &settings()),
-            Verdict::Due {
-                expires_at: T0_Y3
-            }
+            Verdict::Due { expires_at: T0_Y3 }
         );
     }
 
@@ -1488,15 +1509,10 @@ mod tests {
             last_event_at: Some(T0_YEAR),
             ..history()
         };
-        assert_eq!(
-            decide(&f, &h, T0_Y3, &settings()),
-            Verdict::ReduceToSummary
-        );
+        assert_eq!(decide(&f, &h, T0_Y3, &settings()), Verdict::ReduceToSummary);
         assert_eq!(
             decide(&f, &h, T0_Y3 + 1, &settings()),
-            Verdict::Due {
-                expires_at: T0_Y3
-            }
+            Verdict::Due { expires_at: T0_Y3 }
         );
     }
 
@@ -1527,10 +1543,7 @@ mod tests {
             legal_hold: true,
             ..facts(Category::General)
         };
-        assert_eq!(
-            decide(&held, &h, 1_763_072_001, &settings()),
-            Verdict::Held
-        );
+        assert_eq!(decide(&held, &h, 1_763_072_001, &settings()), Verdict::Held);
         // With tiering off the whole ticket is kept.
         let off = RetentionSettings {
             tier_days: 0,
