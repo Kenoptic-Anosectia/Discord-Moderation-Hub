@@ -17,7 +17,7 @@ Rules a test enforces:
 - Elapsed seconds strictly less than the cooldown is `Deny(cooldown)`. Equal
   elapsed is allowed. A last attempt after `at` is inside the window.
 - Tier 3: clamped banned-account signals at or above the alert minimum.
-  `PassPending`, review item, alert `linked_to_banned`. Not a denial.
+  `PassPending`, review item, alert `linked_to_banned`. Not a denial by itself.
 - Tier 2: clamped signals in `1..alert minimum`, or vpn/datacenter `Yes` plus a
   young account. `PassPending` for the configured hours, review item, no alert.
 - Tier 1: vpn or datacenter is `Yes` or `Unknown`, and the attempt is not
