@@ -1,122 +1,219 @@
 # Cutover Checklist — per-feature, per-bot
 
-> Written for `main` once the policy/library modules have landed. Every `.env` key, id and name below is a placeholder.
+> Wiring on `main` at `974837d8a814ab13b7b1662a0c94bff204d9ed45`, not live approval.
+> Key names are literal; supply your own IDs, paths and templates privately.
+> Config file: planned, NOT wired yet on this base. `config.toml` would replace the non-secret
+> `.env` keys, the file would win, and `.env` would keep only the token. Today every key below
+> is read from the environment (`src/main.rs`: `main`); do not use a config file yet.
 
-**Two labels only.** `policy/library only, no runtime (not wired)`: code and tests exist, but nothing posts, deletes, grants or reads a key, and no `shadow`/`live` mode exists. `not built`: no code that could replace the old bot's feature (an unrelated basic command that already runs does not count; the Carl-bot section says which). **No feature is running yet, so no step below can be done today.** Every SHADOW, HANDOVER and ROLLBACK step says `NOT YET POSSIBLE: needs runtime card <name>` (names from `consolidation-plan/PLAN.md`), then describes the step it WILL be so the owner can prepare.
+**Three labels only.** **WIRED (default off)**: a feature starts with valid opt-in settings.
+Preflight and the job runner inherit opt-in from their consumers; the existing logger is the
+baseline exception: it runs with the bot and has no off switch. **BUILT, NOT WIRED**: code and
+tests exist but startup, commands and the event router do not call it. **NOT BUILT**: no
+implementation on this base.
 
-**Single-writer rule.** The OLD bot's feature is disabled first, then this bot's is enabled. A mode key that nothing reads does nothing, so setting one now would leave the old bot as the only writer and prove nothing. **Mode keys** (`*_MODE=off|shadow|live`) are `to be added by the wiring card; not read by any module today`, except two that a module defines in code, `VOICE_ROOMS_MODE` (VR1 policy) and `ACTIVITY_MODE` (AC1 policy), and one documented by SW1 for SW3, `SAFEWORD_MODE` (default `off`; any value other than off|shadow|live fails closed to `off`). Even those three are read by no runtime today. Other keys named below are defined (or documented) by a policy module for the wiring card to read; none is read today. Every *Pre-checks* item is an owner action.
-
-Library-only foundations with no feature of their own: K02 jobs, K04 grant executor, K05 privacy scope, K06 settings, SW2 safeword repository, AC1 activity accounting.
-
----
+**Single-writer rule.** Disable the OLD bot's feature first, then enable SKYNET's writer.
+Real shadow modes do not write to Discord; when none exists, use a separate staging app and
+private guild or skip the switch. Config changes require a restart. Keep the old settings and
+verified offline DB backups; record the date, startup lines and test outcomes without private data.
+Set `GUILD_ID` to the home guild. `CORE_DB_PATH` is shared storage and must not alias the
+tickets or reaction-role DB. `STAFF_ALERT_CHANNEL_ID` is optional.
 
 ## YAGPDB
+### Flash timer — WIRED (default off)
+1. **Pre-checks:** Save YAGPDB's settings. Set `FLASH_CHANNEL_IDS`, optional `FLASH_PING_ROLE_ID`,
+   `FLASH_DELAY_SECS` and `FLASH_INCLUDE_THREADS`. Live also needs `CORE_DB_PATH` and the runner.
+2. **Shadow:** `FLASH_MODE=shadow`; try a synthetic attachment: expect no notice or deletion.
+   Flash channels join the message-log exclusions even in shadow.
+3. **Handover:** Disable YAGPDB flash, then set `FLASH_MODE=live` and restart.
+4. **Verify:** `Feature flash on: mode=live`, `Preflight flash: ready`, the runner line. A human
+   attachment gets a notice; both expire after the delay and the logger mirrors neither. Watch
+   alerts for `flash_source_schedule_failed` or `flash_delete_forbidden`.
+5. **Rollback:** Drain pending deletes or remove leftover test media first. `FLASH_MODE=off`,
+   restart, restore YAGPDB. Job rows remain; a runner without flash can abandon them.
+6. **Evidence:** `src/features.rs`: `plan_flash`; `src/flash/runtime.rs`: `FlashFeature`.
 
-### Flash timer (epic FL1 — policy/library only, no runtime (not wired))
-1. **What:** Will, on a non-bot message with attachments in a flash channel, post a 3-minute notice and delete both messages. Mode key `FLASH_MODE=off|shadow|live`: to be added by the wiring card; not read by any module today.
-2. **Pre-checks (owner):** YAGPDB flash command configured with a role and channels. Have ready (keys defined by the FL1 policy for the wiring card): `FLASH_CHANNEL_IDS`, `FLASH_PING_ROLE_ID`, `FLASH_DELAY_SECS=180`.
-3. **Shadow:** NOT YET POSSIBLE: needs runtime card FL2 (with KJ2, W1, W2). Will be: set `FLASH_MODE=shadow`; SKYNET logs the notice text and delete targets; compare with YAGPDB's real output.
-4. **Handover:** NOT YET POSSIBLE: needs runtime card FL2. Will be: (a) disable flash in the YAGPDB dashboard, (b) then set `FLASH_MODE=live`.
-5. **Rollback:** NOT YET POSSIBLE: needs runtime card FL2. Will be: set `FLASH_MODE=off`, then re-enable flash in YAGPDB.
-6. **Evidence:** YAGPDB settings screenshots now; later 3 shadow log lines with identical notice text; date.
+### Safeword — WIRED (default off)
+1. **Pre-checks:** Record the old reaction and role set. Set `SAFEWORD_CHANNEL_ID`,
+   `SAFEWORD_MESSAGE_ID`, `SAFEWORD_EMOJI_ID`, `SAFEWORD_ROLE_ID`, `SAFEWORD_RESTRICTED_ROLE_IDS`.
+   Check `SAFEWORD_DM`, `SAFEWORD_DEFER_GRANTS`, `PROTECTED_ROLE_IDS`; optional `STAFF_ROLE_ID`
+   (strike/clear) and `STAFF_ALERT_CHANNEL_ID`.
+2. **Shadow:** `SAFEWORD_MODE=shadow`; exercise add/remove with a test member: no role swap or
+   DM. Use the startup verdict; the shadow summary is not printed.
+3. **Handover:** Wait until no member is on safeword. Disable YAGPDB safeword, then set
+   `SAFEWORD_MODE=live` and restart. YAGPDB snapshots are not imported.
+4. **Verify:** `Feature safeword on: mode=live`, `Preflight safeword: ready`; check swap, restore
+   and DMs. `/safeword status` shows `active` then `idle`. `staff_role_unset` denies strike/clear.
+   Startup reaction reconciliation is not wired.
+5. **Rollback:** Resolve active swaps; `SAFEWORD_MODE=off`, restart, restore YAGPDB.
+   `safeword_state` stays on disk; toggling off does not restore roles.
+6. **Evidence:** `src/features.rs`: `plan_safeword`, `wire`; `src/main.rs`: `framework_commands`.
 
-### Safeword (epic S01 — policy/library only, no runtime (not wired): state machine and repository)
-1. **What:** Will, on a `Safeword_Red` reaction, save restricted roles, remove them and add the safeword role; restore on reaction removal. Mode key `SAFEWORD_MODE=off|shadow|live`: documented by SW1 for SW3 (default `off`; an unknown value fails closed to `off`); read by nothing today.
-2. **Pre-checks (owner):** YAGPDB safeword custom command active. Have ready (also named in the SW1 doc for SW3/wiring): `SAFEWORD_CHANNEL_ID`, `SAFEWORD_MESSAGE_ID`, `SAFEWORD_EMOJI_ID`, `SAFEWORD_ROLE_ID`, `SAFEWORD_RESTRICTED_ROLE_IDS`.
-3. **Shadow:** NOT YET POSSIBLE: needs runtime card SW3 (with RG2, W2). Will be: set `SAFEWORD_MODE=shadow`; SKYNET logs snapshot, removals and adds; compare saved role set and DM text with YAGPDB.
-4. **Handover:** NOT YET POSSIBLE: needs runtime card SW3. Will be: (a) disable the safeword command in YAGPDB, (b) then set `SAFEWORD_MODE=live`. Do it when no member is on safeword.
-5. **Rollback:** NOT YET POSSIBLE: needs runtime card SW3. Will be: set `SAFEWORD_MODE=off`, re-enable YAGPDB; members on safeword lose SKYNET state.
-6. **Evidence:** YAGPDB config screenshot now; later 3 shadow log lines; date.
+### Rules embeds (`/embed` managed posts) — WIRED (default off)
+1. **Pre-checks:** Save both YAGPDB rules posts. Set `EMBED_TEMPLATE_DIR` with `<key>.json`
+   templates. `EMBED_PUBLISHERS` is owner or staff (staff needs `STAFF_ROLE_ID`). The target
+   channel is a command argument, not preflighted: pick one in the home guild.
+2. **Shadow:** `EMBED_MODE=shadow`; `/embed post` on an unused key replies privately with
+   `[shadow]` and `would_post`: no channel write, managed row or alert.
+3. **Handover:** Disable the YAGPDB rules commands, set `EMBED_MODE=live`, restart and post.
+4. **Verify:** `Feature embeds on: mode=live`; `posted`, then sync the same key: it edits in
+   place or reports `unchanged`. `/embed list` lists keys. `discord_forbidden`: check permissions.
+5. **Rollback:** `EMBED_MODE=off`, restart, restore the old commands. Posts and `managed_posts`
+   rows remain; no wired move/delete command exists. Check for duplicates.
+6. **Evidence:** `src/features.rs`: `plan_embeds`, `wire`; `src/main.rs`: `framework_commands`.
 
-### Rules embeds (epic EM1 — policy/library only, no runtime (not wired))
-1. **What:** Will let staff publish rules embeds as managed, editable posts. Mode key `EMBEDS_MODE=off|shadow|live`: to be added by the wiring card; not read by any module today.
-2. **Pre-checks (owner):** YAGPDB two CCs post the General and Extended rules embeds; save their text. Key named by EM1 for the wiring card: `EMBED_TEMPLATE_DIR`.
-3. **Shadow:** NOT YET POSSIBLE: needs runtime card EM2 (with W3). Will be: `EMBEDS_MODE=shadow`; SKYNET loads templates and logs what it would post; compare fields with YAGPDB.
-4. **Handover:** NOT YET POSSIBLE: needs runtime card EM2. Will be: (a) delete/disable the YAGPDB rules CCs, (b) set `EMBEDS_MODE=live`, then run `/embed post` (planned EM2 command; it does not exist).
-5. **Rollback:** NOT YET POSSIBLE: needs runtime card EM2. Will be: `EMBEDS_MODE=off`, re-create the YAGPDB CCs from the saved text.
-6. **Evidence:** Side-by-side embed screenshots; later `/embed list` output (planned EM2 command); date.
+### Welcome message and join roles — WIRED (default off)
+1. **Pre-checks:** Save the old welcome and join roles. Set `WELCOME_CHANNEL_ID`,
+   `WELCOME_TEMPLATE_PATH` (a name: `welcome_templates/<name>.json`), optional
+   `WELCOME_CHANNEL_LINKS` and `WELCOME_ROLE_LINKS` (`name=id` pairs). Leave `JOIN_ROLE_IDS`
+   empty for message only; check roles against `PROTECTED_ROLE_IDS` and safeword roles.
+2. **Shadow:** `WELCOME_MODE=shadow`; try a human join: no post or grant.
+3. **Handover:** Disable the old welcome first, and the old join-role writer if transferring
+   join roles. Set `WELCOME_MODE=live`.
+4. **Verify:** `Feature welcome on: mode=live`, `Preflight welcome: ready`, the runner line. A
+   human join gets one welcome and only the configured roles; a bot join neither. Check
+   `template_unreadable` and `welcome alert:`.
+5. **Rollback:** `WELCOME_MODE=off`, restart, restore only the old functions moved. Posts and
+   roles are not undone. Joins run inline, not as jobs.
+6. **Evidence:** `src/features.rs`: `plan_welcome`, `start_gated` → `build_welcome`.
 
-### Welcome message (epic WE1 — policy/library only, no runtime (not wired): template renderer only)
-1. **What:** Will post a welcome embed on join, rendered from a template. Mode key `WELCOME_MODE=off|shadow|live`: to be added by the wiring card; not read by any module today. **Join roles are NOT part of this**: granting them is a separate slice, `not built` (see `docs/verification/WELCOME-RENDER.md`; plan card WE2 via the role-grant service). YAGPDB join roles stay on YAGPDB.
-2. **Pre-checks (owner):** YAGPDB welcome message and channel configured; save the text. Key named by WE1 for the wiring card: `WELCOME_TEMPLATE_PATH`; also have `WELCOME_CHANNEL_ID` ready (planned, not yet defined).
-3. **Shadow:** NOT YET POSSIBLE: needs runtime card WE2 (with W3). Will be: `WELCOME_MODE=shadow`; SKYNET logs the embed it would post; compare member count and fields with YAGPDB.
-4. **Handover:** NOT YET POSSIBLE: needs runtime card WE2. Will be: (a) disable the YAGPDB welcome message only (leave join roles alone), (b) then set `WELCOME_MODE=live`.
-5. **Rollback:** NOT YET POSSIBLE: needs runtime card WE2. Will be: `WELCOME_MODE=off`, re-enable the YAGPDB welcome message.
-6. **Evidence:** YAGPDB welcome screenshot now; later rendered-template shadow log; date.
+## Carl-bot
+### Reaction roles — LIVE by default (legacy path); new path WIRED (default off)
+- Reaction roles are LIVE with no setting: legacy handlers act unless the new path owns the
+  events (`src/main.rs`: `legacy_reaction_roles_active`, `log_event_body`). `REACTION_ROLES_MODE`
+  only switches to the new implementation: `off` (default) or `live`. `shadow` is NOT supported
+  (`shadow_unsupported`; `src/role_menus/reactions.rs`: `load_enabled`).
+- `/reactionrole` is always registered, in every mode (`src/main.rs`: `configured_commands`).
+1. **Pre-checks:** Screenshot bindings. The new path serves only `GUILD_ID`. Do not bind private
+   ticket messages or messages the old bot manages. `/reactionrole` uses `REACTION_ROLE_DB_PATH`;
+   check `PROTECTED_ROLE_IDS` and, with safeword on, `SAFEWORD_RESTRICTED_ROLE_IDS`.
+2. **Shadow:** None; use an isolated staging binding. Off is NOT a dry run: legacy handlers
+   still write for existing bindings.
+3. **Handover:** Disable Carl's reaction roles (not its other modules), set
+   `REACTION_ROLES_MODE=live`, restart, configure SKYNET bindings for the migrated messages.
+4. **Verify:** `Feature reaction_roles on: mode=live`; test add/remove on a staging member;
+   a protected grant is refused. `safeword_unavailable` leaves the legacy handlers in charge.
+5. **Rollback:** `REACTION_ROLES_MODE=off`, restart. Bindings stay in the table and legacy
+   handlers resume; remove overlapping SKYNET bindings before restoring Carl. Roles are not undone.
+6. **Evidence:** `src/features.rs`: `plan_reaction_roles`, `wire`.
 
----
+### Role admin
+- Single-target `/role` — **BUILT, NOT WIRED** (`src/role_admin/command.rs`: `role_add`).
+- Bulk role ops — **BUILT, NOT WIRED** (`src/role_admin/bulk.rs`: `preview`, `confirm`; RA2).
+  Neither is in `src/main.rs`: `framework_commands`; wiring is planned. `/age-verified` is not
+  a role admin replacement; keep the old workflows.
 
-## Carl-bot (epic R01 — not built: no replacement code; migration)
-1. **What:** Reaction-role bindings. Only the basic `/reactionrole` command exists today; it has no groups, exclusivity, shadow, mode key or safeword guard, so it does not replace Carl-bot. Mode key `REACTIONROLE_MODE=off|shadow|live`: to be added by the wiring card; not read by any module today.
-2. **Pre-checks (owner):** Carl-bot reaction-role menus active; screenshot every binding (no Carl export known). **Never bind `/reactionrole` on a message that a Carl-bot or Pronoun Picker menu manages**: it is the one SKYNET writer that runs today, and both bots would then grant roles from the same reaction (two writers).
-3. **Shadow:** NOT YET POSSIBLE: needs runtime cards RR2, RM2, RM3. Will be: `REACTIONROLE_MODE=shadow`; SKYNET logs reactions and the roles it would grant; compare with Carl-bot's grants.
-4. **Handover:** NOT YET POSSIBLE: needs runtime card RR2 (with W2). Will be: (a) disable reaction roles in the Carl-bot dashboard, (b) set `REACTIONROLE_MODE=live`.
-5. **Rollback:** NOT YET POSSIBLE: needs runtime card RR2. Will be: `REACTIONROLE_MODE=off`, re-enable Carl-bot; rebuild bindings from the screenshots.
-6. **Evidence:** Carl-bot menu screenshots now; later shadow log of grants; date.
+## Bump Buddy — bump reminders: WIRED (default off)
+1. **Pre-checks:** Set `BUMP_CHANNEL_ID`, `BUMP_ROLE_ID`, `BUMP_BOT_ID` (one ID each), optional
+   `BUMP_INTERVAL_SECS` (600–86400, default 7200) and `BUMP_SUCCESS_MARKER`; `STAFF_ROLE_ID`
+   allows `/bump reset`. Live needs `CORE_DB_PATH`. It does not replace Disboard itself.
+2. **Shadow:** `BUMP_MODE=shadow` uses an in-memory store: no persistence, jobs or reminders.
+3. **Handover:** Disable Bump Buddy's reminder, set `BUMP_MODE=live`, restart.
+4. **Verify:** `Feature bump planned: mode=live` and no `Preflight bump: disabled (…)` line
+   (`bump_role_position`, `bump_role_not_mentionable`, a missing permission). `/bump status`
+   answers `bump_unavailable` if startup later refused it.
+5. **Rollback:** `BUMP_MODE=off`, restart, restore Bump Buddy. Core rows stay.
+6. **Evidence:** `src/features.rs`: `plan_bump`, `wire`; `src/bump/discord.rs`: `build`.
 
-## Pronoun Picker (epic RM1 — policy/library only, no runtime (not wired))
-1. **What:** The role-menu selection policy exists (exclusive, multi, max-N, toggle); nothing posts a menu or reads clicks. Will give self-assigned pronoun roles via a multi-select menu. Mode key `ROLEMENU_MODE=off|shadow|live`: to be added by the wiring card; not read by any module today.
-2. **Pre-checks (owner):** Pronoun Picker bot or Carl-bot reaction roles in use; list the pronoun roles. Role-list key `PRONOUN_ROLE_IDS`: planned, not yet defined.
-3. **Shadow:** NOT YET POSSIBLE: needs runtime cards RM2, RM3 (with W4). Will be: `ROLEMENU_MODE=shadow`; SKYNET logs the selections it would apply.
-4. **Handover:** NOT YET POSSIBLE: needs runtime cards RM2, RM3. Will be: (a) disable the old Pronoun Picker or Carl-bot menu, (b) set `ROLEMENU_MODE=live`.
-5. **Rollback:** NOT YET POSSIBLE: needs runtime cards RM2, RM3. Will be: `ROLEMENU_MODE=off`, re-enable the old menu.
-6. **Evidence:** Old menu screenshot now; later shadow log; date.
+## Other bots — BUILT, NOT WIRED (wiring is planned; keep the old bot)
+- Pronoun Picker, role menus: `src/role_menus/interactions.rs`: `handle_press`; no component
+  route in `src/main.rs`: `log_event_body`. Save the old menus and role lists.
+- Chai, voice rooms: `src/voice_rooms/command.rs`: `VcCommandHandler::handle`; no `/vc` in
+  `framework_commands`. Record the old hub, category and room settings.
+- Lurkr, levels: `src/levels/command.rs`: `rank`, `leaderboard`; absent from `framework_commands`.
+  Record XP and rewards; no history is imported.
+- Statbot, `/stats`: `src/stats/command.rs`: `stats_me`, `stats_user`, `stats_server` over
+  `src/stats/query.rs` (ST2); not in `framework_commands`.
+- Activity accounting: `src/activity/runtime.rs`: `ActivityFeature`; no consumer in
+  `src/features.rs`: `plan_features`, so `/stats` has no live data source.
+- Starboard: `src/starboard/runtime.rs`: `Runtime::on_star_change`, `src/starboard/discord.rs`:
+  `SerenityBoard` (SB2); not in `plan_features`, no reaction arm calls it.
 
-## Bump Buddy (epic BU1 — policy/library only, no runtime (not wired))
-1. **What:** Will detect a Disboard bump success and post one reminder per cycle pinging a role. Mode key `BUMP_MODE=off|shadow|live`: to be added by the wiring card; not read by any module today.
-2. **Pre-checks (owner):** Bump Buddy active with a bump role. Keys defined by BU1 for the wiring card: `BUMP_BOT_ID`, `BUMP_GUILD_ID`, `BUMP_SUCCESS_MARKER`, `BUMP_INTERVAL_SECS`. `BUMP_ROLE_ID` and `BUMP_CHANNEL_ID`: planned, not defined by BU1.
-3. **Shadow:** NOT YET POSSIBLE: needs runtime card BU2 (with KJ2, W3). Will be: `BUMP_MODE=shadow`; SKYNET logs detection and the reminder plan; compare cooldown and text with Bump Buddy.
-4. **Handover:** NOT YET POSSIBLE: needs runtime card BU2. Will be: (a) disable Bump Buddy, (b) then set `BUMP_MODE=live`.
-5. **Rollback:** NOT YET POSSIBLE: needs runtime card BU2. Will be: `BUMP_MODE=off`, re-enable Bump Buddy; the next cycle resets.
-6. **Evidence:** Bump Buddy settings screenshot now; later shadow detection log; date.
+## Wick — keep until last
+- Moderation cases and commands — **BUILT, NOT WIRED** (`src/moderation/command.rs`: `warn`,
+  `case`; no `/mod` in `framework_commands`). Save the old moderation settings and logs.
+- Raid and spam detectors — **BUILT, NOT WIRED**, pure core (`src/raid/policy.rs`:
+  `RaidSettings::parse`, `on_join`, `on_message`); no hook in `src/main.rs`: `event_handler`.
+  It never acts; alerting is planned. AutoMod event logging is not raid detection.
+- Join gate — **BUILT, NOT WIRED** (`src/join_gate/policy.rs`: `decide`; JG1). No caller.
+- Role memory — **BUILT, NOT WIRED** (`src/role_memory/policy.rs`: `RoleMemorySettings::capture`;
+  RJ1). No caller; nothing saves or restores a member's roles today. Wick removal needs X02.
 
-## Chai (epic VR1 — policy/library only, no runtime (not wired))
-1. **What:** Will let members create voice rooms from a hub channel into a category. Mode key `VOICE_ROOMS_MODE=off|shadow|live`: defined by the VR1 policy for the wiring card; read by nothing today.
-2. **Pre-checks (owner):** Chai voice-room modes configured; note hub and category. Keys defined by VR1 for the wiring card: `VOICE_ROOM_HUB_CHANNEL_ID`, `VOICE_ROOM_CATEGORY_ID` (singular: one hub).
-3. **Shadow:** NOT YET POSSIBLE: needs runtime card VR2 (with W4). Will be: `VOICE_ROOMS_MODE=shadow`; SKYNET logs the rooms it would create and delete.
-4. **Handover:** NOT YET POSSIBLE: needs runtime cards VR2, VR3 (`/vc`). Will be: (a) disable Chai's voice-room mode, (b) set `VOICE_ROOMS_MODE=live`.
-5. **Rollback:** NOT YET POSSIBLE: needs runtime card VR2. Will be: `VOICE_ROOMS_MODE=off`, re-enable Chai; rooms are removed only if tracked.
-6. **Evidence:** Chai settings screenshot now; later shadow log; date.
+## Old ticket bot — tickets and archive: WIRED (default off)
+Tickets have no mode: the switch is `TICKETS_ENABLED=true` (`src/config.rs`: `Config::from_env`).
+1. **Pre-checks:** Check `TICKET_GUILD_ID`, `STAFF_ROLE_ID`, `TICKET_CATEGORY_ID`,
+   `AGE_VERIFICATION_CATEGORY_ID`, `TICKET_DB_PATH` (separate file). Leave
+   `TICKET_ARCHIVE_RETENTION_DAYS` unset unless you want an eligibility dry run; not deletion.
+2. **Shadow:** None. Use staging, a separate DB and synthetic fixtures; start with
+   `/ticket-archives list` and `health`. Do not run close/recover to shadow the old bot.
+3. **Handover:** Close/archive only: disable the old writer for that scope, set
+   `TICKETS_ENABLED=true`, restart. Keep the old opener; no ticket DB import.
+4. **Verify:** `Ticket reconciliation:` with `opening permitted: false`. Close an owned staging
+   ticket; its archive is retrievable and `Archive health:` reports it verified. Panel clicks say
+   `Ticket opening is disabled pending privacy and archive rollout review.`
+5. **Rollback:** Resolve in-flight closures, `TICKETS_ENABLED=false`, restart, restore the old
+   writer. Database and archive directories stay. Turning tickets off removes their scope guard:
+   keep private ticket channels out of the logger.
+6. **Evidence:** `src/main.rs`: `main`, `configured_commands`; `src/tickets/runtime.rs`:
+   `opening_permitted` (`OPENING_APPROVED` is false); `src/tickets/archive_manage.rs`.
 
-## Lurkr (epic E02 — not built)
-1. **What:** XP/levels from messages and voice. Mode key `XP_MODE=off|shadow|live`: to be added by the wiring card; not read by any module today. Activity accounting (AC1, library only) will feed it; `ACTIVITY_MODE` is the AC1-defined key the AC2 runtime will read.
-2. **Pre-checks (owner):** Lurkr active; record XP rules and reward roles. Keys planned, not defined: `XP_MESSAGE_COOLDOWN_MS`, `XP_VOICE_MULTIPLIER`.
-3. **Shadow:** NOT YET POSSIBLE: needs runtime cards LV2, AC2 (with W5); LV1 is a pure XP-policy prerequisite, not a runtime card. Will be: `XP_MODE=shadow` accumulates XP silently; compare with Lurkr.
-4. **Handover:** NOT YET POSSIBLE: needs runtime card LV2. Will be: (a) disable Lurkr XP and rewards, (b) set `XP_MODE=live`.
-5. **Rollback:** NOT YET POSSIBLE: needs runtime card LV2. Will be: `XP_MODE=off`, re-enable Lurkr.
-6. **Evidence:** Lurkr config screenshot now; later shadow-vs-Lurkr comparison; date.
+## Logger and audit-log retry queue
+- Logger — **WIRED (default off)** only in that the bot is stopped until owner startup; there
+  is no logger mode. Evidence: `src/main.rs`: `event_handler`, `route_event`, `log_event`;
+  `src/config.rs`: `Config::from_env` requires `LOG_CHANNEL_ID`. No shadow: use an isolated
+  log channel. Set `LOG_EXCLUDED_CHANNEL_IDS` and `LOG_EXCLUDED_CATEGORY_IDS`; stop an old
+  logger first. `GUILD_ID` is not a logger filter. Verify `Feature layer: guild filter=`, a test
+  edit and delete (`Deleted By`), and no DM or ticket content. Rollback: stop SKYNET first.
+- Audit-log retry queue — **WIRED (default off)**: `LOG_OUTBOX_MODE` off/shadow/live, with
+  `LOG_OUTBOX_MAX_ROWS` (500) and `LOG_OUTBOX_MAX_AGE_DAYS` (7). Needs `GUILD_ID`, `LOG_CHANNEL_ID`
+  and a readable `TICKET_DB_PATH`; live needs `CORE_DB_PATH`. Shadow creates no table or job.
+  Only a failed audit send is stored; delivery is at-least-once once persisted. Verify
+  `Feature log_outbox planned: mode=live` and no `Feature log_outbox stays off:` line
+  (`log_channel_is_ticket`, `permissions_unknown`). Rollback: `LOG_OUTBOX_MODE=off`, restart;
+  rows stay. Evidence: `src/features.rs`: `plan_log_outbox`; `src/log_outbox/wiring.rs`:
+  `build`, `Hook`; `src/main.rs`: `with_audit_scope`; `docs/verification/WIRING-D1.md`.
 
-## Statbot (epic E03 — not built)
-1. **What:** Message and voice-time statistics with graphs. Mode key `STATS_MODE=off|shadow|live`: to be added by the wiring card; not read by any module today.
-2. **Pre-checks (owner):** Statbot active; record its stats channel. Key planned, not defined: `STATS_SERVER_CHANNEL_ID`.
-3. **Shadow:** NOT YET POSSIBLE: needs runtime cards ST2, AC2 (with W5); ST1 is a pure stats-query prerequisite, not a runtime card. Will be: `STATS_MODE=shadow`; compare counts with Statbot.
-4. **Handover:** NOT YET POSSIBLE: needs runtime card ST2. Will be: (a) disable Statbot, (b) set `STATS_MODE=live`.
-5. **Rollback:** NOT YET POSSIBLE: needs runtime card ST2. Will be: `STATS_MODE=off`, re-enable Statbot.
-6. **Evidence:** Statbot screenshot now; later count comparison; date.
+## Suggested order and startup checks
+1. Start with `/embed` in staging, then one low-stakes managed post. Next welcome message only;
+   trial join roles separately. Then reaction roles, bump, flash and safeword, with uptime and
+   rollback checks before the last two. Enable the retry queue after the logger is proven.
+2. Startup preflight — **WIRED (default off)** via consumer modes, no key of its own. Evidence:
+   `src/features.rs`: `preflight_requests`, `start_gated`, `gate_plan`;
+   `src/preflight_wiring.rs`: `startup_preflight`. It checks flash channels, safeword and
+   welcome roles, the welcome channel, and bump's channel and role. No planned consumer, no
+   check. A `Feature … on` line is a plan, not proof: look for `Preflight …: ready` and no
+   later refusal; a registered command is not proof either. `missing_*` codes: fix the named
+   permission. `permissions_unknown`, `role_facts_unavailable`, `bot_top_position_unknown`:
+   facts unproved. `role_missing`/`role_above_bot`: fix the ID or hierarchy. `home_guild_missing`
+   is a settings refusal; `preflight_no_verdict` stops that feature.
+3. Job runner — **WIRED (default off)**: starts when live flash, welcome, bump or the retry
+   queue registers a job kind and `CORE_DB_PATH` is usable (`src/features.rs`: `Features::start`).
+   Watch `Job runner started; restart reconcile:` or `Job runner could not start`. Roll back
+   by setting consumer modes to `off`; the runner stops and durable rows stay on disk.
 
-## Wick (epic M01/M02 — not built)
-1. **What:** Moderation: warn, timeout, kick, ban, anti-raid, spam filters. Mode key `MOD_MODE=off|shadow|live`: to be added by the wiring card; not read by any module today.
-2. **Pre-checks (owner):** Wick modules active; record staff role and log channel. Keys planned, not defined: `MOD_STAFF_ROLE_ID`, `MOD_LOG_CHANNEL_ID`.
-3. **Shadow:** NOT YET POSSIBLE: needs runtime cards MO1, MO2, AM1, AM2 (observe-only). Will be: `MOD_MODE=shadow`.
-4. **Handover:** NOT YET POSSIBLE: needs runtime cards MO1, MO2 (and X02). Will be: Wick is disabled last, then `MOD_MODE=live`.
-5. **Rollback:** NOT YET POSSIBLE: needs runtime cards MO1, MO2. Will be: `MOD_MODE=off`, re-enable Wick.
-6. **Evidence:** Wick module screenshots now; later shadow log; date.
+## Retiring a feature
+Owner requirement: every feature must be removable without orphan keys, tables or commands.
+Mostly MANUAL today; no retire command, migration tool or key audit exists on this base.
+1. Set its mode to `off` (tickets: `TICKETS_ENABLED=false`) and restart.
+2. Confirm the startup report: no `Feature <name> on/planned` line, and its command is absent.
+3. Stop writing: wait for in-flight jobs, closures or swaps; restore the old bot's writer.
+4. Decide on stored data: keep, export or delete per the retention schedule (ticket archives:
+   `TICKET_ARCHIVE_RETENTION_DAYS`, dry run only) and the planned data-request tool (DSR1 is a
+   pure policy, not a tool). Rows stay; there are no down-migrations. Back up first.
+5. Remove its keys from the environment file by hand. A startup list of unknown keys by name
+   is planned with the config file (CF3, not on this base), not available now.
+6. Remove its command registration: optional commands follow the plan, so `off` drops them at
+   the next startup's global registration (`src/main.rs`: `framework_commands`). `/reactionrole`
+   is always registered; dropping it needs a code change.
+7. Archive its `docs/verification/` page and update this checklist's label.
 
----
-
-## Summary
-
-| Bot | Feature | Status | Runtime card needed |
-|---|---|---|---|
-| YAGPDB | Flash timer | policy/library only, no runtime (not wired) | FL2 |
-| YAGPDB | Safeword | policy/library only, no runtime (not wired) | SW3 |
-| YAGPDB | Rules embeds | policy/library only, no runtime (not wired) | EM2 |
-| YAGPDB | Welcome message (renderer) | policy/library only, no runtime (not wired) | WE2 |
-| YAGPDB | Join roles | not built | WE2 |
-| Carl-bot | Reaction roles | not built | RR2, RM2, RM3 |
-| Pronoun Picker | Pronoun menu | policy/library only, no runtime (not wired) | RM2, RM3 |
-| Bump Buddy | Bump reminder | policy/library only, no runtime (not wired) | BU2 |
-| Chai | Voice rooms | policy/library only, no runtime (not wired) | VR2, VR3 |
-| Lurkr | XP/levels | not built | LV2, AC2 (LV1 pure prerequisite) |
-| Statbot | Stats/graphs | not built | ST2, AC2 (ST1 pure prerequisite) |
-| Wick | Moderation | not built | MO1, MO2, AM1, AM2 |
+## Summary — owner gates before any live run
+- First live native-tls gateway connection is unverified (Schannel on Windows). Use a separate
+  test app; only one running instance per Discord application. Startup registers commands globally.
+  Do not hand over time-critical flash or safeword without reliable uptime.
+- Back up before enabling: DB setup/migrations run on first use of a feature that needs them.
+  No down-migrations on mode rollback. Owner alone approves live startup, registration,
+  production migrations and deployment. Ticket opening remains hard-disabled; archive
+  retention remains dry-run only.
+- Role memory, join gate, raid detection and starboard are not cutover candidates on this base.
+  Keep the old feature wherever a replacement is not ready; save settings and date each switch.
