@@ -4326,27 +4326,13 @@ fn with_embed_command(
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    match config::load_env() {
-        Ok(path) => println!("Loaded .env from: {}", path.display()),
-        Err(err) => println!("Could not load .env: {}", err),
-    }
-
-    let config = Arc::new(Config::from_env()?);
+    // Return refusals before Discord setup; Result termination prints StartupError's safe line.
+    let loaded = app_config::startup::load()?;
+    let config = Arc::new(Config::from_lookup(&loaded.lookup())?);
     let token = config.discord_token.clone();
-    // The optional features that are on, read once from the environment (W2). With every
+    // The optional features that are on, read once from the layered settings. With every
     // `*_MODE` key unset the plan is empty.
-    let plan = Arc::new(features::plan_features(
-        &|key| match std::env::var(key) {
-            Ok(value) => Some(value),
-            Err(std::env::VarError::NotUnicode(_))
-                if key.starts_with("BUMP_") || key.starts_with("LOG_OUTBOX_") =>
-            {
-                Some("\0".into())
-            }
-            Err(_) => None,
-        },
-        &config,
-    ));
+    let plan = Arc::new(features::plan_features(&loaded.lookup(), &config));
     // Filled by `setup` once the feature registry is built, so shutdown can stop its runner.
     let features_slot: Arc<std::sync::OnceLock<Arc<AppFeatures>>> =
         Arc::new(std::sync::OnceLock::new());
