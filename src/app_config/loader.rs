@@ -425,16 +425,16 @@ mod tests {
 
     #[test]
     fn text_size_limit_is_exact() {
-        assert!(ConfigFile::parse(&doc_with_padding(MAX_TEXT_BYTES)).is_ok());
-        let e = err(&doc_with_padding(MAX_TEXT_BYTES + 1));
+        assert!(ConfigFile::parse(&doc_with_padding(262_144)).is_ok());
+        let e = err(&doc_with_padding(262_145));
         assert_eq!(e.code(), ErrorCode::TooLarge);
     }
 
     #[test]
     fn key_count_limit_is_exact() {
         let many = |n: usize| (0..n).map(|i| format!("K{i} = 1\n")).collect::<String>();
-        assert_eq!(ok(&many(MAX_KEYS)).len(), MAX_KEYS);
-        assert_eq!(err(&many(MAX_KEYS + 1)).code(), ErrorCode::TooLarge);
+        assert_eq!(ok(&many(1_000)).len(), 1_000);
+        assert_eq!(err(&many(1_001)).code(), ErrorCode::TooLarge);
     }
 
     #[test]
@@ -463,19 +463,19 @@ mod tests {
     fn string_length_limit_counts_chars_and_is_exact() {
         let s = |n: usize| format!("K = \"{}\"\n", "é".repeat(n));
         assert_eq!(
-            ok(&s(MAX_VALUE_CHARS)).get("K").map(|v| v.chars().count()),
+            ok(&s(8_192)).get("K").map(|v| v.chars().count()),
             Some(8192)
         );
-        assert_eq!(err(&s(MAX_VALUE_CHARS + 1)).code(), ErrorCode::TooLarge);
-        let in_array = format!("K = [\"{}\"]\n", "x".repeat(MAX_VALUE_CHARS + 1));
+        assert_eq!(err(&s(8_193)).code(), ErrorCode::TooLarge);
+        let in_array = format!("K = [\"{}\"]\n", "x".repeat(8_193));
         assert_eq!(code_of(&in_array), "too_large");
     }
 
     #[test]
     fn array_length_limit_is_exact() {
         let arr = |n: usize| format!("K = [{}]\n", vec!["1"; n].join(","));
-        assert_eq!(ok(&arr(MAX_ARRAY_LEN)).get("K").map(str::len), Some(1999));
-        assert_eq!(err(&arr(MAX_ARRAY_LEN + 1)).code(), ErrorCode::TooLarge);
+        assert_eq!(ok(&arr(1_000)).get("K").map(str::len), Some(1999));
+        assert_eq!(err(&arr(1_001)).code(), ErrorCode::TooLarge);
     }
 
     #[test]
