@@ -3745,6 +3745,65 @@ mod tests {
     }
 
     #[test]
+    fn a_cap_drop_of_another_hash_keeps_the_report_of_a_live_run() {
+        // The cap drops (T, 9), the only message of hash 9. The report of run 7 is
+        // another hash and must stay: one finding in all, not a second one.
+        let settings = observe_with(&[(KEY_REPEAT_COUNT, "2"), (KEY_REPEAT_WINDOW_SECS, "600")]);
+        let mut detector = Detector::new(settings);
+        let mut fired = 0;
+        fired += count_code(&detector.on_message(message(T, 9)), "repeat_spam");
+        fired += count_code(&detector.on_message(message(T + 1, 7)), "repeat_spam");
+        fired += count_code(&detector.on_message(message(T + 2, 7)), "repeat_spam");
+        for index in 0..253i64 {
+            fired += count_code(
+                &detector.on_message(message(T + 3 + index, 1_000 + index as u64)),
+                "repeat_spam",
+            );
+        }
+        assert_eq!(
+            detector.observation_count(GUILD, USER),
+            MAX_REPEAT_OBSERVATIONS_PER_USER
+        );
+        fired += count_code(&detector.on_message(message(T + 300, 7)), "repeat_spam");
+        assert_eq!(fired, 1);
+    }
+
+    #[test]
+    fn a_cap_active_stream_gives_the_same_findings_with_and_without_a_prune() {
+        // 2 messages a second for 500 s, one user, window 60 s: the 256-message cap
+        // is hit when nothing prunes. Some hashes rotate (about 400), some repeat.
+        let settings = tiny_settings(8, 30, 3, 60);
+        let stream: Vec<Ev> = (0..1_000u64)
+            .map(|i| {
+                let hash = if i % 10 < 3 { 5_000 + (i / 10) % 4 } else { i % 400 };
+                Ev::Msg(T + (i / 2) as i64, 0, hash)
+            })
+            .collect();
+        let mut plain = Detector::new(settings.clone());
+        let mut plain_seen = Vec::new();
+        for (index, event) in stream.iter().enumerate() {
+            feed(&mut plain, index, *event, &mut plain_seen);
+        }
+        assert_eq!(
+            plain.users[&(GUILD, USER)].observations.len(),
+            MAX_REPEAT_OBSERVATIONS_PER_USER,
+            "the message cap must be hit without a prune"
+        );
+        let mut pruned = Detector::new(settings);
+        let mut pruned_seen = Vec::new();
+        let mut last: Option<i64> = None;
+        for (index, event) in stream.iter().enumerate() {
+            if let Some(stamp) = last {
+                pruned.prune(stamp);
+            }
+            feed(&mut pruned, index, *event, &mut pruned_seen);
+            last = Some(event.at());
+        }
+        assert!(!plain_seen.is_empty());
+        assert_eq!(plain_seen, pruned_seen);
+    }
+
+    #[test]
     fn a_future_message_stamp_does_not_keep_the_run_report_after_the_prune() {
         let mut detector = Detector::new(observe_settings());
         let mut fired = 0;
