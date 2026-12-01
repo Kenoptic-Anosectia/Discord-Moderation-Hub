@@ -11,3 +11,5 @@ pub mod discord;
 pub mod policy;
 pub mod runtime;
 pub mod store;
+pub mod wiring;
+pub use runtime::JOB_KINDS;
