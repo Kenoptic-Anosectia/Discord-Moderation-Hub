@@ -2,6 +2,7 @@ mod activity;
 mod archive_safety;
 mod bump;
 mod config;
+mod data_requests;
 mod deletion_attribution;
 mod embeds;
 mod features;
