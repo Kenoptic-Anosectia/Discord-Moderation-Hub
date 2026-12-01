@@ -252,9 +252,6 @@ impl SuggestSettings {
     /// whole parse and names the key only. An unknown mode reads as off. The
     /// lookup is called once per key, in a fixed order.
     pub fn parse(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, SettingsError> {
-        let _ = lookup;
-        return Err(SettingsError::new(KEY_MODE, SettingsErrorKind::Malformed));
-        #[allow(unreachable_code)]
         let mode =
             crate::settings::parse_mode(KEY_MODE, lookup(KEY_MODE).as_deref()).unwrap_or(Mode::Off);
         let max_open_per_user = parse_bounded(
@@ -917,9 +914,6 @@ pub fn submit(
     last_submit_at: Option<i64>,
     settings: &SuggestSettings,
 ) -> Result<SuggestionDraft, Refusal> {
-    let _ = (text, author, now, open_by_author, last_submit_at, settings);
-    return Err(Refusal::new("unimplemented"));
-    #[allow(unreachable_code)]
     guard_mode(settings)?;
     if author == 0 {
         return Err(Refusal::new("bad_actor"));
