@@ -32,15 +32,18 @@ file (`ConfigFile::empty()` or `file: None`) behaves exactly like today: environ
 ## Secret guard
 
 A key is secret if it is `DISCORD_TOKEN` or ends with `_TOKEN`, `_SECRET`, `_PASSWORD`,
-`_PRIVATE_KEY`, `_API_KEY` or `_CREDENTIAL` (case sensitive). A file containing one is
-refused whole (`secret_in_config`, key name only). `Layered::get` never reads a secret
-from the file even if one slipped through.
+`_PRIVATE_KEY`, `_API_KEY` or `_CREDENTIAL` (case sensitive). The whole file is refused:
+a secret at the top level or in a flat section reports `secret_in_config` (key name only).
+A secret in a nested table (e.g. `[outer.inner]`) reports `unsupported_value`. In an array
+of tables, the array name is checked first: `[[section]]` reports `bad_key`, while
+`[[SECTION]]` reports `unsupported_value`. `Layered::get` never reads a secret from the file.
 
 ## Helpers
 
 - `unknown_keys(known)`: sorted keys in the file that the caller does not know (typos).
 - `env_keys_to_move(env_keys, known)`: sorted names of non-secret known keys still set
-  in the environment, so the owner can move them to `config.toml`. Names only.
+  in the environment, so the owner can move them to `config.toml`. Names only;
+  `CONFIG_PATH` is excluded because it must stay in the environment.
 
 ## Errors
 
