@@ -35,9 +35,10 @@ Feature status is described honestly, because much of the work is built and test
 | Raid detection, join screening, role memory (decision logic only) | Built and tested, not yet connected |
 
 "Off by default" means a feature does nothing until it is enabled in configuration. Most optional
-features have three modes: `off`, `shadow` (observe and report without acting) and `live`. The
-reaction-role feature only supports `off` and `live`, and support tickets are switched on with a
-single `TICKETS_ENABLED` setting.
+features have three modes: `off`, `shadow` (observe and report without acting) and `live`.
+Support tickets are switched on with a single `TICKETS_ENABLED` setting. Reaction roles are always
+on: `REACTION_ROLES_MODE` only chooses which implementation handles them, `off` (the default) keeps
+the original handlers and `live` replaces them with the newer one; `shadow` is refused.
 
 ## How it is built
 
