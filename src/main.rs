@@ -16,6 +16,7 @@ mod preflight_wiring;
 mod privacy_scope;
 mod raid;
 mod role_admin;
+mod role_memory;
 mod role_menus;
 mod roles;
 mod safeword;
