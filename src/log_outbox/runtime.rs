@@ -133,8 +133,7 @@ impl Clock for FixedClock {
 /// One audit-log message to send.
 ///
 /// The payload is the serialized embed plus optional note text. The runtime never
-/// looks inside it and never prints it: `Debug` shows the channel and a redaction
-/// marker, never the text.
+/// looks inside it. `Debug` emits neither the channel nor the text.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LogPayload {
     /// The channel the message goes to.
@@ -146,7 +145,6 @@ pub struct LogPayload {
 impl std::fmt::Debug for LogPayload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LogPayload")
-            .field("channel", &self.channel)
             .field("text", &"<redacted>")
             .finish()
     }
@@ -429,7 +427,7 @@ pub struct ReconcileReport {
 pub const CODE_EXPIRED: &str = "log_expired";
 
 /// The request a caller wants logged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct EnqueueRequest<'a> {
     /// The guild the message belongs to.
     pub guild: u64,
@@ -441,6 +439,12 @@ pub struct EnqueueRequest<'a> {
     pub scope: super::policy::EnqueueScope,
     /// True when the caller marked the channel as excluded from logging.
     pub excluded: bool,
+}
+
+impl std::fmt::Debug for EnqueueRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnqueueRequest").finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]

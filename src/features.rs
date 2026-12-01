@@ -589,6 +589,7 @@ pub struct FeaturePlan {
     pub welcome: Option<WelcomePlan>,
     pub embeds: Option<EmbedPlan>,
     pub bump: Option<BumpPlan>,
+    pub log_outbox: Option<crate::log_outbox::wiring::Plan>,
     pub staff_alert_channel: Option<u64>,
     /// The home guild (`GUILD_ID`) when it is usable; every optional feature works there only.
     pub home_guild: Option<u64>,
@@ -844,7 +845,53 @@ pub fn plan_features(lookup: &dyn Fn(&str) -> Option<String>, config: &Config) -
     plan_welcome(&mut plan, lookup, config, home);
     plan_embeds(&mut plan, lookup, config, home);
     plan_bump(&mut plan, lookup, config.staff_role_id);
+    plan_log_outbox(&mut plan, lookup, config);
     plan
+}
+
+fn plan_log_outbox(
+    plan: &mut FeaturePlan,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    config: &Config,
+) {
+    use crate::log_outbox::{config as outbox, wiring};
+    let settings = outbox::parse(lookup);
+    if settings.effective_mode() == Mode::Off {
+        // Unrequested settings are silent; a typo in the mode itself is reported.
+        for key in &settings.invalid_keys {
+            if settings.mode != Mode::Off || *key == outbox::KEY_MODE {
+                plan.lines
+                    .push(stays_off(wiring::NAME, &format!("{key}: invalid_setting")));
+            }
+        }
+        return;
+    }
+    let Some(guild) = plan.home_guild.filter(|id| *id != 0) else {
+        plan.lines
+            .push(stays_off(wiring::NAME, "home_guild_missing"));
+        return;
+    };
+    if config.log_channel_id == 0 {
+        plan.lines
+            .push(stays_off(wiring::NAME, "log_channel_unusable"));
+        return;
+    }
+    plan.lines.push(format!(
+        "Feature log_outbox planned: mode={}.",
+        mode_word(settings.mode)
+    ));
+    plan.log_outbox = Some(wiring::Plan {
+        settings,
+        guild,
+        destination: config.log_channel_id,
+        ticket_path: config
+            .tickets
+            .as_ref()
+            .map(|ticket| ticket.db_path.clone())
+            .or_else(|| lookup("TICKET_DB_PATH")),
+        staff_channel: plan.staff_alert_channel,
+        exclusion: LogExclusion::from_config_with_flash(config, &plan.log_excluded_channels()),
+    });
 }
 
 fn plan_bump(
@@ -1378,6 +1425,7 @@ pub struct GatedFeatures<X, D> {
     /// The `/embed` runtime, present exactly when embeds were planned.
     pub embeds: Option<Arc<EmbedRuntime>>,
     pub bump: Option<Arc<BumpRuntime>>,
+    pub log_outbox: Option<Arc<crate::log_outbox::wiring::Handle>>,
     /// Preflight lines and the line of a welcome that could not be built. No id, path or value.
     pub lines: Vec<String>,
 }
@@ -1397,6 +1445,29 @@ pub async fn start_gated<X: Send + Sync + 'static, D: Send + Sync + 'static>(
     .await;
     let mut lines = gated.lines;
     let built_plan = gated.plan;
+    let mut outbox_store = request.store.clone();
+    let log_outbox = if let Some(plan) = &built_plan.log_outbox {
+        use crate::log_outbox::wiring;
+        outbox_store
+            .reserved
+            .extend(plan.ticket_path.as_ref().map(PathBuf::from));
+        match wiring::build(
+            plan.clone(),
+            request.bot_user_id,
+            request.facts,
+            request.http.clone(),
+        )
+        .await
+        {
+            Ok(handle) => Some(handle),
+            Err(code) => {
+                lines.push(stays_off(wiring::NAME, code));
+                None
+            }
+        }
+    } else {
+        None
+    };
     let bump = bump_discord::build(&built_plan, request.store.clone(), request.http.clone());
     let safeword = safeword_runtime(
         &built_plan,
@@ -1445,11 +1516,18 @@ pub async fn start_gated<X: Send + Sync + 'static, D: Send + Sync + 'static>(
     if let Some(runtime) = &bump {
         features.push(Box::new(BumpHook::new(runtime.clone())));
     }
+    if let Some(handle) = &log_outbox {
+        features.push(Box::new(crate::log_outbox::wiring::Hook {
+            handle: handle.clone(),
+            store: outbox_store,
+        }));
+    }
     GatedFeatures {
         features,
         safeword,
         embeds,
         bump,
+        log_outbox,
         lines,
     }
 }
@@ -1803,6 +1881,9 @@ impl JobStarter for TokioJobStarter {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod al2_tests;
 
 #[cfg(test)]
 mod wiring_tests;
