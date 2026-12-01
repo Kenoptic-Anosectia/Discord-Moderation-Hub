@@ -362,7 +362,8 @@ fn authorize(
 pub fn advance(req: &Request, event: Event, now: i64) -> Result<Request, Refusal> {
     let (actor, needs_owner) = match event {
         Event::Verify(a) => (a, false),
-        Event::Start(a) | Event::Complete(a) => (a, req.kind == RequestKind::Erasure),
+        // `authorize` already keeps an erasure owner-only for every event.
+        Event::Start(a) | Event::Complete(a) => (a, false),
         Event::Refuse(a) => (a, true),
     };
     match (req.kind, event) {
@@ -949,6 +950,14 @@ mod tests {
                 assert!(e.to_string().contains(key));
             }
         }
+    }
+
+    #[test]
+    fn settings_reminder_upper_bound_independent_of_deadline() {
+        let ok = settings(&[(KEY_DEADLINE_DAYS, "90"), (KEY_REMINDER_DAYS_BEFORE, "30")]);
+        assert_eq!(ok.unwrap().reminder_days_before, 30);
+        let bad = settings(&[(KEY_DEADLINE_DAYS, "90"), (KEY_REMINDER_DAYS_BEFORE, "31")]);
+        assert_eq!(bad.unwrap_err().key, KEY_REMINDER_DAYS_BEFORE);
     }
 
     #[test]
