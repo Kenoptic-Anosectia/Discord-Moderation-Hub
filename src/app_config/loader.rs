@@ -418,6 +418,23 @@ mod tests {
         assert_eq!(err("A = 1\nA = 2\n").key(), Some("A"));
     }
 
+    #[test]
+    fn a_malformed_key_never_reaches_the_message() {
+        for text in [
+            "\"C:/private/SENTINEL-path\" = 1\n\"C:/private/SENTINEL-path\" = 2\n",
+            "'hunter2-SENTINEL' = 1\n'hunter2-SENTINEL' = 2\n",
+            "\"A B C\" = 1\n\"A B C\" = 2\n",
+        ] {
+            let e = err(text);
+            assert_eq!(e.code(), ErrorCode::DuplicateKey, "{text:?}");
+            let shown = format!("{e} | {e:?}");
+            for fragment in ["SENTINEL", "C:/private", "hunter2", "A B C"] {
+                assert!(!shown.contains(fragment), "malformed key leaked: {shown}");
+            }
+            assert_eq!(e.key(), None, "{text:?}");
+        }
+    }
+
     fn doc_with_padding(total: usize) -> String {
         let head = "A = 1\n#";
         format!("{head}{}", "x".repeat(total - head.len()))
