@@ -26,15 +26,18 @@ Feature status is described honestly, because much of the work is built and test
 | Event logging: message edits and deletions, voice, invites, roles, joins, leaves, bans, AutoMod | Live |
 | Staff-authorized age-role command ([details](docs/age-role-command.md)) | Live |
 | Support tickets with verified, restorable archives | Available, off by default |
-| Reaction roles, welcome messages and join roles, managed rules embeds | Available, off by default |
+| Reaction roles (`/reactionrole` command and reaction bindings) | Live |
+| Welcome messages and join roles, managed rules embeds | Available, off by default |
 | Flash-media expiry timer, bump reminders, member-triggered role snapshot and restore ("safeword") | Available, off by default |
 | Audit-log retry queue (re-sends log entries that failed to post) | Available, off by default |
 | Role commands and menus, temporary voice rooms, XP and levels, activity statistics | Built and tested, not yet connected |
 | Moderation case records and commands, starboard | Built and tested, not yet connected |
 | Raid detection, join screening, role memory (decision logic only) | Built and tested, not yet connected |
 
-"Off by default" means a feature does nothing until it is enabled in configuration. Each optional
-feature has three modes: `off`, `shadow` (observe and report without acting) and `live`.
+"Off by default" means a feature does nothing until it is enabled in configuration. Most optional
+features have three modes: `off`, `shadow` (observe and report without acting) and `live`. The
+reaction-role feature only supports `off` and `live`, and support tickets are switched on with a
+single `TICKETS_ENABLED` setting.
 
 ## How it is built
 
