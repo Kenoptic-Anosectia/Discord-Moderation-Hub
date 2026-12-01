@@ -52,7 +52,19 @@ pub const ALL_STORES: [DataStore; 11] = [
 
 impl DataStore {
     pub fn code(self) -> &'static str {
-        todo!()
+        match self {
+            DataStore::Activity => "activity",
+            DataStore::Levels => "levels",
+            DataStore::RoleMemory => "role_memory",
+            DataStore::ModerationCases => "moderation_cases",
+            DataStore::Tickets => "tickets",
+            DataStore::TicketArchives => "ticket_archives",
+            DataStore::Safeword => "safeword",
+            DataStore::Starboard => "starboard",
+            DataStore::VoiceRooms => "voice_rooms",
+            DataStore::Verification => "verification",
+            DataStore::AuditLogQueue => "audit_log_queue",
+        }
     }
 }
 
@@ -184,9 +196,43 @@ impl DsrSettings {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let _ = lookup;
-        todo!()
+        let get = |key: &str| lookup(key).filter(|v| !v.trim().is_empty());
+        let mut s = Self::default();
+        if let Some(raw) = get(KEY_MODE) {
+            s.mode = parse_mode(KEY_MODE, Some(&raw)).unwrap_or(Mode::Off);
+        }
+        if let Some(raw) = get(KEY_DEADLINE_DAYS) {
+            s.deadline_days = parse_int(KEY_DEADLINE_DAYS, &raw, 7, 90)? as u32;
+        }
+        if let Some(raw) = get(KEY_REMINDER_DAYS_BEFORE) {
+            s.reminder_days_before = parse_int(KEY_REMINDER_DAYS_BEFORE, &raw, 1, 30)? as u32;
+        }
+        if s.reminder_days_before > s.deadline_days {
+            return Err(SettingsError {
+                key: KEY_REMINDER_DAYS_BEFORE,
+            });
+        }
+        if let Some(raw) = get(KEY_EXPORT_MAX_ROWS) {
+            s.export_max_rows_per_store = parse_int(KEY_EXPORT_MAX_ROWS, &raw, 100, 10_000_000)?;
+        }
+        if let Some(raw) = get(KEY_OPT_OUT_SCOPE) {
+            s.opt_out_default_scope = match raw.trim().to_ascii_lowercase().as_str() {
+                "stats" => Scope::Stats,
+                "levels" => Scope::Levels,
+                "both" => Scope::Both,
+                _ => {
+                    return Err(SettingsError {
+                        key: KEY_OPT_OUT_SCOPE,
+                    })
+                }
+            };
+        }
+        Ok(s)
     }
+}
+
+fn parse_int(key: &'static str, raw: &str, min: u64, max: u64) -> Result<u64, SettingsError> {
+    parse_duration_secs(key, Some(raw), min, max).map_err(|_| SettingsError { key })
 }
 
 // ---------------------------------------------------------------------------
@@ -278,26 +324,97 @@ pub fn open(
     kind: RequestKind,
     now: i64,
 ) -> Result<Request, Refusal> {
-    let _ = (id, subject, subject_is_bot, actor, kind, now);
-    todo!()
+    if subject_is_bot {
+        return Err(Refusal::BotSubject);
+    }
+    authorize(kind, subject, actor, false)?;
+    Ok(Request {
+        id,
+        subject,
+        kind,
+        received_at: now,
+        state: State::Received,
+    })
+}
+
+/// The owner may act on anyone's behalf. A member may act for THEMSELVES only, never on
+/// an erasure and never where `needs_owner` is set. Unknown ownership is refused.
+fn authorize(
+    kind: RequestKind,
+    subject: u64,
+    actor: Actor,
+    needs_owner: bool,
+) -> Result<(), Refusal> {
+    if actor.is_owner == Tri::Yes {
+        return Ok(());
+    }
+    if !needs_owner && kind != RequestKind::Erasure && actor.id == subject {
+        return Ok(());
+    }
+    match actor.is_owner {
+        Tri::Unknown => Err(Refusal::AuthUnknown),
+        _ => Err(Refusal::NotAuthorized),
+    }
 }
 
 /// Legal transitions only: Received -> Verified -> InProgress -> Completed, and any
 /// non-terminal state -> Refused. An erasure's Verify needs an explicit owner event.
 pub fn advance(req: &Request, event: Event, now: i64) -> Result<Request, Refusal> {
-    let _ = (req, event, now);
-    todo!()
+    let (actor, needs_owner) = match event {
+        Event::Verify(a) => (a, false),
+        Event::Start(a) | Event::Complete(a) => (a, req.kind == RequestKind::Erasure),
+        Event::Refuse(a) => (a, true),
+    };
+    match (req.kind, event) {
+        // An erasure is verified only by an explicit owner event.
+        (RequestKind::Erasure, Event::Verify(a)) if a.is_owner != Tri::Yes => {
+            return Err(if a.is_owner == Tri::Unknown {
+                Refusal::AuthUnknown
+            } else {
+                Refusal::OwnerConfirmationRequired
+            });
+        }
+        _ => authorize(req.kind, req.subject, actor, needs_owner)?,
+    }
+    if req.received_at > now {
+        return Err(Refusal::Clock);
+    }
+    let next = match (req.state, event) {
+        (State::Completed | State::Refused(_), _) => return Err(Refusal::Terminal),
+        (_, Event::Refuse(_)) => State::Refused(Refusal::StaffRefused),
+        (State::Received, Event::Verify(_)) => State::Verified,
+        (State::Verified, Event::Start(_)) => State::InProgress,
+        (State::InProgress, Event::Complete(_)) => State::Completed,
+        _ => return Err(Refusal::IllegalTransition),
+    };
+    Ok(Request {
+        state: next,
+        ..*req
+    })
 }
 
 /// `received_at + deadline_days`, saturating.
 pub fn due_at(req: &Request, settings: &DsrSettings) -> i64 {
-    let _ = (req, settings);
-    todo!()
+    req.received_at
+        .saturating_add(i64::from(settings.deadline_days).saturating_mul(SECS_PER_DAY))
 }
 
 pub fn status(req: &Request, now: i64, settings: &DsrSettings) -> Timing {
-    let _ = (req, now, settings);
-    todo!()
+    if req.received_at > now {
+        return Timing::Blocked(BlockReason::Clock);
+    }
+    if matches!(req.state, State::Completed | State::Refused(_)) {
+        return Timing::OnTrack;
+    }
+    let due = due_at(req, settings);
+    let window = i64::from(settings.reminder_days_before).saturating_mul(SECS_PER_DAY);
+    if now > due {
+        Timing::Overdue
+    } else if now >= due.saturating_sub(window) {
+        Timing::ReminderDue
+    } else {
+        Timing::OnTrack
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -403,8 +520,54 @@ impl fmt::Debug for ExportPlan {
 }
 
 pub fn plan_export(subject: u64, facts: &[StoreFacts], settings: &DsrSettings) -> ExportPlan {
-    let _ = (subject, facts, settings);
-    todo!()
+    let disposition = disposition_of(settings);
+    let mut entries = Vec::new();
+    if disposition != Disposition::Inert {
+        for store in ALL_STORES {
+            entries.push(match find(facts, store) {
+                None => ExportEntry {
+                    store,
+                    rows: 0,
+                    include: false,
+                    status: ExportStatus::FactsMissing,
+                },
+                Some(f) => ExportEntry {
+                    store,
+                    rows: f.row_count,
+                    include: true,
+                    status: if f.row_count > settings.export_max_rows_per_store {
+                        ExportStatus::Truncated
+                    } else {
+                        ExportStatus::Complete
+                    },
+                },
+            });
+        }
+    }
+    ExportPlan {
+        subject,
+        disposition,
+        entries,
+    }
+}
+
+fn disposition_of(settings: &DsrSettings) -> Disposition {
+    match settings.mode {
+        Mode::Off => Disposition::Inert,
+        Mode::Shadow => Disposition::Shadow,
+        Mode::Live => Disposition::Live,
+    }
+}
+
+/// The single facts entry for `store`; none or several (ambiguous) read as missing.
+fn find(facts: &[StoreFacts], store: DataStore) -> Option<&StoreFacts> {
+    let mut it = facts.iter().filter(|f| f.store == store);
+    let first = it.next()?;
+    if it.next().is_some() {
+        None
+    } else {
+        Some(first)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,8 +638,78 @@ pub fn plan_erasure(
     facts: &[StoreFacts],
     settings: &DsrSettings,
 ) -> ErasurePlan {
-    let _ = (subject, kind, facts, settings);
-    todo!()
+    let disposition = disposition_of(settings);
+    let mut steps = Vec::new();
+    if disposition != Disposition::Inert {
+        for store in ALL_STORES {
+            let step = erasure_step(
+                store,
+                find(facts, store),
+                kind,
+                settings.opt_out_default_scope,
+            );
+            steps.push((store, step));
+        }
+    }
+    ErasurePlan {
+        subject,
+        disposition,
+        steps,
+        record_opt_out: kind == RequestKind::OptOut,
+    }
+}
+
+/// Precedence: missing facts, legal hold, request kind, then the per-store rule.
+fn erasure_step(
+    store: DataStore,
+    facts: Option<&StoreFacts>,
+    kind: RequestKind,
+    scope: Scope,
+) -> Step {
+    let retain = |reason| Step::Retain { reason };
+    let Some(f) = facts else {
+        return retain(RetainReason::FactsMissing);
+    };
+    if f.legal_hold {
+        return retain(RetainReason::LegalHold);
+    }
+    let empty_or = |step: Step| if f.row_count == 0 { Step::Delete } else { step };
+    match kind {
+        RequestKind::Export | RequestKind::OptIn => return retain(RetainReason::NotErasure),
+        RequestKind::OptOut => {
+            let in_scope = match store {
+                DataStore::Activity => scope != Scope::Levels,
+                DataStore::Levels => scope != Scope::Stats,
+                _ => false,
+            };
+            return if in_scope {
+                empty_or(Step::Anonymize)
+            } else {
+                retain(RetainReason::OutOfScope)
+            };
+        }
+        RequestKind::Erasure => {}
+    }
+    match store {
+        DataStore::ModerationCases | DataStore::Tickets | DataStore::TicketArchives => {
+            if f.ban_active || f.ban_lifted_within_tail {
+                retain(RetainReason::BanEvidence)
+            } else if f.open_moderation_case {
+                retain(RetainReason::OpenCase)
+            } else {
+                empty_or(Step::Anonymize)
+            }
+        }
+        DataStore::Verification if f.ban_active => retain(RetainReason::BanEvidence),
+        DataStore::Verification
+        | DataStore::Activity
+        | DataStore::Levels
+        | DataStore::RoleMemory
+        | DataStore::Safeword
+        | DataStore::Starboard
+        | DataStore::VoiceRooms
+        | DataStore::AuditLogQueue => Step::Delete,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -499,8 +732,31 @@ impl fmt::Debug for OptOut {
 
 /// True when `subject` is opted out of `scope` (for `Both`: of both stats and levels).
 pub fn is_opted_out(records: &[OptOut], subject: u64, scope: Scope) -> bool {
-    let _ = (records, subject, scope);
-    todo!()
+    let (stats, levels) = coverage(records, subject);
+    match scope {
+        Scope::Stats => stats,
+        Scope::Levels => levels,
+        Scope::Both => stats && levels,
+    }
+}
+
+/// (stats covered, levels covered) for a subject: the union of all its records.
+fn coverage(records: &[OptOut], subject: u64) -> (bool, bool) {
+    let mut c = (false, false);
+    for r in records.iter().filter(|r| r.subject == subject) {
+        c.0 |= r.scope != Scope::Levels;
+        c.1 |= r.scope != Scope::Stats;
+    }
+    c
+}
+
+fn scope_of(stats: bool, levels: bool) -> Option<Scope> {
+    match (stats, levels) {
+        (true, true) => Some(Scope::Both),
+        (true, false) => Some(Scope::Stats),
+        (false, true) => Some(Scope::Levels),
+        (false, false) => None,
+    }
 }
 
 /// Returns the normalised record set (one record per subject, sorted by subject) after
@@ -511,14 +767,35 @@ pub fn apply_opt_out(
     scope: Scope,
     kind: RequestKind,
 ) -> Vec<OptOut> {
-    let _ = (records, subject, scope, kind);
-    todo!()
+    let mut subjects: Vec<u64> = records.iter().map(|r| r.subject).collect();
+    subjects.push(subject);
+    subjects.sort_unstable();
+    subjects.dedup();
+    let change = match kind {
+        RequestKind::OptOut => Some(true),
+        RequestKind::OptIn => Some(false),
+        _ => None,
+    };
+    subjects
+        .into_iter()
+        .filter_map(|s| {
+            let (mut stats, mut levels) = coverage(records, s);
+            if let (true, Some(on)) = (s == subject, change) {
+                if scope != Scope::Levels {
+                    stats = on;
+                }
+                if scope != Scope::Stats {
+                    levels = on;
+                }
+            }
+            scope_of(stats, levels).map(|scope| OptOut { subject: s, scope })
+        })
+        .collect()
 }
 
 /// Render rule: a member opted out of `levels` is not shown on leaderboards.
 pub fn leaderboard_visible(records: &[OptOut], subject: u64) -> bool {
-    let _ = (records, subject);
-    todo!()
+    !is_opted_out(records, subject, Scope::Levels)
 }
 
 // ---------------------------------------------------------------------------
