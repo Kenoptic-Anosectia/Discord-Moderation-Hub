@@ -680,7 +680,7 @@ mod tests {
         );
         assert!(dbg.contains('2'));
         let e = err("DISCORD_TOKEN = \"x\"\n");
-        assert_eq!(format!("{e:?}").contains("DISCORD"), false);
+        assert!(!format!("{e:?}").contains("DISCORD"));
         assert!(e.to_string().contains("DISCORD_TOKEN"));
     }
 
@@ -732,7 +732,7 @@ mod tests {
 
     #[test]
     fn seeded_fuzz_never_panics() {
-        let mut rng = Lcg(0x5eed_cf2);
+        let mut rng = Lcg(0x05ee_dcf2);
         for _ in 0..2_500 {
             let len = (rng.next() % 300) as usize;
             let bytes: Vec<u8> = (0..len).map(|_| (rng.next() & 0xff) as u8).collect();
