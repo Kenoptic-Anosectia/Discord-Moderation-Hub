@@ -1074,7 +1074,8 @@ mod tests {
         use RequestKind::*;
         let now = 1_700_000_000;
         // (actor, subject, bot, kind, expected)
-        let cases: Vec<(Actor, u64, bool, RequestKind, Result<(), Refusal>)> = vec![
+        type Case = (Actor, u64, bool, RequestKind, Result<(), Refusal>);
+        let cases: Vec<Case> = vec![
             (owner(), 42, false, Erasure, Ok(())),
             (owner(), 42, false, Export, Ok(())),
             (owner(), 42, false, OptOut, Ok(())),
@@ -1635,7 +1636,7 @@ mod tests {
             self.0
         }
         fn chance(&mut self, n: u64) -> bool {
-            self.next() % n == 0
+            self.next().is_multiple_of(n)
         }
     }
 
