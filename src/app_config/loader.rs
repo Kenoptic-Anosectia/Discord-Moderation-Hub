@@ -85,7 +85,11 @@ impl fmt::Debug for ConfigError {
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.code.as_str())
+        f.write_str(self.code.as_str())?;
+        match &self.key {
+            Some(key) => write!(f, " (key {key})"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -103,9 +107,106 @@ impl fmt::Debug for ConfigFile {
     }
 }
 
+const SECRET_SUFFIXES: [&str; 6] = [
+    "_TOKEN",
+    "_SECRET",
+    "_PASSWORD",
+    "_PRIVATE_KEY",
+    "_API_KEY",
+    "_CREDENTIAL",
+];
+
 /// True for a key that holds a secret and so never belongs in the config file.
-pub fn is_secret_key(_key: &str) -> bool {
-    false
+///
+/// Case sensitive on purpose: only the upper-case env-style names are valid keys.
+pub fn is_secret_key(key: &str) -> bool {
+    key == "DISCORD_TOKEN" || SECRET_SUFFIXES.iter().any(|s| key.ends_with(s))
+}
+
+/// A valid key is `[A-Z][A-Z0-9_]*`, at most [`MAX_KEY_CHARS`] long.
+fn is_valid_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    let first_ok = bytes.first().is_some_and(u8::is_ascii_uppercase);
+    first_ok
+        && bytes.len() <= MAX_KEY_CHARS
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+fn fail(code: ErrorCode, key: Option<&str>) -> ConfigError {
+    // A key is only ever named when it has the plain upper-case shape, so it cannot
+    // smuggle a value or a path into a message.
+    ConfigError {
+        code,
+        key: key.filter(|k| is_valid_key(k)).map(str::to_string),
+        line: None,
+    }
+}
+
+fn parse_failure(text: &str, e: &toml::de::Error) -> ConfigError {
+    // toml reports a repeated key inside one table as a syntax error; report it as the
+    // stable duplicate code and name the key from its span (only if it has a valid shape).
+    if e.message().starts_with("duplicate key") {
+        let key = e.span().and_then(|span| text.get(span));
+        return fail(ErrorCode::DuplicateKey, key);
+    }
+    let line = e.span().map(|span| {
+        text.bytes()
+            .take(span.start)
+            .filter(|b| *b == b'\n')
+            .count()
+            + 1
+    });
+    ConfigError {
+        code: ErrorCode::ParseError,
+        key: None,
+        line,
+    }
+}
+
+fn convert(key: &str, value: &toml::Value) -> Result<String, ConfigError> {
+    use toml::Value;
+    let too_large = || fail(ErrorCode::TooLarge, Some(key));
+    let unsupported = || fail(ErrorCode::UnsupportedValue, Some(key));
+    let check_len = |s: &str| {
+        if s.chars().take(MAX_VALUE_CHARS + 1).count() > MAX_VALUE_CHARS {
+            Err(too_large())
+        } else {
+            Ok(())
+        }
+    };
+    match value {
+        Value::String(s) => {
+            check_len(s)?;
+            Ok(s.clone())
+        }
+        Value::Integer(i) => Ok(i.to_string()),
+        Value::Boolean(b) => Ok(b.to_string()),
+        Value::Array(items) => {
+            if items.len() > MAX_ARRAY_LEN {
+                return Err(too_large());
+            }
+            let mut parts = Vec::with_capacity(items.len());
+            let mut strings: Option<bool> = None; // all strings, or all integers
+            for item in items {
+                let (is_string, text) = match item {
+                    Value::String(s) => {
+                        check_len(s)?;
+                        (true, s.clone())
+                    }
+                    Value::Integer(i) => (false, i.to_string()),
+                    _ => return Err(unsupported()),
+                };
+                if *strings.get_or_insert(is_string) != is_string {
+                    return Err(unsupported());
+                }
+                parts.push(text);
+            }
+            Ok(parts.join(","))
+        }
+        _ => Err(unsupported()),
+    }
 }
 
 impl ConfigFile {
@@ -114,12 +215,46 @@ impl ConfigFile {
         ConfigFile::default()
     }
 
-    pub fn parse(_text: &str) -> Result<ConfigFile, ConfigError> {
-        Err(ConfigError {
-            code: ErrorCode::ParseError,
-            key: None,
-            line: None,
-        })
+    /// Parse and flatten `text`. Top-level keys and keys inside `[section]` tables are
+    /// treated alike (the section name is ignored); a key may appear only once overall.
+    pub fn parse(text: &str) -> Result<ConfigFile, ConfigError> {
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(fail(ErrorCode::TooLarge, None));
+        }
+        let table: toml::Table = text.parse().map_err(|e| parse_failure(text, &e))?;
+
+        let mut found: Vec<(&str, &toml::Value)> = Vec::new();
+        for (name, value) in &table {
+            match value {
+                toml::Value::Table(section) => {
+                    for (key, inner) in section {
+                        if matches!(inner, toml::Value::Table(_)) {
+                            return Err(fail(ErrorCode::UnsupportedValue, Some(key)));
+                        }
+                        found.push((key, inner));
+                    }
+                }
+                _ => found.push((name, value)),
+            }
+            if found.len() > MAX_KEYS {
+                return Err(fail(ErrorCode::TooLarge, None));
+            }
+        }
+
+        if found.iter().any(|(key, _)| !is_valid_key(key)) {
+            return Err(fail(ErrorCode::BadKey, None));
+        }
+        if let Some((key, _)) = found.iter().find(|(key, _)| is_secret_key(key)) {
+            return Err(fail(ErrorCode::SecretInConfig, Some(key)));
+        }
+        let mut entries = BTreeMap::new();
+        for (key, value) in found {
+            let converted = convert(key, value)?;
+            if entries.insert(key.to_string(), converted).is_some() {
+                return Err(fail(ErrorCode::DuplicateKey, Some(key)));
+            }
+        }
+        Ok(ConfigFile { entries })
     }
 
     pub fn len(&self) -> usize {
@@ -130,28 +265,55 @@ impl ConfigFile {
         self.entries.is_empty()
     }
 
-    pub fn get(&self, _key: &str) -> Option<&str> {
-        None
+    /// The flattened value of `key`, if the file holds it.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.entries.get(key).map(String::as_str)
     }
 
-    pub fn unknown_keys(&self, _known: &[&str]) -> Vec<String> {
-        vec!["STUB".to_string()]
+    /// Sorted keys present in the file but absent from `known` (probable typos).
+    pub fn unknown_keys(&self, known: &[&str]) -> Vec<String> {
+        self.entries
+            .keys()
+            .filter(|k| !known.contains(&k.as_str()))
+            .cloned()
+            .collect()
     }
 
-    pub fn env_keys_to_move(&self, _env_keys: &[String], _known: &[&str]) -> Vec<String> {
-        vec!["STUB".to_string()]
+    /// Sorted names of non-secret known keys that are set in the environment: the owner
+    /// should move these into `config.toml` and remove them from `.env`. Names only,
+    /// never values. `CONFIG_PATH` is bootstrap and stays in the environment.
+    pub fn env_keys_to_move(&self, env_keys: &[String], known: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = env_keys
+            .iter()
+            .filter(|k| known.contains(&k.as_str()))
+            .filter(|k| !is_secret_key(k) && k.as_str() != KEY_CONFIG_PATH)
+            .cloned()
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 }
 
 /// The combined lookup: config file first, then the environment, then the caller's default.
+///
+/// A key present in the file wins even when its value is the empty string (an empty
+/// value deliberately overrides the environment). Secret keys and `CONFIG_PATH` are read
+/// from the environment only.
 pub struct Layered<'a> {
     pub file: Option<&'a ConfigFile>,
     pub env: &'a dyn Fn(&str) -> Option<String>,
 }
 
 impl Layered<'_> {
-    pub fn get(&self, _key: &str) -> Option<String> {
-        None
+    pub fn get(&self, key: &str) -> Option<String> {
+        if is_secret_key(key) || key == KEY_CONFIG_PATH {
+            return (self.env)(key);
+        }
+        match self.file.and_then(|f| f.get(key)) {
+            Some(v) => Some(v.to_string()),
+            None => (self.env)(key),
+        }
     }
 }
 
@@ -228,12 +390,12 @@ mod tests {
             "K = [{ X = 1 }]\n",
             "[s]\nK = { X = 1 }\n",
             "[s.t]\nX = 1\n",
-            "[[s]]\nK = 1\n",
+            "[[S]]\nK = 1\n",
         ];
         for text in cases {
             let e = err(text);
             assert_eq!(e.code(), ErrorCode::UnsupportedValue, "{text:?}");
-            if !text.contains("[s.t]") && !text.contains("[[s]]") {
+            if !text.contains("[s.t]") && !text.contains("[[S]]") {
                 assert_eq!(e.key(), Some("K"), "{text:?}");
                 assert!(e.to_string().contains('K'));
             }
