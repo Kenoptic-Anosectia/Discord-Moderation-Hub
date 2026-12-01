@@ -12,12 +12,13 @@ Rules a test enforces:
   including a bot, a cap breach, or a banned-account link.
 - `shadow` returns the same `Decision` as `live`. This module does not apply it.
 - A bot is `Deny(bot_account)`. That denial wins over an attempt cap.
-- A count strictly above the user or network cap is `Deny(attempt_cap)`,
-  checked before cooldown and before the tier action.
+- Counts are attempts already recorded, not counting the current one; the
+  runtime counts only attempts it recorded before this call. Recorded `>=` the
+  user or network cap is `Deny(attempt_cap)`, before cooldown and tier action.
 - Elapsed seconds strictly less than the cooldown is `Deny(cooldown)`. Equal
   elapsed is allowed. A last attempt after `at` is inside the window.
 - Tier 3: clamped banned-account signals at or above the alert minimum.
-  `PassPending`, review item, alert `linked_to_banned`. Not a denial by itself.
+  `PassPending`, review item, alert `linked_to_banned`. Not a denial; alert kept.
 - Tier 2: clamped signals in `1..alert minimum`, or vpn/datacenter `Yes` plus a
   young account. `PassPending` for the configured hours, review item, no alert.
 - Tier 1: vpn or datacenter is `Yes` or `Unknown`, and the attempt is not
@@ -29,8 +30,8 @@ Rules a test enforces:
 - An `Unknown` vpn or datacenter lookup does not produce a denial.
 - Adding a risk fact does not lower the tier (20,000 pairs, seed `0x56503101`).
 - `Action` is only `Pass`, `PassPending`, or `Deny`. No ban, kick, or timeout.
-- Whole-day age uses 86400 seconds. Exactly 90 days is established; 89 is the
-  middle band. Exactly 30 days is not young; 29 is.
+- Whole-day age uses 86400 seconds. 7776000 s is established; 7775999 s is
+  middle. 2592000 s is not young; 2591999 s is young.
 - Signal counts above 3 are clamped to 3. `linked_other_accounts` adds
   `linked_other` and does not change the tier.
 
@@ -49,10 +50,10 @@ does not echo the value. An unrecognised mode is `off`, not an error.
 - `VERIFY_ALERT_MIN_LINKED_SIGNALS`: default `2`, range `1..=3`.
 
 A non-digit, a sign, or a Unicode digit is `malformed`. A digit string that
-does not fit in `u64` is `overflow`. An integer outside the range is
-`out_of_range`. The first bad key in the order above wins.
+does not fit in `u32`, including one above `u64`, is `overflow`. `4294967295`
+fits in `u32` and is `out_of_range` above the key range. The first bad key wins.
 
-Tested: 36 unit tests in `src/verification/policy.rs`, including the 270-cell
+Tested: 41 unit tests in `src/verification/policy.rs`, including the 270-cell
 vpn x datacenter x age x signals x wallet table with literal expected
 decisions. RED: commit `2985756e83d7aca7ae28bb9def8f8f0c3b92af4b` ran those 36
 tests, 35 failed, 1 passed (`action_and_tier_variants_are_exhaustive`). The
@@ -62,9 +63,8 @@ NOT done: no command, no feature switched on, no storage, no role grant, no
 alert send, no web page. `main.rs` only gains `mod verification;`.
 `#![allow(dead_code)]` in `src/verification/mod.rs` is temporary.
 
-Limits: this core does not filter by guild. It compares the supplied attempt
-counts and does not add one for the current attempt. The tier is still set when
-the action is `Deny`, so a cap denial does not hide a banned-account lead.
-`Unknown` vpn plus a young account is tier 1, not tier 0, so a younger account
-cannot lower the tier. Wallet downgrade treats datacenter `Yes` like vpn `Yes`
-for that same reason.
+Limits: no guild filter. Tier stays set on `Deny`. `Unknown` vpn plus young is
+tier 1, not tier 0. Wallet downgrade treats datacenter `Yes` like vpn `Yes`.
+- `VERIFY_COOLDOWN_SECS=0` still denies a last-attempt stamp after `at`.
+- A far-future stamp denies until the runtime clamps stored stamps.
+- `review_item` and the alert repeat on every denied repeat; runtime must dedupe.

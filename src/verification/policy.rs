@@ -30,11 +30,11 @@ pub const KEY_YOUNG_ACCOUNT_DAYS: &str = "VERIFY_YOUNG_ACCOUNT_DAYS";
 pub const KEY_PENDING_TIMEOUT_HOURS: &str = "VERIFY_PENDING_TIMEOUT_HOURS";
 /// Environment key for the per-user attempt cap in a rolling hour.
 ///
-/// Default: `5`. Accepted range: `1..=60`.
+/// Default: `5`. Accepted range: `1..=60`. Recorded count `>=` this denies.
 pub const KEY_MAX_ATTEMPTS_PER_USER_HOUR: &str = "VERIFY_MAX_ATTEMPTS_PER_USER_HOUR";
 /// Environment key for the per-network attempt cap in a rolling hour.
 ///
-/// Default: `20`. Accepted range: `1..=500`.
+/// Default: `20`. Accepted range: `1..=500`. Recorded count `>=` this denies.
 pub const KEY_MAX_ATTEMPTS_PER_NETWORK_HOUR: &str = "VERIFY_MAX_ATTEMPTS_PER_NETWORK_HOUR";
 /// Environment key for the cooldown between attempts, in seconds.
 ///
@@ -98,7 +98,7 @@ pub enum SettingsErrorKind {
     Malformed,
     /// The integer was outside the key's inclusive range.
     OutOfRange,
-    /// The digit string does not fit in a `u64`.
+    /// The digit string does not fit in a `u32`, including a value above `u64`.
     Overflow,
     /// Young-account days were not strictly less than established-account days.
     Inconsistent,
@@ -283,12 +283,12 @@ impl VerificationSettings {
         self.pending_timeout_hours
     }
 
-    /// Per-user attempts allowed in an hour.
+    /// Inclusive cap on attempts already recorded for this user in an hour.
     pub fn max_attempts_per_user_hour(self) -> u32 {
         self.max_attempts_per_user_hour
     }
 
-    /// Per-network attempts allowed in an hour.
+    /// Inclusive cap on attempts already recorded for this network in an hour.
     pub fn max_attempts_per_network_hour(self) -> u32 {
         self.max_attempts_per_network_hour
     }
@@ -407,9 +407,12 @@ pub struct AttemptFacts {
     pub linked_banned_signals: u8,
     /// Count of other linked accounts that are not a banned-account signal.
     pub linked_other_accounts: u16,
-    /// Attempts already recorded for this user in the last hour.
+    /// Attempts already recorded, not counting the current one; the runtime
+    /// counts only attempts it recorded before this call. Per user, last hour.
     pub attempts_user_last_hour: u16,
-    /// Attempts already recorded for this network prefix in the last hour.
+    /// Attempts already recorded, not counting the current one; the runtime
+    /// counts only attempts it recorded before this call. Per network prefix,
+    /// last hour.
     pub attempts_network_last_hour: u16,
     /// Time of the previous attempt, if any. Not printed.
     pub last_attempt_at: Option<i64>,
@@ -829,9 +832,10 @@ pub fn decide(settings: &VerificationSettings, facts: &AttemptFacts) -> Decision
         tier = Tier::T1;
     }
 
-    let over_user = u32::from(facts.attempts_user_last_hour) > settings.max_attempts_per_user_hour;
+    // Inclusive limit on attempts already recorded, not counting this call.
+    let over_user = u32::from(facts.attempts_user_last_hour) >= settings.max_attempts_per_user_hour;
     let over_network =
-        u32::from(facts.attempts_network_last_hour) > settings.max_attempts_per_network_hour;
+        u32::from(facts.attempts_network_last_hour) >= settings.max_attempts_per_network_hour;
     let cooled = in_cooldown(facts.at, facts.last_attempt_at, settings.cooldown_secs);
     let action = if facts.is_bot {
         Action::Deny(DenyReason::BotAccount)
