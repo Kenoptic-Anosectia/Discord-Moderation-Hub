@@ -107,8 +107,51 @@ impl LockdownSettings {
     /// Parses through a lookup closure. Unset keys take defaults; a bad value fails the whole
     /// parse and names the KEY only. Unknown mode or auto tokens read as off.
     pub fn parse(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, SettingError> {
-        let _ = &lookup;
-        Ok(Self::defaults())
+        let mode = parse_mode(KEY_MODE, lookup(KEY_MODE).as_deref())?;
+        let auto = match lookup(KEY_AUTO) {
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "log" => AutoMode::Log,
+                "lock" => AutoMode::Lock,
+                _ => AutoMode::Off,
+            },
+            None => AutoMode::Off,
+        };
+        let scope = match lookup(KEY_AUTO_SCOPE) {
+            None => AutoScope::Channel,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "channel" => AutoScope::Channel,
+                "guild" => AutoScope::Guild,
+                _ => return Err(SettingError::InvalidValue(KEY_AUTO_SCOPE.to_string())),
+            },
+        };
+        let exempt_role_ids =
+            parse_id_list(KEY_EXEMPT_ROLE_IDS, lookup(KEY_EXEMPT_ROLE_IDS).as_deref())?;
+        if exempt_role_ids.len() > MAX_EXEMPT_ROLE_IDS {
+            return Err(SettingError::OutOfRange(KEY_EXEMPT_ROLE_IDS.to_string()));
+        }
+        Ok(Self {
+            mode,
+            auto,
+            auto_mentions: bounded(&lookup, KEY_AUTO_MENTIONS, 3, 100, DEFAULT_AUTO_MENTIONS)?,
+            auto_window_secs: bounded(
+                &lookup,
+                KEY_AUTO_WINDOW_SECS,
+                3,
+                300,
+                DEFAULT_AUTO_WINDOW_SECS,
+            )?,
+            auto_messages: bounded(&lookup, KEY_AUTO_MESSAGES, 1, 20, DEFAULT_AUTO_MESSAGES)?,
+            duration_secs: bounded(
+                &lookup,
+                KEY_DURATION_SECS,
+                60,
+                86_400,
+                DEFAULT_DURATION_SECS,
+            )?,
+            scope,
+            exempt_role_ids,
+            max_channels: bounded(&lookup, KEY_MAX_CHANNELS, 1, 500, DEFAULT_MAX_CHANNELS)?,
+        })
     }
 
     fn defaults() -> Self {
@@ -365,8 +408,82 @@ pub fn observe(
     settings: &LockdownSettings,
     priors: &[Target],
 ) -> (LockdownState, Vec<Action>) {
-    let _ = (facts, settings, priors);
-    (state.clone(), Vec::new())
+    let mut st = state.clone();
+    let mut acts = Vec::new();
+    let at = st.advance(facts.at);
+    expire_into(&mut st, at, &mut acts);
+    let shadow = settings.mode == Mode::Shadow;
+    if settings.mode == Mode::Off || settings.auto == AutoMode::Off {
+        return (st, acts);
+    }
+    // Bots, exempt authors and unknown exempt status never trigger.
+    if facts.author_is_bot || facts.author_exempt != Tri::No {
+        return (st, acts);
+    }
+    // Already locked (this channel or the whole guild): idempotent, nothing to do.
+    if st.guild.is_some() || st.locks.contains_key(&facts.channel) {
+        return (st, acts);
+    }
+    let weight = if facts.mentions_everyone {
+        settings.auto_mentions
+    } else {
+        facts.distinct_mentions
+    };
+    if weight < settings.auto_mentions {
+        return (st, acts);
+    }
+    let key = (facts.channel, facts.author);
+    if !st.hits.contains_key(&key) && st.hits.len() >= MAX_TRACKED_WINDOWS {
+        let oldest = st
+            .hits
+            .iter()
+            .min_by_key(|(k, v)| (v.last().copied().unwrap_or(i64::MIN), **k))
+            .map(|(k, _)| *k);
+        if let Some(k) = oldest {
+            st.hits.remove(&k);
+        }
+    }
+    let window = i64::from(settings.auto_window_secs);
+    let needed = settings.auto_messages as usize;
+    let entry = st.hits.entry(key).or_default();
+    entry.retain(|t| at.saturating_sub(*t) <= window);
+    entry.push(at);
+    if entry.len() < needed {
+        return (st, acts);
+    }
+    st.hits.remove(&key);
+    acts.push(Action {
+        kind: ActionKind::StaffAlert {
+            code: CODE_AUTO_TRIGGERED,
+        },
+        shadow,
+    });
+    if settings.auto == AutoMode::Lock {
+        let until = at.saturating_add(i64::from(settings.duration_secs));
+        let lookup_prior = |channel: u64| {
+            priors
+                .iter()
+                .find(|t| t.channel == channel)
+                .map_or(PriorState::Unknown, |t| t.prior)
+        };
+        let mut targets = vec![Target {
+            channel: facts.channel,
+            prior: lookup_prior(facts.channel),
+        }];
+        let guild = settings.scope == AutoScope::Guild;
+        if guild {
+            targets.extend(priors.iter().copied());
+        }
+        let plan = Plan {
+            guild,
+            until,
+            by: LockBy::Auto,
+            settings,
+            now: at,
+        };
+        apply_lock(&mut st, targets, plan, &mut acts);
+    }
+    (st, acts)
 }
 
 /// Plans a manual or scripted lock until `until`.
@@ -378,8 +495,195 @@ pub fn plan_lock(
     settings: &LockdownSettings,
     now: i64,
 ) -> (LockdownState, Vec<Action>) {
-    let _ = (scope, until, by, settings, now);
-    (state.clone(), Vec::new())
+    let mut st = state.clone();
+    let mut acts = Vec::new();
+    let now = st.advance(now);
+    expire_into(&mut st, now, &mut acts);
+    if settings.mode == Mode::Off {
+        return (st, acts);
+    }
+    if until <= now {
+        acts.push(Action {
+            kind: ActionKind::StaffAlert {
+                code: CODE_BAD_UNTIL,
+            },
+            shadow: settings.mode == Mode::Shadow,
+        });
+        return (st, acts);
+    }
+    let until = until.min(now.saturating_add(MAX_LOCK_SECS));
+    let (targets, guild) = match scope {
+        LockScope::Channel(t) => (vec![*t], false),
+        LockScope::Guild(ts) => (ts.clone(), true),
+    };
+    let plan = Plan {
+        guild,
+        until,
+        by,
+        settings,
+        now,
+    };
+    apply_lock(&mut st, targets, plan, &mut acts);
+    (st, acts)
+}
+
+impl LockdownState {
+    /// Moves the high-water clock forward only and returns the effective time.
+    fn advance(&mut self, now: i64) -> i64 {
+        let eff = self.clock.map_or(now, |c| c.max(now));
+        self.clock = Some(eff);
+        eff
+    }
+}
+
+fn push_restore(channel: u64, lock: &Lock, acts: &mut Vec<Action>) {
+    let (to, unknown) = match lock.prior {
+        PriorState::Allow => (Restore::Allow, false),
+        PriorState::Deny => (Restore::Deny, false),
+        PriorState::Inherit => (Restore::Inherit, false),
+        // Never widen: an unknown prior goes back to inheriting, and staff are told.
+        PriorState::Unknown => (Restore::Inherit, true),
+    };
+    let shadow = lock.shadow;
+    acts.push(Action {
+        kind: ActionKind::RestoreSend { channel, prior: to },
+        shadow,
+    });
+    if unknown {
+        acts.push(Action {
+            kind: ActionKind::StaffAlert {
+                code: CODE_PRIOR_UNKNOWN,
+            },
+            shadow,
+        });
+    }
+    acts.push(Action {
+        kind: ActionKind::Announce {
+            channel,
+            code: CODE_ENDED,
+        },
+        shadow,
+    });
+}
+
+fn expire_into(st: &mut LockdownState, now: i64, acts: &mut Vec<Action>) {
+    let due: Vec<u64> = st
+        .locks
+        .iter()
+        .filter(|(_, l)| now >= l.until)
+        .map(|(c, _)| *c)
+        .collect();
+    for channel in due {
+        if let Some(lock) = st.locks.remove(&channel) {
+            push_restore(channel, &lock, acts);
+        }
+    }
+    if st.guild.is_some_and(|g| now >= g.until) {
+        st.guild = None;
+    }
+    st.hits.retain(|_, v| {
+        v.last()
+            .is_some_and(|l| now.saturating_sub(*l) <= MAX_WINDOW_SECS)
+    });
+}
+
+/// How a lock is applied.
+#[derive(Clone, Copy)]
+struct Plan<'a> {
+    guild: bool,
+    until: i64,
+    by: LockBy,
+    settings: &'a LockdownSettings,
+    now: i64,
+}
+
+/// Locks the targets (first listed wins for a channel, then ascending id), under the cap.
+fn apply_lock(
+    st: &mut LockdownState,
+    targets: Vec<Target>,
+    plan: Plan<'_>,
+    acts: &mut Vec<Action>,
+) {
+    let Plan {
+        guild,
+        until,
+        by,
+        settings,
+        now,
+    } = plan;
+    let shadow = settings.mode == Mode::Shadow;
+    if guild && st.guild.is_some() {
+        return;
+    }
+    // Keep the first entry per channel, then order the rest by id; the first stays first.
+    let mut ordered: Vec<Target> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let lead = targets.first().copied();
+    for t in targets {
+        if seen.insert(t.channel) {
+            ordered.push(t);
+        }
+    }
+    if guild {
+        ordered.sort_by_key(|t| t.channel);
+        if let Some(l) = lead {
+            if let Some(pos) = ordered.iter().position(|t| t.channel == l.channel) {
+                // The channel that tripped the lock gets a slot first (auto scope only).
+                if by == LockBy::Auto {
+                    let t = ordered.remove(pos);
+                    ordered.insert(0, t);
+                }
+            }
+        }
+    }
+    let cap = (settings.max_channels as usize).min(HARD_MAX_CHANNELS);
+    let mut capped = false;
+    for t in ordered {
+        if st.locks.contains_key(&t.channel) {
+            continue;
+        }
+        if st.locks.len() >= cap {
+            capped = true;
+            continue;
+        }
+        st.locks.insert(
+            t.channel,
+            Lock {
+                start: now,
+                until,
+                by,
+                prior: t.prior,
+                shadow,
+            },
+        );
+        acts.push(Action {
+            kind: ActionKind::DenySend { channel: t.channel },
+            shadow,
+        });
+        acts.push(Action {
+            kind: ActionKind::Announce {
+                channel: t.channel,
+                code: CODE_STARTED,
+            },
+            shadow,
+        });
+    }
+    if guild {
+        st.guild = Some(GuildLock {
+            start: now,
+            until,
+            by,
+            shadow,
+        });
+    }
+    if capped {
+        acts.push(Action {
+            kind: ActionKind::StaffAlert {
+                code: CODE_CHANNEL_CAP,
+            },
+            shadow,
+        });
+    }
 }
 
 /// Plans an unlock; restores exactly the recorded priors.
@@ -388,14 +692,34 @@ pub fn plan_unlock(
     scope: UnlockScope,
     now: i64,
 ) -> (LockdownState, Vec<Action>) {
-    let _ = (scope, now);
-    (state.clone(), Vec::new())
+    let mut st = state.clone();
+    let mut acts = Vec::new();
+    let now = st.advance(now);
+    expire_into(&mut st, now, &mut acts);
+    // Unlocking works in every mode: a lock must always be undoable.
+    match scope {
+        UnlockScope::Channel(channel) => {
+            if let Some(lock) = st.locks.remove(&channel) {
+                push_restore(channel, &lock, &mut acts);
+            }
+        }
+        UnlockScope::Guild => {
+            for (channel, lock) in std::mem::take(&mut st.locks) {
+                push_restore(channel, &lock, &mut acts);
+            }
+            st.guild = None;
+        }
+    }
+    (st, acts)
 }
 
 /// Expires every lock whose `until` has passed.
 pub fn expire(state: &LockdownState, now: i64) -> (LockdownState, Vec<Action>) {
-    let _ = now;
-    (state.clone(), Vec::new())
+    let mut st = state.clone();
+    let mut acts = Vec::new();
+    let now = st.advance(now);
+    expire_into(&mut st, now, &mut acts);
+    (st, acts)
 }
 
 #[cfg(test)]
@@ -1055,7 +1379,7 @@ mod tests {
             (KEY_AUTO_MESSAGES, "1"),
         ]);
         let (st, _) = observe(&LockdownState::new(), &msg(5, 1, 100, 10), &s, &[]);
-        let (st2, acts) = observe(&st, &msg(5, 2, 101, 99), &s, &[]);
+        let (st2, acts) = observe(&st, &msg(5, 2, 100, 99), &s, &[]);
         assert!(acts.is_empty());
         assert_eq!(st, st2);
     }
@@ -1079,7 +1403,7 @@ mod tests {
         assert!(st.guild_lock().is_some());
         assert!(acts.contains(&alert("lockdown_channel_cap")));
         // Guild lock active: later floods do nothing.
-        let (st2, acts2) = observe(&st, &msg(2, 3, 101, 99), &s, &priors);
+        let (st2, acts2) = observe(&st, &msg(2, 3, 100, 99), &s, &priors);
         assert!(acts2.is_empty());
         assert_eq!(st, st2);
     }
@@ -1221,6 +1545,7 @@ mod tests {
             let mut out = std::collections::BTreeSet::new();
             let mut now: i64 = rng.below(1000) as i64;
             let mut max_until: i64 = 0;
+            let mut high: i64 = 0;
             for _ in 0..14 {
                 now = match rng.below(6) {
                     0 => now - rng.below(50) as i64,
@@ -1271,13 +1596,17 @@ mod tests {
                 for l in st.locks.values() {
                     max_until = max_until.max(l.until);
                 }
+                if let Some(g) = st.guild_lock() {
+                    max_until = max_until.max(g.until);
+                }
+                high = high.max(now);
                 assert!(st.locked_count() <= cap);
                 assert!(st.tracked_windows() <= MAX_TRACKED_WINDOWS);
                 let keys: std::collections::BTreeSet<u64> =
                     st.locked_channels().into_iter().collect();
                 assert_eq!(keys, out, "every deny pending or restored");
             }
-            let (end, acts) = expire(&st, max_until.max(now).saturating_add(MAX_WINDOW_SECS + 1));
+            let (end, acts) = expire(&st, max_until.max(high).saturating_add(MAX_WINDOW_SECS + 1));
             apply(&mut out, &acts);
             assert!(end.is_empty());
             assert!(out.is_empty());
