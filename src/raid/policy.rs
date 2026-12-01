@@ -807,8 +807,9 @@ impl Detector {
     /// without limit.
     ///
     /// The prune only EVICTS. It never lifts the report of a burst or a run that
-    /// still holds events, so the findings do not depend on when or how often it is
-    /// called. `now` is the eviction horizon: the caller promises that no later event
+    /// still holds events, so as long as the user and guild tables stay under their
+    /// caps the findings do not depend on when or how often it is called. `now` is the
+    /// eviction horizon: the caller promises that no later event
     /// is stamped before `now` and that no stored stamp is later than `now` (a stamp
     /// later than `now` is dropped). A caller that only feeds events sees the state
     /// grow until the caps drop the oldest entries.
@@ -3775,11 +3776,15 @@ mod tests {
         let settings = tiny_settings(8, 30, 3, 60);
         let stream: Vec<Ev> = (0..1_000u64)
             .map(|i| {
-                let hash = if i % 10 < 3 { 5_000 + (i / 10) % 4 } else { i % 400 };
+                let hash = if i % 10 < 3 {
+                    5_000 + (i / 10) % 4
+                } else {
+                    i % 400
+                };
                 Ev::Msg(T + (i / 2) as i64, 0, hash)
             })
             .collect();
-        let mut plain = Detector::new(settings.clone());
+        let mut plain = Detector::new(settings);
         let mut plain_seen = Vec::new();
         for (index, event) in stream.iter().enumerate() {
             feed(&mut plain, index, *event, &mut plain_seen);
@@ -4107,4 +4112,10 @@ mod tests {
     //       a_late_cluster_that_reaches_the_threshold_does_not_move_the_join_anchor_back
     // M117 a reported run takes the late stamp as its anchor
     //       a_late_cluster_that_reaches_the_threshold_does_not_move_the_run_anchor_back
+    //
+    // The mutation of the sixth round.
+    //
+    // M118 the cap drain keeps only the reports of the dropped hash (`!=` became `==`)
+    //       a_cap_drop_of_another_hash_keeps_the_report_of_a_live_run and
+    //       a_cap_active_stream_gives_the_same_findings_with_and_without_a_prune
 }

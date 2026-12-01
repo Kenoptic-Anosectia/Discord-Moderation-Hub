@@ -28,12 +28,13 @@ RULES
   than the newest event of the reported burst or run. A late stamp never re-arms; a filler hash
   does not re-arm; a steady spammer or joiner is reported ONCE, however the caller prunes.
 - `prune(now)` only EVICTS: events older than the window or stamped after `now`, then empty
-  guild and user states. It never lifts a report, so the findings are a pure function of the
-  event stamps and do not depend on when or how often `prune` runs. Contract: no later event is
-  stamped before `now`. The event path never ages state out, so AM2 MUST call `prune(now)`
-  regularly; without it state grows until a cap drops the oldest entry. Pass the STAMP of the event
-  just handled, after it, never the wall clock: `now` 1 s ahead of the stamps missed a burst, and
-  a clock behind the stamps drops fresh events as future ones. The reported list is capped too.
+  guild and user states. It never lifts a report, so as long as the user and guild tables stay
+  under their caps the findings do not depend on when or how often `prune` runs. Contract: no
+  later event is stamped before `now`. AM2 MUST call `prune(now)` regularly, with the STAMP of
+  the event just handled, never the wall clock (1 s ahead missed a burst; behind drops fresh
+  events as future ones); else state grows until a cap drops the oldest entry. The reported list
+  is bounded by the message cap. Over 256 in-window messages with rotating hashes can refire
+  runs: AM2 should rate-limit alerts per user.
 - KNOWN LIMIT: a future-stamped event does not harm the state kept before it, but its own window
   is empty, so it re-arms that guild's burst or that user's run for that hash: EACH future stamp
   can add one finding (10 of them inside one burst gave 11), even with a prune before every event.
@@ -54,18 +55,16 @@ default `8`, 2..=200. `RAID_JOIN_BURST_SECS` default `30`, 5..=3600. `RAID_NEW_A
 `7`, 0..=365 (`0` disables). `RAID_MASS_MENTION_COUNT` default `6`, 2..=100. `RAID_REPEAT_COUNT`
 default `5`, 2..=50. `RAID_REPEAT_WINDOW_SECS` default `20`, 5..=600.
 TESTED
-Unit tests in `src/raid/policy.rs`. RED: `6222040` 31 failed, `227c73c` 15, `680327e` 6, `17139e8`
-(round 4), `28e5e8f` (round 5, 1); each fixed by the next GREEN commit. Covered: settings table,
-off detector, each rule at and one under its threshold, window edges, two-guild isolation, bot and
-zero-id filters, privacy sentinels, the four caps and the reported list (one user, 100,000
-messages), `i64` extremes, steady spam and joins with `prune` before each event, late and future
-stamps. Schedule independence: one stream under six prune schedules (none, before, after, 1 s,
-10 s, random) must give findings identical to a no-prune reference, plus an exhaustive
-tiny-parameter check (threshold 2-3, window 2-4 s, all spacings). The reference shares the window
-rule with the code, so it catches slips, not a wrong rule. Mutations: end of the test module.
+Tests in `policy.rs`. RED: `6222040`, `227c73c`, `680327e`, `17139e8` (r4), `28e5e8f` (r5),
+`bc1ba7e` (r6, kills a retain mutant). Covered: settings, off detector, each rule at and one
+under its threshold, window edges, guild isolation, bot and zero-id filters, privacy sentinels,
+the four caps, the reported list, `i64` extremes, steady spam and joins, late and future stamps.
+Schedule independence: six prune schedules, a cap-active stream and an exhaustive tiny-parameter
+check must match a no-prune reference, which shares the window rule (catches slips, not a wrong
+rule). Mutations: end of the test module.
 NOT DONE
 No runtime, no Discord registration, no commands, no event wiring, no alert delivery, no `.env` /
 `config.rs` / `features.rs` change, no persistence, no home guild scope, no enforcement path. The
 `mod raid;` line in `src/main.rs` is the only change outside this module; nothing here is called
-from `main.rs`. The `#![allow(dead_code)]` in `src/raid/mod.rs` is temporary. For wiring: a
-join's channel id must be NON-ZERO or the join is dropped (member-add has no channel).
+from it. `#![allow(dead_code)]` in `src/raid/mod.rs` is temporary. For wiring: a join's channel
+id must be NON-ZERO or the join is dropped (member-add has no channel).
