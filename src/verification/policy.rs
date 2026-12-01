@@ -1412,50 +1412,91 @@ mod tests {
 
     #[test]
     fn boundary_attempt_caps() {
+        // Caps are inclusive limits on attempts already recorded, not counting
+        // this call. Recorded N-1 passes. Recorded N denies. Literals, not the
+        // settings getters.
         let settings = live(&[]);
-        let mut at_user = base();
-        at_user.attempts_user_last_hour = 5;
-        let allowed = decide(&settings, &at_user);
+        let mut under_user = base();
+        under_user.attempts_user_last_hour = 4;
+        let allowed = decide(&settings, &under_user);
         assert_eq!(allowed.action, Action::Pass);
+        assert_eq!(allowed.action.code(), "pass");
         assert!(allowed.reasons.is_empty());
 
-        let mut over_user = base();
-        over_user.attempts_user_last_hour = 6;
-        let denied = decide(&settings, &over_user);
+        let mut at_user = base();
+        at_user.attempts_user_last_hour = 5;
+        let denied = decide(&settings, &at_user);
         assert_eq!(denied.action, Action::Deny(DenyReason::AttemptCap));
+        assert_eq!(denied.action.code(), "deny");
+        assert_eq!(DenyReason::AttemptCap.code(), "attempt_cap");
         assert_eq!(denied.cooldown_secs, 120);
         assert_eq!(denied.tier, Tier::T0);
         assert_eq!(denied.reasons, vec![Reason::AttemptCapUser]);
+        assert_eq!(Reason::AttemptCapUser.code(), "attempt_cap_user");
+
+        let mut over_user = base();
+        over_user.attempts_user_last_hour = 6;
+        assert_eq!(
+            decide(&settings, &over_user).action,
+            Action::Deny(DenyReason::AttemptCap)
+        );
+
+        let mut under_net = base();
+        under_net.attempts_network_last_hour = 19;
+        let net_allowed = decide(&settings, &under_net);
+        assert_eq!(net_allowed.action, Action::Pass);
+        assert_eq!(net_allowed.action.code(), "pass");
+        assert!(net_allowed.reasons.is_empty());
 
         let mut at_net = base();
         at_net.attempts_network_last_hour = 20;
-        assert_eq!(decide(&settings, &at_net).action, Action::Pass);
+        let denied_net = decide(&settings, &at_net);
+        assert_eq!(denied_net.action, Action::Deny(DenyReason::AttemptCap));
+        assert_eq!(denied_net.action.code(), "deny");
+        assert_eq!(denied_net.reasons, vec![Reason::AttemptCapNetwork]);
+        assert_eq!(Reason::AttemptCapNetwork.code(), "attempt_cap_network");
 
         let mut over_net = base();
         over_net.attempts_network_last_hour = 21;
-        let denied_net = decide(&settings, &over_net);
-        assert_eq!(denied_net.action, Action::Deny(DenyReason::AttemptCap));
-        assert_eq!(denied_net.reasons, vec![Reason::AttemptCapNetwork]);
+        assert_eq!(
+            decide(&settings, &over_net).action,
+            Action::Deny(DenyReason::AttemptCap)
+        );
 
         let mut both = base();
-        both.attempts_user_last_hour = 6;
-        both.attempts_network_last_hour = 21;
+        both.attempts_user_last_hour = 5;
+        both.attempts_network_last_hour = 20;
         let both_denied = decide(&settings, &both);
         assert_eq!(both_denied.action, Action::Deny(DenyReason::AttemptCap));
+        assert_eq!(both_denied.action.code(), "deny");
         assert_eq!(
             both_denied.reasons,
             vec![Reason::AttemptCapUser, Reason::AttemptCapNetwork]
         );
 
         let custom = live(&[(KEY_MAX_ATTEMPTS_PER_USER_HOUR, "1")]);
+        let mut under_custom = base();
+        under_custom.attempts_user_last_hour = 0;
+        assert_eq!(decide(&custom, &under_custom).action.code(), "pass");
         let mut at_custom = base();
         at_custom.attempts_user_last_hour = 1;
-        assert_eq!(decide(&custom, &at_custom).action, Action::Pass);
-        at_custom.attempts_user_last_hour = 2;
+        let custom_denied = decide(&custom, &at_custom);
+        assert_eq!(custom_denied.action, Action::Deny(DenyReason::AttemptCap));
+        assert_eq!(custom_denied.action.code(), "deny");
+        assert_eq!(custom_denied.reasons, vec![Reason::AttemptCapUser]);
+
+        let custom_net = live(&[(KEY_MAX_ATTEMPTS_PER_NETWORK_HOUR, "2")]);
+        let mut under_net_custom = base();
+        under_net_custom.attempts_network_last_hour = 1;
+        assert_eq!(decide(&custom_net, &under_net_custom).action.code(), "pass");
+        let mut at_net_custom = base();
+        at_net_custom.attempts_network_last_hour = 2;
+        let custom_net_denied = decide(&custom_net, &at_net_custom);
         assert_eq!(
-            decide(&custom, &at_custom).action,
+            custom_net_denied.action,
             Action::Deny(DenyReason::AttemptCap)
         );
+        assert_eq!(custom_net_denied.reasons, vec![Reason::AttemptCapNetwork]);
     }
 
     #[test]
@@ -2081,6 +2122,150 @@ mod tests {
         other.guild_id = 99;
         other.user_id = 100;
         assert_eq!(decide(&settings, &base()), decide(&settings, &other));
+    }
+
+    #[test]
+    fn cooldown_denies_tier2_and_keeps_review() {
+        let settings = live(&[]);
+        let mut facts = base();
+        facts.linked_banned_signals = 1;
+        facts.last_attempt_at = Some(AT - 119);
+        let decision = decide(&settings, &facts);
+        assert_eq!(decision.action, Action::Deny(DenyReason::Cooldown));
+        assert_eq!(decision.action.code(), "deny");
+        assert_eq!(DenyReason::Cooldown.code(), "cooldown");
+        assert_eq!(decision.tier, Tier::T2);
+        assert_eq!(decision.tier.code(), "tier_2");
+        assert!(decision.review_item);
+        assert_eq!(decision.alert, None);
+        assert!(decision.reasons.contains(&Reason::Cooldown));
+    }
+
+    #[test]
+    fn cooldown_denies_tier3_and_keeps_alert() {
+        let settings = live(&[]);
+        let mut facts = base();
+        facts.linked_banned_signals = 2;
+        facts.last_attempt_at = Some(AT - 1);
+        let decision = decide(&settings, &facts);
+        assert_eq!(decision.action, Action::Deny(DenyReason::Cooldown));
+        assert_eq!(decision.tier, Tier::T3);
+        assert_eq!(decision.tier.code(), "tier_3");
+        assert!(decision.review_item);
+        assert_eq!(decision.alert, Some(AlertCode::LinkedToBanned));
+        assert_eq!(
+            decision.alert.map(AlertCode::code),
+            Some("linked_to_banned")
+        );
+        assert!(decision.reasons.contains(&Reason::Cooldown));
+    }
+
+    #[test]
+    fn tier3_alert_survives_cap_cooldown_and_bot() {
+        let settings = live(&[]);
+
+        let mut by_cap = base();
+        by_cap.linked_banned_signals = 2;
+        by_cap.attempts_user_last_hour = 6;
+        let cap = decide(&settings, &by_cap);
+        assert_eq!(cap.action, Action::Deny(DenyReason::AttemptCap));
+        assert_eq!(cap.tier, Tier::T3);
+        assert!(cap.review_item);
+        assert_eq!(cap.alert, Some(AlertCode::LinkedToBanned));
+        assert_eq!(cap.alert.map(AlertCode::code), Some("linked_to_banned"));
+
+        let mut by_cooldown = base();
+        by_cooldown.linked_banned_signals = 2;
+        by_cooldown.last_attempt_at = Some(AT - 119);
+        let cooled = decide(&settings, &by_cooldown);
+        assert_eq!(cooled.action, Action::Deny(DenyReason::Cooldown));
+        assert_eq!(cooled.tier, Tier::T3);
+        assert!(cooled.review_item);
+        assert_eq!(cooled.alert, Some(AlertCode::LinkedToBanned));
+
+        let mut by_bot = base();
+        by_bot.linked_banned_signals = 2;
+        by_bot.is_bot = true;
+        let bot = decide(&settings, &by_bot);
+        assert_eq!(bot.action, Action::Deny(DenyReason::BotAccount));
+        assert_eq!(bot.tier, Tier::T3);
+        assert!(bot.review_item);
+        assert_eq!(bot.alert, Some(AlertCode::LinkedToBanned));
+    }
+
+    #[test]
+    fn age_band_boundaries_use_raw_second_literals() {
+        // Raw seconds, not SECONDS_PER_DAY. Default bands: 30 young, 90 established.
+        // 2592000 is 30*86400 (middle / tier 1). 2591999 is tier 2.
+        // 7776000 is 90*86400 (established). 7775999 is middle.
+        let settings = live(&[]);
+
+        let mut at_thirty = base();
+        at_thirty.vpn = Tri::Yes;
+        at_thirty.account_created_at = Some(AT - 2_592_000);
+        let middle = decide(&settings, &at_thirty);
+        assert_eq!(middle.tier, Tier::T1);
+        assert_eq!(middle.action, Action::Pass);
+        assert_eq!(middle.reasons, vec![Reason::Vpn, Reason::MiddleBand]);
+
+        let mut under_thirty = base();
+        under_thirty.vpn = Tri::Yes;
+        under_thirty.account_created_at = Some(AT - 2_591_999);
+        let young = decide(&settings, &under_thirty);
+        assert_eq!(young.tier, Tier::T2);
+        assert_eq!(
+            young.action,
+            Action::PassPending {
+                expires_after_hours: 24
+            }
+        );
+        assert_eq!(young.reasons, vec![Reason::Vpn, Reason::YoungAccount]);
+
+        let mut at_ninety = base();
+        at_ninety.vpn = Tri::Yes;
+        at_ninety.account_created_at = Some(AT - 7_776_000);
+        let established = decide(&settings, &at_ninety);
+        assert_eq!(established.tier, Tier::T1);
+        assert_eq!(established.action, Action::Pass);
+        assert_eq!(
+            established.reasons,
+            vec![Reason::Vpn, Reason::EstablishedAccount]
+        );
+
+        let mut under_ninety = base();
+        under_ninety.vpn = Tri::Yes;
+        under_ninety.account_created_at = Some(AT - 7_775_999);
+        let almost = decide(&settings, &under_ninety);
+        assert_eq!(almost.tier, Tier::T1);
+        assert_eq!(almost.action, Action::Pass);
+        assert_eq!(almost.reasons, vec![Reason::Vpn, Reason::MiddleBand]);
+    }
+
+    #[test]
+    fn u32_overflow_does_not_wrap_into_range() {
+        // 4294967386 wraps through `as u32` to 90. 4294967296 is u32::MAX+1 and
+        // wraps to 0. Both sit inside the cooldown range, so a missing check
+        // would accept them. 4294967295 fits in u32 and is out of range.
+        let wrap_to_ninety = "4294967386";
+        let wrapped = parse_with(&[(KEY_COOLDOWN_SECS, wrap_to_ninety)]).unwrap_err();
+        assert_eq!(wrapped.key(), KEY_COOLDOWN_SECS);
+        assert_eq!(wrapped.kind(), SettingsErrorKind::Overflow);
+        assert_eq!(wrapped.code(), "overflow");
+        assert_value_hidden(&wrapped, wrap_to_ninety);
+
+        let above_u32 = "4294967296";
+        let above = parse_with(&[(KEY_COOLDOWN_SECS, above_u32)]).unwrap_err();
+        assert_eq!(above.key(), KEY_COOLDOWN_SECS);
+        assert_eq!(above.kind(), SettingsErrorKind::Overflow);
+        assert_eq!(above.code(), "overflow");
+        assert_value_hidden(&above, above_u32);
+
+        let u32_max = "4294967295";
+        let at_max = parse_with(&[(KEY_COOLDOWN_SECS, u32_max)]).unwrap_err();
+        assert_eq!(at_max.key(), KEY_COOLDOWN_SECS);
+        assert_eq!(at_max.kind(), SettingsErrorKind::OutOfRange);
+        assert_eq!(at_max.code(), "out_of_range");
+        assert_value_hidden(&at_max, u32_max);
     }
 
     fn action_variant(action: &Action) -> &'static str {
