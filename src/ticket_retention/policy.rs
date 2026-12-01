@@ -1021,24 +1021,32 @@ mod tests {
         }
     }
 
+    /// The value a key stores in the settings, read back from the field itself.
+    fn stored(settings: &RetentionSettings, key: &str) -> u32 {
+        match key {
+            KEY_AGE_DAYS => settings.age_days,
+            KEY_GENERAL_DAYS => settings.general_days,
+            KEY_MODERATION_YEARS => settings.moderation_years,
+            KEY_MODERATION_CAP_YEARS => settings.moderation_cap_years,
+            KEY_BAN_TAIL_YEARS => settings.ban_tail_years,
+            KEY_SENSITIVE_DAYS => settings.sensitive_days,
+            KEY_TIER_DAYS => settings.tier_days,
+            _ => panic!("no field for {key}"),
+        }
+    }
+
     #[test]
     fn settings_bounds_are_inclusive_and_out_of_range_values_name_their_key() {
+        // The card's own numbers, written out literally: a test that builds its
+        // inputs from the constants under test proves nothing about them.
         let table: [(&'static str, u32, u32); 7] = [
-            (KEY_AGE_DAYS, MIN_AGE_DAYS, MAX_AGE_DAYS),
-            (KEY_GENERAL_DAYS, MIN_GENERAL_DAYS, MAX_GENERAL_DAYS),
-            (
-                KEY_MODERATION_YEARS,
-                MIN_MODERATION_YEARS,
-                MAX_MODERATION_YEARS,
-            ),
-            (
-                KEY_MODERATION_CAP_YEARS,
-                MIN_MODERATION_CAP_YEARS,
-                MAX_MODERATION_CAP_YEARS,
-            ),
-            (KEY_BAN_TAIL_YEARS, MIN_BAN_TAIL_YEARS, MAX_BAN_TAIL_YEARS),
-            (KEY_SENSITIVE_DAYS, MIN_SENSITIVE_DAYS, MAX_SENSITIVE_DAYS),
-            (KEY_TIER_DAYS, MIN_TIER_DAYS, MAX_TIER_DAYS),
+            (KEY_AGE_DAYS, 1, 365),
+            (KEY_GENERAL_DAYS, 30, 3650),
+            (KEY_MODERATION_YEARS, 1, 10),
+            (KEY_MODERATION_CAP_YEARS, 1, 15),
+            (KEY_BAN_TAIL_YEARS, 1, 15),
+            (KEY_SENSITIVE_DAYS, 7, 730),
+            (KEY_TIER_DAYS, 30, 3650),
         ];
         for (key, min, max) in table {
             // The moderation pair must stay consistent, so the other half of the
@@ -1056,7 +1064,8 @@ mod tests {
                 }
                 let s = RetentionSettings::parse(env(&pairs))
                     .unwrap_or_else(|e| panic!("{key}={good} must be accepted: {e}"));
-                let _ = s;
+                // An accepted value must land in the field it belongs to.
+                assert_eq!(stored(&s, key), good, "key={key} must land in its field");
             }
             for bad in [min - 1, max + 1] {
                 let value = bad.to_string();
@@ -1074,6 +1083,22 @@ mod tests {
                 assert_eq!(err.code(), "out_of_range");
             }
         }
+    }
+
+    #[test]
+    fn the_bounds_above_are_the_ones_the_code_actually_uses() {
+        // The literal table above and the constants in the code must agree.
+        assert_eq!((MIN_AGE_DAYS, MAX_AGE_DAYS), (1, 365));
+        assert_eq!((MIN_GENERAL_DAYS, MAX_GENERAL_DAYS), (30, 3650));
+        assert_eq!((MIN_MODERATION_YEARS, MAX_MODERATION_YEARS), (1, 10));
+        assert_eq!(
+            (MIN_MODERATION_CAP_YEARS, MAX_MODERATION_CAP_YEARS),
+            (1, 15)
+        );
+        assert_eq!((MIN_BAN_TAIL_YEARS, MAX_BAN_TAIL_YEARS), (1, 15));
+        assert_eq!((MIN_SENSITIVE_DAYS, MAX_SENSITIVE_DAYS), (7, 730));
+        assert_eq!((MIN_TIER_DAYS, MAX_TIER_DAYS), (30, 3650));
+        assert_eq!(MAX_DUE_ROWS, 1_000);
     }
 
     #[test]
@@ -1254,7 +1279,7 @@ mod tests {
         };
         let late = MemberHistory {
             last_sanction_at: Some(T0),
-            last_event_at: Some(T0_MINUS_Y1),
+            last_event_at: Some(T0),
             ..history()
         };
         let early_expiry = decide(&f, &early, T0_Y3 + 1, &settings()).expires_at();
@@ -1268,18 +1293,25 @@ mod tests {
     }
 
     #[test]
-    fn the_moderation_cap_shortens_the_moderation_clock() {
+    fn a_moderation_cap_that_would_shorten_the_clock_is_refused_as_doubtful_history() {
+        // The last event is older than the last sanction, so the cap would pull
+        // the expiry a whole year earlier. That history is not credible and is
+        // never due.
         let f = facts(Category::Moderation);
         let h = MemberHistory {
             last_sanction_at: Some(T0),
             last_event_at: Some(T0_MINUS_Y3),
             ..history()
         };
-        assert_eq!(decide(&f, &h, T0_Y2, &settings()), Verdict::ReduceToSummary);
-        assert_eq!(
-            decide(&f, &h, T0_Y2 + 1, &settings()),
-            Verdict::Due { expires_at: T0_Y2 }
-        );
+        for now in [T0, T0_Y2, T0_Y2 + 1, T0_Y3, T0_Y5 + 1] {
+            assert_eq!(
+                decide(&f, &h, now, &settings()),
+                Verdict::Blocked {
+                    code: BlockedCode::HistoryMissing
+                },
+                "now={now}"
+            );
+        }
     }
 
     #[test]
@@ -1311,12 +1343,21 @@ mod tests {
             ban_active: true,
             ..history()
         };
-        for now in [T0, T0_YEAR, T0_Y5, T0_Y5 + 10_000_000] {
+        // Before the tiering clock the whole ticket is kept.
+        for now in [T0, T0_YEAR] {
             assert_eq!(
                 decide(&f, &h, now, &settings()),
                 Verdict::Keep {
                     reason: KeepReason::BanActive
                 },
+                "now={now}"
+            );
+        }
+        // Past the tiering clock it is reduced to its summary, never due.
+        for now in [1_763_072_001, T0_Y5, T0_Y5 + 10_000_000] {
+            assert_eq!(
+                decide(&f, &h, now, &settings()),
+                Verdict::ReduceToSummary,
                 "now={now}"
             );
         }
@@ -1333,6 +1374,173 @@ mod tests {
         assert_eq!(
             decide(&f, &h, T0_Y5 + 1, &settings()),
             Verdict::Due { expires_at: T0_Y5 }
+        );
+    }
+
+    #[test]
+    fn a_ban_linked_ticket_is_never_moved_to_a_shorter_clock() {
+        // A ban appeal that also ended in a moderation case: the ban tail wins.
+        let f = TicketFacts {
+            became_moderation_case: true,
+            ..facts(Category::BanLinked)
+        };
+        let h = MemberHistory {
+            last_sanction_at: Some(T0),
+            last_event_at: Some(T0),
+            ban_lifted_at: Some(T0),
+            ..history()
+        };
+        assert_eq!(effective_category(&f), Category::BanLinked);
+        // The moderation clock would have expired at 1_794_608_000; it must not.
+        assert_eq!(
+            decide(&f, &h, 1_794_608_001, &settings()),
+            Verdict::ReduceToSummary
+        );
+        // The ban tail is what runs out, and only then.
+        assert_eq!(
+            decide(&f, &h, 1_857_680_001, &settings()),
+            Verdict::Due {
+                expires_at: 1_857_680_000
+            }
+        );
+    }
+
+    #[test]
+    fn the_ban_tail_is_not_the_moderation_cap() {
+        let f = facts(Category::BanLinked);
+        let h = MemberHistory {
+            ban_lifted_at: Some(T0),
+            ..history()
+        };
+        // A two-year ban tail, not the five-year moderation cap.
+        let short_tail = RetentionSettings {
+            ban_tail_years: 2,
+            ..settings()
+        };
+        assert_eq!(
+            decide(&f, &h, 1_763_072_001, &short_tail),
+            Verdict::Due {
+                expires_at: 1_763_072_000
+            }
+        );
+        // With the default five-year tail the same ticket is not due yet.
+        assert_ne!(
+            decide(&f, &h, 1_763_072_001, &settings()),
+            Verdict::Due {
+                expires_at: 1_763_072_000
+            }
+        );
+        assert_eq!(
+            decide(&f, &h, 1_857_680_001, &settings()),
+            Verdict::Due {
+                expires_at: 1_857_680_000
+            }
+        );
+    }
+
+    #[test]
+    fn a_moderation_history_with_the_event_before_the_sanction_is_blocked() {
+        // A sanction is itself an event, so the last event can never be older
+        // than the last sanction. Such history is doubtful and is never due.
+        let f = facts(Category::Moderation);
+        let h = MemberHistory {
+            last_sanction_at: Some(T0),
+            last_event_at: Some(T0_MINUS_Y1),
+            ..history()
+        };
+        for now in [T0, T0_Y2, T0_Y3, T0_Y5, T0_Y5 + 1] {
+            assert_eq!(
+                decide(&f, &h, now, &settings()),
+                Verdict::Blocked {
+                    code: BlockedCode::HistoryMissing
+                },
+                "now={now}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_moderation_history_with_the_event_equal_to_the_sanction_uses_the_sanction_clock() {
+        let f = facts(Category::Moderation);
+        let h = MemberHistory {
+            last_sanction_at: Some(T0),
+            last_event_at: Some(T0),
+            ..history()
+        };
+        assert_eq!(
+            decide(&f, &h, T0_Y3, &settings()),
+            Verdict::ReduceToSummary
+        );
+        assert_eq!(
+            decide(&f, &h, T0_Y3 + 1, &settings()),
+            Verdict::Due {
+                expires_at: T0_Y3
+            }
+        );
+    }
+
+    #[test]
+    fn a_moderation_history_with_a_later_event_uses_the_sanction_clock() {
+        // The event only feeds the cap; a later event never shortens the ticket.
+        let f = facts(Category::Moderation);
+        let h = MemberHistory {
+            last_sanction_at: Some(T0),
+            last_event_at: Some(T0_YEAR),
+            ..history()
+        };
+        assert_eq!(
+            decide(&f, &h, T0_Y3, &settings()),
+            Verdict::ReduceToSummary
+        );
+        assert_eq!(
+            decide(&f, &h, T0_Y3 + 1, &settings()),
+            Verdict::Due {
+                expires_at: T0_Y3
+            }
+        );
+    }
+
+    #[test]
+    fn a_ticket_under_an_active_ban_is_kept_until_the_tiering_clock_then_reduced() {
+        // Privacy first: an active ban no longer keeps the full transcript for
+        // ever. Once the ticket is older than the tiering clock it is reduced
+        // to its summary.
+        let f = facts(Category::General);
+        let h = MemberHistory {
+            ban_active: true,
+            ..history()
+        };
+        // Exactly at the tiering clock the ticket is still kept whole.
+        assert_eq!(
+            decide(&f, &h, 1_763_072_000, &settings()),
+            Verdict::Keep {
+                reason: KeepReason::BanActive
+            }
+        );
+        // One second later it is reduced to its summary.
+        assert_eq!(
+            decide(&f, &h, 1_763_072_001, &settings()),
+            Verdict::ReduceToSummary
+        );
+        // A legal hold still wins and is never tiered.
+        let held = TicketFacts {
+            legal_hold: true,
+            ..facts(Category::General)
+        };
+        assert_eq!(
+            decide(&held, &h, 1_763_072_001, &settings()),
+            Verdict::Held
+        );
+        // With tiering off the whole ticket is kept.
+        let off = RetentionSettings {
+            tier_days: 0,
+            ..settings()
+        };
+        assert_eq!(
+            decide(&f, &h, 1_763_072_001, &off),
+            Verdict::Keep {
+                reason: KeepReason::BanActive
+            }
         );
     }
 
@@ -1382,12 +1590,15 @@ mod tests {
             ..history()
         };
         assert_eq!(effective_category(&f), Category::BanLinked);
+        // While the ban is active the ticket is kept whole, until the tiering clock.
         assert_eq!(
-            decide(&f, &h, T0_Y5, &settings()),
+            decide(&f, &h, T0, &settings()),
             Verdict::Keep {
                 reason: KeepReason::BanActive
             }
         );
+        // Past the tiering clock it is reduced to its summary, never due.
+        assert_eq!(decide(&f, &h, T0_Y5, &settings()), Verdict::ReduceToSummary);
     }
 
     #[test]
@@ -1553,14 +1764,99 @@ mod tests {
         };
         for category in Category::ALL {
             let f = facts(category);
+            // Before the tiering clock the whole ticket is kept.
             assert_eq!(
-                decide(&f, &h, T0_Y5, &settings()),
+                decide(&f, &h, T0, &settings()),
                 Verdict::Keep {
                     reason: KeepReason::BanActive
                 },
                 "category={category:?}"
             );
+            // Past the tiering clock it is reduced to its summary, never due.
+            assert_eq!(
+                decide(&f, &h, T0_Y5, &settings()),
+                Verdict::ReduceToSummary,
+                "category={category:?}"
+            );
         }
+    }
+
+    #[test]
+    fn extreme_timestamps_give_literal_verdicts() {
+        // A close at the very end of time: the clock saturates, nothing is due.
+        let at_max = TicketFacts {
+            closed_at: i64::MAX,
+            ..facts(Category::General)
+        };
+        assert_eq!(
+            decide(&at_max, &history(), i64::MAX, &settings()),
+            Verdict::Keep {
+                reason: KeepReason::NotDueYet
+            }
+        );
+
+        // A close at the very start of time: the clock still runs forward.
+        let at_min = TicketFacts {
+            closed_at: i64::MIN,
+            ..facts(Category::General)
+        };
+        assert_eq!(
+            decide(&at_min, &history(), i64::MIN, &settings()),
+            Verdict::Keep {
+                reason: KeepReason::NotDueYet
+            }
+        );
+
+        // Thirty days after the oldest possible close the ticket is still kept.
+        let age = TicketFacts {
+            closed_at: i64::MIN,
+            ..facts(Category::AgeVerification)
+        };
+        assert_eq!(
+            decide(&age, &history(), i64::MIN + 2_592_000, &settings()),
+            Verdict::Keep {
+                reason: KeepReason::NotDueYet
+            }
+        );
+        // One second later it is due, at the second the clock ran out.
+        assert_eq!(
+            decide(&age, &history(), i64::MIN + 2_592_001, &settings()),
+            Verdict::Due {
+                expires_at: i64::MIN + 2_592_000
+            }
+        );
+
+        // The year clock saturates too: a ban lifted at the last second of time
+        // has no tail that can run out.
+        let ban = TicketFacts {
+            closed_at: i64::MAX,
+            ..facts(Category::BanLinked)
+        };
+        let h = MemberHistory {
+            ban_lifted_at: Some(i64::MAX),
+            ..history()
+        };
+        assert_eq!(
+            decide(&ban, &h, i64::MAX, &settings()),
+            Verdict::Keep {
+                reason: KeepReason::NotDueYet
+            }
+        );
+
+        // The moderation year clock saturates as well.
+        let moderation = TicketFacts {
+            closed_at: T0_MINUS_Y5,
+            ..facts(Category::Moderation)
+        };
+        let h = MemberHistory {
+            last_sanction_at: Some(i64::MAX),
+            last_event_at: Some(i64::MAX),
+            ..history()
+        };
+        assert_eq!(
+            decide(&moderation, &h, i64::MAX, &settings()),
+            Verdict::ReduceToSummary
+        );
     }
 
     #[test]
@@ -1651,10 +1947,52 @@ mod tests {
             })
             .collect();
         let list = due_list(&items, T0_YEAR + 1, &settings());
-        assert_eq!(list.len(), MAX_DUE_ROWS);
+        assert_eq!(list.len(), 1_000);
         assert_eq!(list.total_due(), 1_050);
         assert!(list.truncated());
-        assert_eq!(list.counts().general as usize, MAX_DUE_ROWS);
+        assert_eq!(list.counts().general as usize, 1_000);
+    }
+
+    #[test]
+    fn exactly_one_thousand_due_rows_are_not_truncated() {
+        let items: Vec<(TicketFacts, MemberHistory)> = (0..1_000u64)
+            .map(|i| {
+                (
+                    TicketFacts {
+                        id: i,
+                        closed_at: T0,
+                        ..facts(Category::General)
+                    },
+                    history(),
+                )
+            })
+            .collect();
+        let list = due_list(&items, T0_YEAR + 1, &settings());
+        assert_eq!(list.len(), 1_000);
+        assert_eq!(list.total_due(), 1_000);
+        assert!(!list.truncated());
+        assert_eq!(list.counts().general as usize, 1_000);
+        assert_eq!(list.counts().total(), 1_000);
+    }
+
+    #[test]
+    fn one_thousand_and_one_due_rows_are_truncated_to_one_thousand() {
+        let items: Vec<(TicketFacts, MemberHistory)> = (0..1_001u64)
+            .map(|i| {
+                (
+                    TicketFacts {
+                        id: i,
+                        closed_at: T0,
+                        ..facts(Category::General)
+                    },
+                    history(),
+                )
+            })
+            .collect();
+        let list = due_list(&items, T0_YEAR + 1, &settings());
+        assert_eq!(list.len(), 1_000);
+        assert_eq!(list.total_due(), 1_001);
+        assert!(list.truncated());
     }
 
     #[test]
