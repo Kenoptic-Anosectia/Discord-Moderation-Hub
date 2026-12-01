@@ -1449,12 +1449,11 @@ mod tests {
                 expires_at: 1_763_072_000
             }
         );
-        // With the default five-year tail the same ticket is not due yet.
-        assert_ne!(
+        // With the default five-year tail the same ticket is not due yet: it is
+        // only reduced to its summary, because the tiering clock has passed.
+        assert_eq!(
             decide(&f, &h, 1_763_072_001, &settings()),
-            Verdict::Due {
-                expires_at: 1_763_072_000
-            }
+            Verdict::ReduceToSummary
         );
         assert_eq!(
             decide(&f, &h, 1_857_680_001, &settings()),
