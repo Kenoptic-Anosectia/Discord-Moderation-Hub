@@ -9,6 +9,7 @@ mod flash;
 mod jobs;
 mod join_gate;
 mod levels;
+mod lockdown;
 mod log_outbox;
 mod moderation;
 mod preflight;
