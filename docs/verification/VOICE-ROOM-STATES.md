@@ -46,4 +46,8 @@ redaction. A seeded sweep runs 20,000 sequences of 24 steps with injected extrem
 VC2b owns effect application, room-scoped state, interaction identity, authoritative access
 facts, expiry scheduling and keeping grants consistent with current membership and blocks.
 Pending requests are count-bounded; denial cooldown records are time-pruned, not count-capped.
+VC2b must pass a sane clock: a request stamped later than `now` cannot be decided and still
+holds a slot. Ten requests stamped `i64::MAX` fill the queue for any realistic `now`.
+`direct_join` treats the owner like any member, but Discord lets `MOVE_MEMBERS` holders bypass
+the user limit. VC2b must not enforce `room_full` against the owner or deputies.
 Discord enforcement, persistence and effect failure recovery are not part of VC2a.
