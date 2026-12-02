@@ -5,9 +5,10 @@
 //! No serenity type, no clock read, no I/O, no randomness. Time is an injected
 //! Unix second. Settings come from a lookup closure.
 //!
-//! A day later than `now + 1 day` is clamped, so a wild future timestamp cannot
-//! become the retention anchor. The retention anchor is the newest stored day and
-//! never moves backwards, so a backwards clock does not delete newer points.
+//! A day later than `now + 1` is clamped. A `now` step of more than
+//! [`MAX_CLOCK_JUMP_DAYS`] is not applied, so a spike cannot become the
+//! retention anchor. An accepted anchor is the newest stored day and does not
+//! move backwards. Three agreeing backward observations adopt that clock.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -226,6 +227,10 @@ impl fmt::Debug for History {
             .field("leaves", &self.total_leaves())
             .field("shadow", &self.shadow)
             .field("retention_days", &self.retention_days)
+            .field(
+                "clock",
+                &self.clock_fault.map(ClockFault::code).unwrap_or("ok"),
+            )
             .finish()
     }
 }
@@ -310,6 +315,35 @@ fn prune(points: &mut BTreeMap<i64, DailyPoint>, max_day: i64, retention: u32) {
     points.retain(|day, _| *day >= oldest);
 }
 
+fn clock_jump(last: Option<i64>, now_day: i64) -> Option<ClockFault> {
+    let Some(prev) = last else {
+        return None;
+    };
+    if now_day.saturating_sub(prev) > MAX_CLOCK_JUMP_DAYS {
+        return Some(ClockFault::FutureJump);
+    }
+    if prev.saturating_sub(now_day) > MAX_CLOCK_JUMP_DAYS {
+        return Some(ClockFault::BackwardJump);
+    }
+    None
+}
+
+fn within_jump(left: i64, right: i64) -> bool {
+    left.saturating_sub(right) <= MAX_CLOCK_JUMP_DAYS
+        && right.saturating_sub(left) <= MAX_CLOCK_JUMP_DAYS
+}
+
+fn refuse_clock(state: &History, fault: ClockFault) -> History {
+    let mut next = state.clone();
+    next.clock_fault = Some(fault);
+    if fault == ClockFault::FutureJump {
+        // A forward spike must not continue a backward confirmation.
+        next.pending_day = None;
+        next.pending_hits = 0;
+    }
+    next
+}
+
 fn apply_day(
     state: &History,
     at: i64,
@@ -320,7 +354,49 @@ fn apply_day(
     if settings.mode == Mode::Off {
         return state.clone();
     }
-    let limit = day_of(now).saturating_add(FUTURE_SLACK_DAYS);
+    let now_day = day_of(now);
+    match clock_jump(state.last_now_day, now_day) {
+        Some(ClockFault::FutureJump) => refuse_clock(state, ClockFault::FutureJump),
+        Some(ClockFault::BackwardJump) => note_or_adopt(state, at, now, settings, edit, now_day),
+        None => apply_accepted(state, at, now, settings, edit, false),
+    }
+}
+
+fn note_or_adopt(
+    state: &History,
+    at: i64,
+    now: i64,
+    settings: &HistorySettings,
+    edit: DayEdit,
+    now_day: i64,
+) -> History {
+    let agrees = state
+        .pending_day
+        .is_some_and(|pending| within_jump(pending, now_day));
+    let hits = if agrees {
+        state.pending_hits.saturating_add(1)
+    } else {
+        1
+    };
+    if hits >= CLOCK_ADOPT_HITS {
+        return apply_accepted(state, at, now, settings, edit, true);
+    }
+    let mut next = refuse_clock(state, ClockFault::BackwardJump);
+    next.pending_day = Some(now_day);
+    next.pending_hits = hits;
+    next
+}
+
+fn apply_accepted(
+    state: &History,
+    at: i64,
+    now: i64,
+    settings: &HistorySettings,
+    edit: DayEdit,
+    adopt: bool,
+) -> History {
+    let now_day = day_of(now);
+    let limit = now_day.saturating_add(FUTURE_SLACK_DAYS);
     let raw = day_of(at);
     let day = if raw > limit { limit } else { raw };
     let mut points = state.points.clone();
@@ -335,14 +411,20 @@ fn apply_day(
         DayEdit::Leave => point.leaves = point.leaves.saturating_add(1),
         DayEdit::Total(total) => point.members_end = Some(total),
     }
-    let max_day = state.max_day.map_or(day, |current| current.max(day));
-    prune(&mut points, max_day, settings.retention_days);
+    if adopt {
+        // The old regime is the outlier. Drop days the new clock cannot see.
+        points.retain(|stored, _| *stored <= limit);
+    }
+    if let Some(&max_day) = points.keys().next_back() {
+        prune(&mut points, max_day, settings.retention_days);
+    }
+    let max_day = points.keys().next_back().copied();
     History {
         points,
-        max_day: Some(max_day),
-        last_now_day: state.last_now_day,
-        pending_day: state.pending_day,
-        pending_hits: state.pending_hits,
+        max_day,
+        last_now_day: Some(now_day),
+        pending_day: None,
+        pending_hits: 0,
         clock_fault: None,
         retention_days: settings.retention_days,
         shadow: state.shadow || settings.mode == Mode::Shadow,
@@ -350,7 +432,8 @@ fn apply_day(
 }
 
 /// Record one join. `off` returns `state` unchanged. Otherwise returns a new state.
-/// `now` is the caller clock. A day past `now + 1 day` is clamped.
+/// `now` is the caller clock. A day past `now + 1 day` is clamped. A `now` jump
+/// past [`MAX_CLOCK_JUMP_DAYS`] is not applied; [`History::clock_fault`] names it.
 pub fn record_join(state: &History, at: i64, now: i64, settings: &HistorySettings) -> History {
     apply_day(state, at, now, settings, DayEdit::Join)
 }
@@ -496,6 +579,10 @@ impl fmt::Debug for Usage {
             .field("tracked", &self.len())
             .field("uses", &uses)
             .field("shadow", &self.shadow)
+            .field(
+                "id_fault",
+                &self.id_fault.map(IdFault::code).unwrap_or("ok"),
+            )
             .finish()
     }
 }
@@ -526,8 +613,11 @@ impl Usage {
         self.shadow
     }
 
-    /// Count for this kind and id, or 0.
+    /// Count for this kind and id, or 0. An id that would be refused is 0.
     pub fn count(&self, kind: UsageKind, id: &str) -> u32 {
+        if validate_opaque_id(id).is_err() {
+            return 0;
+        }
         self.entries
             .get(&UsageKey {
                 kind,
@@ -559,7 +649,9 @@ impl fmt::Debug for UsageRank {
     }
 }
 
-/// Record one use. `off` returns `state` unchanged. At the cap, the lowest count
+/// Record one use. `off` returns `state` unchanged. An id that is empty, longer
+/// than [`MAX_OPAQUE_ID_LEN`], or not ASCII alphanumeric or underscore is not
+/// stored; [`Usage::id_fault`] names the reason. At the cap, the lowest count
 /// is evicted (ties: oldest `first_seen`, then smallest id, then emoji before
 /// sticker). The id being recorded is never evicted.
 pub fn record_use(
@@ -571,6 +663,11 @@ pub fn record_use(
 ) -> Usage {
     if settings.mode == Mode::Off {
         return state.clone();
+    }
+    if let Err(fault) = validate_opaque_id(id) {
+        let mut next = state.clone();
+        next.id_fault = Some(fault);
+        return next;
     }
     let key = UsageKey {
         kind,
@@ -601,6 +698,22 @@ pub fn record_use(
         id_fault: None,
         shadow: state.shadow || settings.mode == Mode::Shadow,
     }
+}
+
+fn validate_opaque_id(id: &str) -> Result<(), IdFault> {
+    if id.is_empty() {
+        return Err(IdFault::Empty);
+    }
+    if id.len() > MAX_OPAQUE_ID_LEN {
+        return Err(IdFault::TooLong);
+    }
+    if !id
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err(IdFault::Charset);
+    }
+    Ok(())
 }
 
 fn eviction_victim(
