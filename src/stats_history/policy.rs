@@ -5,14 +5,14 @@
 //! No serenity type, no clock read, no I/O, no randomness. Time is an injected
 //! Unix second. Settings come from a lookup closure.
 //!
-//! A backwards `at` never deletes a newer point. A day more than one past the
-//! newest day already stored is clamped to that newest day plus one, so a wild
-//! future timestamp cannot become the retention anchor. The first event has no
-//! anchor and is stored on its own day.
+//! A day later than `now + 1 day` is clamped, so a wild future timestamp cannot
+//! become the retention anchor. The retention anchor is the newest stored day and
+//! never moves backwards, so a backwards clock does not delete newer points.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::settings::Mode;
+use crate::settings::{parse_duration_secs, parse_mode, Mode};
 
 /// `STATSHIST_MODE`: `off`, `shadow`, or `live`. Default `off`.
 pub const KEY_MODE: &str = "STATSHIST_MODE";
@@ -45,7 +45,7 @@ pub const MAX_RANGE_DAYS: u32 = 365;
 pub const SECONDS_PER_DAY: i64 = 86_400;
 /// Largest `n` [`top`] will return.
 pub const MAX_TOP: u32 = 25;
-/// A recorded day may be at most this many days past the newest stored day.
+/// A recorded day may be at most this many days past the caller `now`.
 pub const FUTURE_SLACK_DAYS: i64 = 1;
 
 /// Parsed `STATSHIST_*` settings. A refused value is replaced by the default and
@@ -74,13 +74,35 @@ impl fmt::Debug for HistorySettings {
 impl HistorySettings {
     /// Read every `STATSHIST_*` key. Unset or blank is the default. A present bad
     /// value is the default and names the key only. An unknown mode is off.
-    pub fn from_lookup(_lookup: impl Fn(&str) -> Option<String>) -> Self {
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let mut invalid_keys = Vec::new();
         Self {
-            mode: Mode::Off,
-            retention_days: DEFAULT_RETENTION_DAYS,
-            emoji_cap: DEFAULT_EMOJI_CAP,
-            default_range_days: DEFAULT_RANGE_DAYS,
-            invalid_keys: Vec::new(),
+            mode: mode_from(&lookup, &mut invalid_keys),
+            retention_days: bounded_u32(
+                &lookup,
+                KEY_RETENTION_DAYS,
+                DEFAULT_RETENTION_DAYS,
+                MIN_RETENTION_DAYS,
+                MAX_RETENTION_DAYS,
+                &mut invalid_keys,
+            ),
+            emoji_cap: bounded_u32(
+                &lookup,
+                KEY_EMOJI_CAP,
+                DEFAULT_EMOJI_CAP,
+                MIN_EMOJI_CAP,
+                MAX_EMOJI_CAP,
+                &mut invalid_keys,
+            ),
+            default_range_days: bounded_u32(
+                &lookup,
+                KEY_DEFAULT_RANGE_DAYS,
+                DEFAULT_RANGE_DAYS,
+                MIN_RANGE_DAYS,
+                MAX_RANGE_DAYS,
+                &mut invalid_keys,
+            ),
+            invalid_keys,
         }
     }
 
@@ -135,6 +157,8 @@ pub struct DailyPoint {
 /// Bounded per-day history. Days are keyed in a `BTreeMap`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct History {
+    points: BTreeMap<i64, DailyPoint>,
+    max_day: Option<i64>,
     retention_days: u32,
     shadow: bool,
 }
@@ -154,21 +178,23 @@ impl fmt::Debug for History {
 impl History {
     /// Empty history. Retention comes from `settings` so [`series`] can clamp
     /// before any event. Shadow is not set until a shadow record lands.
-    pub fn new(_settings: &HistorySettings) -> Self {
+    pub fn new(settings: &HistorySettings) -> Self {
         Self {
-            retention_days: DEFAULT_RETENTION_DAYS,
+            points: BTreeMap::new(),
+            max_day: None,
+            retention_days: settings.retention_days,
             shadow: false,
         }
     }
 
     /// Number of stored days. Never above the retention in force.
     pub fn day_count(&self) -> usize {
-        0
+        self.points.len()
     }
 
     /// Newest stored day, if any.
     pub fn newest_day(&self) -> Option<i64> {
-        None
+        self.max_day
     }
 
     /// True once a shadow-mode record has been applied. Sticky.
@@ -182,47 +208,120 @@ impl History {
     }
 
     /// The stored point for `day`, if it survived retention.
-    pub fn get(&self, _day: i64) -> Option<DailyPoint> {
-        None
+    pub fn get(&self, day: i64) -> Option<DailyPoint> {
+        self.points.get(&day).copied()
     }
 
     /// Sum of stored joins.
     pub fn total_joins(&self) -> u64 {
-        0
+        self.points
+            .values()
+            .map(|point| u64::from(point.joins))
+            .sum()
     }
 
     /// Sum of stored leaves.
     pub fn total_leaves(&self) -> u64 {
-        0
+        self.points
+            .values()
+            .map(|point| u64::from(point.leaves))
+            .sum()
+    }
+}
+
+enum DayEdit {
+    Join,
+    Leave,
+    Total(u32),
+}
+
+fn day_of(at: i64) -> i64 {
+    at.div_euclid(SECONDS_PER_DAY)
+}
+
+fn prune(points: &mut BTreeMap<i64, DailyPoint>, max_day: i64, retention: u32) {
+    let window = i64::from(retention).saturating_sub(1);
+    let oldest = max_day.saturating_sub(window);
+    points.retain(|day, _| *day >= oldest);
+}
+
+fn apply_day(
+    state: &History,
+    at: i64,
+    now: i64,
+    settings: &HistorySettings,
+    edit: DayEdit,
+) -> History {
+    if settings.mode == Mode::Off {
+        return state.clone();
+    }
+    let limit = day_of(now).saturating_add(FUTURE_SLACK_DAYS);
+    let raw = day_of(at);
+    let day = if raw > limit { limit } else { raw };
+    let mut points = state.points.clone();
+    let point = points.entry(day).or_insert(DailyPoint {
+        day,
+        joins: 0,
+        leaves: 0,
+        members_end: None,
+    });
+    match edit {
+        DayEdit::Join => point.joins = point.joins.saturating_add(1),
+        DayEdit::Leave => point.leaves = point.leaves.saturating_add(1),
+        DayEdit::Total(total) => point.members_end = Some(total),
+    }
+    let max_day = state.max_day.map_or(day, |current| current.max(day));
+    prune(&mut points, max_day, settings.retention_days);
+    History {
+        points,
+        max_day: Some(max_day),
+        retention_days: settings.retention_days,
+        shadow: state.shadow || settings.mode == Mode::Shadow,
     }
 }
 
 /// Record one join. `off` returns `state` unchanged. Otherwise returns a new state.
-pub fn record_join(state: &History, _at: i64, _settings: &HistorySettings) -> History {
-    state.clone()
+/// `now` is the caller clock. A day past `now + 1 day` is clamped.
+pub fn record_join(state: &History, at: i64, now: i64, settings: &HistorySettings) -> History {
+    apply_day(state, at, now, settings, DayEdit::Join)
 }
 
 /// Record one leave. `off` returns `state` unchanged.
-pub fn record_leave(state: &History, _at: i64, _settings: &HistorySettings) -> History {
-    state.clone()
+pub fn record_leave(state: &History, at: i64, now: i64, settings: &HistorySettings) -> History {
+    apply_day(state, at, now, settings, DayEdit::Leave)
 }
 
 /// Set the end-of-day member total for the day of `at`. Last write wins.
 /// `off` returns `state` unchanged. The total is a snapshot, not a counter.
 pub fn record_member_total(
     state: &History,
-    _at: i64,
-    _total: u32,
-    _settings: &HistorySettings,
+    at: i64,
+    now: i64,
+    total: u32,
+    settings: &HistorySettings,
 ) -> History {
-    state.clone()
+    apply_day(state, at, now, settings, DayEdit::Total(total))
 }
 
 /// Exactly `range_days` points ending on the day of `now`, oldest first.
 /// `range_days` is clamped to 1..=retention. Missing days are zeros with
 /// `members_end: None`.
-pub fn series(_state: &History, _now: i64, _range_days: u32) -> Vec<DailyPoint> {
-    Vec::new()
+pub fn series(state: &History, now: i64, range_days: u32) -> Vec<DailyPoint> {
+    let hi = state.retention_days.max(1);
+    let range = range_days.clamp(1, hi);
+    let today = now.div_euclid(SECONDS_PER_DAY);
+    let mut out = Vec::with_capacity(range as usize);
+    for offset in (0..range).rev() {
+        let day = today.saturating_sub(i64::from(offset));
+        let point = state.points.get(&day).copied().unwrap_or(DailyPoint {
+            day,
+            joins: 0,
+            leaves: 0,
+            members_end: None,
+        });
+        out.push(point);
+    }
+    out
 }
 
 /// Totals over a series. `avg_joins_x100` is integer division, truncated, no float.
@@ -241,13 +340,40 @@ pub struct Summary {
 }
 
 /// Summarise a series. An empty slice is all zeros and no best day.
-pub fn summary(_series: &[DailyPoint]) -> Summary {
+pub fn summary(series: &[DailyPoint]) -> Summary {
+    let mut joins = 0u64;
+    let mut leaves = 0u64;
+    let mut best: Option<(u32, i64)> = None;
+    for point in series {
+        joins = joins.saturating_add(u64::from(point.joins));
+        leaves = leaves.saturating_add(u64::from(point.leaves));
+        best = Some(match best {
+            None => (point.joins, point.day),
+            Some((best_joins, best_day)) => {
+                if point.joins > best_joins || (point.joins == best_joins && point.day < best_day) {
+                    (point.joins, point.day)
+                } else {
+                    (best_joins, best_day)
+                }
+            }
+        });
+    }
+    let net_i128 = i128::from(joins) - i128::from(leaves);
+    let clamped = net_i128.clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+    let net = i64::try_from(clamped).unwrap_or(0);
+    let avg_joins_x100 = if series.is_empty() {
+        0
+    } else {
+        let days = u128::try_from(series.len()).unwrap_or(1);
+        let quotient = u128::from(joins).saturating_mul(100) / days;
+        u32::try_from(quotient).unwrap_or(u32::MAX)
+    };
     Summary {
-        joins: 0,
-        leaves: 0,
-        net: 0,
-        avg_joins_x100: 0,
-        best_day_joins: None,
+        joins,
+        leaves,
+        net,
+        avg_joins_x100,
+        best_day_joins: best.map(|(_, day)| day),
     }
 }
 
@@ -273,14 +399,32 @@ impl UsageKind {
 /// Bounded emoji and sticker counts. One shared cap. No per-user data.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Usage {
+    entries: BTreeMap<UsageKey, UsageEntry>,
     shadow: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct UsageKey {
+    kind: UsageKind,
+    id: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct UsageEntry {
+    count: u32,
+    first_seen: i64,
 }
 
 impl fmt::Debug for Usage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let uses = self
+            .entries
+            .values()
+            .map(|entry| u64::from(entry.count))
+            .sum::<u64>();
         f.debug_struct("Usage")
             .field("tracked", &self.len())
-            .field("uses", &0u64)
+            .field("uses", &uses)
             .field("shadow", &self.shadow)
             .finish()
     }
@@ -289,12 +433,15 @@ impl fmt::Debug for Usage {
 impl Usage {
     /// Empty usage. Not shadow.
     pub fn new() -> Self {
-        Self { shadow: false }
+        Self {
+            entries: BTreeMap::new(),
+            shadow: false,
+        }
     }
 
     /// Distinct ids currently tracked, across both kinds.
     pub fn len(&self) -> usize {
-        0
+        self.entries.len()
     }
 
     /// True once a shadow-mode record has been applied. Sticky.
@@ -303,8 +450,14 @@ impl Usage {
     }
 
     /// Count for this kind and id, or 0.
-    pub fn count(&self, _kind: UsageKind, _id: &str) -> u32 {
-        0
+    pub fn count(&self, kind: UsageKind, id: &str) -> u32 {
+        self.entries
+            .get(&UsageKey {
+                kind,
+                id: id.to_string(),
+            })
+            .map(|entry| entry.count)
+            .unwrap_or(0)
     }
 }
 
@@ -334,17 +487,118 @@ impl fmt::Debug for UsageRank {
 /// sticker). The id being recorded is never evicted.
 pub fn record_use(
     state: &Usage,
-    _kind: UsageKind,
-    _id: &str,
-    _at: i64,
-    _settings: &HistorySettings,
+    kind: UsageKind,
+    id: &str,
+    at: i64,
+    settings: &HistorySettings,
 ) -> Usage {
-    state.clone()
+    if settings.mode == Mode::Off {
+        return state.clone();
+    }
+    let key = UsageKey {
+        kind,
+        id: id.to_string(),
+    };
+    let mut entries = state.entries.clone();
+    match entries.get_mut(&key) {
+        Some(entry) => entry.count = entry.count.saturating_add(1),
+        None => {
+            entries.insert(
+                key.clone(),
+                UsageEntry {
+                    count: 1,
+                    first_seen: at,
+                },
+            );
+        }
+    }
+    let cap = usize::try_from(settings.emoji_cap).unwrap_or(usize::MAX);
+    while entries.len() > cap {
+        let Some(victim) = eviction_victim(&entries, &key) else {
+            break;
+        };
+        entries.remove(&victim);
+    }
+    Usage {
+        entries,
+        shadow: state.shadow || settings.mode == Mode::Shadow,
+    }
+}
+
+fn eviction_victim(
+    entries: &BTreeMap<UsageKey, UsageEntry>,
+    protect: &UsageKey,
+) -> Option<UsageKey> {
+    entries
+        .iter()
+        .filter(|(key, _)| *key != protect)
+        .min_by(|(left_key, left), (right_key, right)| {
+            left.count
+                .cmp(&right.count)
+                .then(left.first_seen.cmp(&right.first_seen))
+                .then(left_key.id.cmp(&right_key.id))
+                .then(left_key.kind.cmp(&right_key.kind))
+        })
+        .map(|(key, _)| key.clone())
 }
 
 /// At most `n` rows (and at most [`MAX_TOP`]) for `kind`, count descending, id ascending.
-pub fn top(_state: &Usage, _kind: UsageKind, _n: u32) -> Vec<UsageRank> {
-    Vec::new()
+pub fn top(state: &Usage, kind: UsageKind, n: u32) -> Vec<UsageRank> {
+    let limit = usize::try_from(n.min(MAX_TOP)).unwrap_or(0);
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut rows: Vec<UsageRank> = state
+        .entries
+        .iter()
+        .filter(|(key, _)| key.kind == kind)
+        .map(|(key, entry)| UsageRank {
+            id: key.id.clone(),
+            kind,
+            count: entry.count,
+        })
+        .collect();
+    rows.sort_by(|left, right| right.count.cmp(&left.count).then(left.id.cmp(&right.id)));
+    rows.truncate(limit);
+    rows
+}
+
+fn mode_from(lookup: &impl Fn(&str) -> Option<String>, invalid: &mut Vec<&'static str>) -> Mode {
+    let raw = lookup(KEY_MODE);
+    let mode = parse_mode(KEY_MODE, raw.as_deref()).unwrap_or(Mode::Off);
+    if let Some(raw) = raw.as_deref() {
+        let token = raw.trim();
+        if !token.is_empty() {
+            let lower = token.to_ascii_lowercase();
+            if lower != "off" && lower != "shadow" && lower != "live" {
+                invalid.push(KEY_MODE);
+            }
+        }
+    }
+    mode
+}
+
+fn bounded_u32(
+    lookup: &impl Fn(&str) -> Option<String>,
+    key: &'static str,
+    default: u32,
+    min: u32,
+    max: u32,
+    invalid: &mut Vec<&'static str>,
+) -> u32 {
+    let Some(raw) = lookup(key) else {
+        return default;
+    };
+    if raw.trim().is_empty() {
+        return default;
+    }
+    match parse_duration_secs(key, Some(raw.trim()), u64::from(min), u64::from(max)) {
+        Ok(value) => u32::try_from(value).unwrap_or(default),
+        Err(_) => {
+            invalid.push(key);
+            default
+        }
+    }
 }
 
 #[cfg(test)]
@@ -714,25 +968,25 @@ mod tests {
     fn day_boundary() {
         let s = live("365", "500");
         let mut h = History::new(&s);
-        h = record_join(&h, 86_399, &s);
+        h = record_join(&h, 86_399, 86_399, &s);
         assert_eq!(h.get(0).unwrap().joins, 1);
         assert!(h.get(1).is_none());
-        h = record_join(&h, 86_400, &s);
+        h = record_join(&h, 86_400, 86_400, &s);
         assert_eq!(h.get(0).unwrap().joins, 1);
         assert_eq!(h.get(1).unwrap().joins, 1);
-        h = record_join(&h, 100, &s);
+        h = record_join(&h, 100, 100, &s);
         assert_eq!(h.get(0).unwrap().joins, 2);
 
-        let h = record_join(&History::new(&s), -1, &s);
+        let h = record_join(&History::new(&s), -1, -1, &s);
         assert_eq!(h.get(-1).unwrap().joins, 1);
-        let h = record_join(&h, -86_400, &s);
+        let h = record_join(&h, -86_400, -86_400, &s);
         assert_eq!(h.get(-1).unwrap().joins, 2);
         assert!(h.get(-2).is_none());
-        let h = record_join(&History::new(&s), -86_401, &s);
+        let h = record_join(&History::new(&s), -86_401, -86_401, &s);
         assert_eq!(h.get(-2).unwrap().joins, 1);
         assert!(h.get(-1).is_none());
 
-        let h = record_leave(&History::new(&s), 86_400, &s);
+        let h = record_leave(&History::new(&s), 86_400, 86_400, &s);
         assert_eq!(h.get(1).unwrap().leaves, 1);
         assert_eq!(h.get(1).unwrap().joins, 0);
     }
@@ -743,12 +997,12 @@ mod tests {
         let mut h = History::new(&s);
         assert_eq!(h.retention_days(), 30);
         for day in 0..=29 {
-            h = record_join(&h, day * 86_400, &s);
+            h = record_join(&h, day * 86_400, day * 86_400, &s);
         }
         assert_eq!(h.day_count(), 30);
         assert_eq!(h.get(0).unwrap().joins, 1);
         assert_eq!(h.get(29).unwrap().joins, 1);
-        h = record_join(&h, 30 * 86_400, &s);
+        h = record_join(&h, 30 * 86_400, 30 * 86_400, &s);
         assert_eq!(h.day_count(), 30);
         assert!(h.get(0).is_none());
         assert_eq!(h.get(1).unwrap().joins, 1);
@@ -756,11 +1010,11 @@ mod tests {
         assert_eq!(h.newest_day(), Some(30));
 
         let mut gapped = History::new(&s);
-        gapped = record_join(&gapped, 0, &s);
-        gapped = record_join(&gapped, 29 * 86_400, &s);
+        gapped = record_join(&gapped, 0, 0, &s);
+        gapped = record_join(&gapped, 29 * 86_400, 29 * 86_400, &s);
         assert_eq!(gapped.day_count(), 2);
         assert_eq!(gapped.get(0).unwrap().joins, 1);
-        gapped = record_join(&gapped, 30 * 86_400, &s);
+        gapped = record_join(&gapped, 30 * 86_400, 30 * 86_400, &s);
         assert!(gapped.get(0).is_none());
         assert_eq!(gapped.get(29).unwrap().joins, 1);
         assert_eq!(gapped.get(30).unwrap().joins, 1);
@@ -771,19 +1025,19 @@ mod tests {
     fn future_day_is_clamped_to_now_plus_one() {
         let s = live("365", "500");
         let mut h = History::new(&s);
-        h = record_join(&h, 10 * 86_400, &s);
-        h = record_join(&h, 11 * 86_400, &s);
+        h = record_join(&h, 10 * 86_400, 10 * 86_400, &s);
+        h = record_join(&h, 11 * 86_400, 10 * 86_400, &s);
         assert_eq!(h.get(10).unwrap().joins, 1);
         assert_eq!(h.get(11).unwrap().joins, 1);
-        h = record_join(&h, 13 * 86_400, &s);
-        assert!(h.get(13).is_none());
-        assert_eq!(h.get(12).unwrap().joins, 1);
-        assert_eq!(h.newest_day(), Some(12));
+        h = record_join(&h, 12 * 86_400, 10 * 86_400, &s);
+        assert!(h.get(12).is_none());
+        assert_eq!(h.get(11).unwrap().joins, 2);
+        assert_eq!(h.newest_day(), Some(11));
 
         let mut far = History::new(&s);
-        far = record_join(&far, 10_000 * 86_400, &s);
+        far = record_join(&far, 10_000 * 86_400, 10_000 * 86_400, &s);
         assert_eq!(far.get(10_000).unwrap().joins, 1);
-        far = record_join(&far, 20_000 * 86_400, &s);
+        far = record_join(&far, 20_000 * 86_400, 10_000 * 86_400, &s);
         assert!(far.get(20_000).is_none());
         assert_eq!(far.get(10_001).unwrap().joins, 1);
         assert_eq!(far.newest_day(), Some(10_001));
@@ -793,10 +1047,10 @@ mod tests {
     fn backwards_clock_keeps_newer_points() {
         let s = live("30", "500");
         let mut h = History::new(&s);
-        h = record_join(&h, 10 * 86_400, &s);
-        h = record_leave(&h, 20 * 86_400, &s);
-        h = record_member_total(&h, 29 * 86_400, 42, &s);
-        h = record_join(&h, i64::MIN, &s);
+        h = record_join(&h, 10 * 86_400, 10 * 86_400, &s);
+        h = record_leave(&h, 20 * 86_400, 20 * 86_400, &s);
+        h = record_member_total(&h, 29 * 86_400, 29 * 86_400, 42, &s);
+        h = record_join(&h, i64::MIN, 29 * 86_400, &s);
         assert_eq!(h.get(10).unwrap().joins, 1);
         assert_eq!(h.get(10).unwrap().leaves, 0);
         assert_eq!(h.get(20).unwrap().leaves, 1);
@@ -807,7 +1061,7 @@ mod tests {
         assert_eq!(h.newest_day(), Some(29));
         assert_eq!(h.day_count(), 3);
 
-        h = record_join(&h, 5 * 86_400, &s);
+        h = record_join(&h, 5 * 86_400, 5 * 86_400, &s);
         assert_eq!(h.get(5).unwrap().joins, 1);
         assert_eq!(h.get(10).unwrap().joins, 1);
         assert_eq!(h.get(29).unwrap().members_end, Some(42));
@@ -818,8 +1072,8 @@ mod tests {
     fn gap_filling_and_series_clamp() {
         let s = live("30", "500");
         let mut h = History::new(&s);
-        h = record_member_total(&h, 0, 15, &s);
-        h = record_join(&h, 2 * 86_400, &s);
+        h = record_member_total(&h, 0, 0, 15, &s);
+        h = record_join(&h, 2 * 86_400, 2 * 86_400, &s);
         let srs = series(&h, 2 * 86_400, 3);
         assert_eq!(srs.len(), 3);
         assert_eq!(srs[0].day, 0);
@@ -850,7 +1104,7 @@ mod tests {
         assert_eq!(series(&empty, 0, u32::MAX).len(), 365);
 
         let narrow = live("30", "500");
-        let h = record_join(&History::new(&wide), 0, &narrow);
+        let h = record_join(&History::new(&wide), 0, 0, &narrow);
         assert_eq!(h.retention_days(), 30);
         assert_eq!(series(&h, 0, 100).len(), 30);
         assert_eq!(series(&h, 0, 30).len(), 30);
@@ -860,7 +1114,7 @@ mod tests {
             ("STATSHIST_MODE", "off"),
             ("STATSHIST_RETENTION_DAYS", "30"),
         ]);
-        let untouched = record_join(&History::new(&wide), 0, &off);
+        let untouched = record_join(&History::new(&wide), 0, 0, &off);
         assert_eq!(untouched.retention_days(), 365);
         assert_eq!(untouched.day_count(), 0);
         assert_eq!(series(&untouched, 0, 100).len(), 100);
@@ -991,12 +1245,12 @@ mod tests {
 
         let s = live("30", "500");
         let mut h = History::new(&s);
-        h = record_join(&h, 0, &s);
-        h = record_leave(&h, 0, &s);
-        h = record_leave(&h, 0, &s);
-        h = record_join(&h, 86_400, &s);
-        h = record_join(&h, 86_400, &s);
-        h = record_join(&h, 86_400, &s);
+        h = record_join(&h, 0, 0, &s);
+        h = record_leave(&h, 0, 0, &s);
+        h = record_leave(&h, 0, 0, &s);
+        h = record_join(&h, 86_400, 86_400, &s);
+        h = record_join(&h, 86_400, 86_400, &s);
+        h = record_join(&h, 86_400, 86_400, &s);
         let srs = series(&h, 86_400, 2);
         let end = summary(&srs);
         assert_eq!(end.joins, 4);
@@ -1087,6 +1341,18 @@ mod tests {
         let raw = record_use(&Usage::new(), UsageKind::Emoji, "  ab  ", 0, &wide);
         assert_eq!(raw.count(UsageKind::Emoji, "  ab  "), 1);
         assert_eq!(raw.count(UsageKind::Emoji, "ab"), 0);
+
+        let mut guarded = Usage::new();
+        for i in 0..50 {
+            let id = format!("p{i:02}");
+            guarded = record_use(&guarded, UsageKind::Emoji, &id, 0, &s);
+            guarded = record_use(&guarded, UsageKind::Emoji, &id, 1, &s);
+        }
+        assert_eq!(guarded.len(), 50);
+        guarded = record_use(&guarded, UsageKind::Emoji, "newbie", 0, &s);
+        assert_eq!(guarded.len(), 50);
+        assert_eq!(guarded.count(UsageKind::Emoji, "newbie"), 1);
+        assert_eq!(guarded.count(UsageKind::Emoji, "p00"), 0);
     }
 
     #[test]
@@ -1161,27 +1427,27 @@ mod tests {
         let shadow = parsed(&[("STATSHIST_MODE", "shadow")]);
         let live = parsed(&[("STATSHIST_MODE", "live")]);
         let fresh = History::new(&live);
-        let skipped = record_join(&fresh, 0, &off);
+        let skipped = record_join(&fresh, 0, 0, &off);
         assert_eq!(skipped, fresh);
         assert_eq!(skipped.day_count(), 0);
         assert!(!skipped.is_shadow());
-        let skipped_leave = record_leave(&fresh, 0, &off);
+        let skipped_leave = record_leave(&fresh, 0, 0, &off);
         assert_eq!(skipped_leave, fresh);
-        let skipped_total = record_member_total(&fresh, 0, 9, &off);
+        let skipped_total = record_member_total(&fresh, 0, 0, 9, &off);
         assert_eq!(skipped_total, fresh);
 
-        let shadowed = record_join(&History::new(&shadow), 0, &shadow);
+        let shadowed = record_join(&History::new(&shadow), 0, 0, &shadow);
         assert_eq!(shadowed.day_count(), 1);
         assert_eq!(shadowed.get(0).unwrap().joins, 1);
         assert!(shadowed.is_shadow());
-        let still = record_join(&shadowed, 86_400, &live);
+        let still = record_join(&shadowed, 86_400, 86_400, &live);
         assert!(still.is_shadow());
         assert_eq!(still.get(1).unwrap().joins, 1);
 
-        let lived = record_join(&History::new(&live), 0, &live);
+        let lived = record_join(&History::new(&live), 0, 0, &live);
         assert!(!lived.is_shadow());
         assert_eq!(lived.get(0).unwrap().joins, 1);
-        let marked = record_leave(&lived, 0, &shadow);
+        let marked = record_leave(&lived, 0, 0, &shadow);
         assert!(marked.is_shadow());
         assert_eq!(marked.get(0).unwrap().leaves, 1);
 
@@ -1204,7 +1470,7 @@ mod tests {
     #[test]
     fn extremes_do_not_panic() {
         let s = live("30", "500");
-        let h = record_join(&History::new(&s), i64::MAX, &s);
+        let h = record_join(&History::new(&s), i64::MAX, i64::MAX, &s);
         assert_eq!(h.get(106_751_991_167_300).unwrap().joins, 1);
         assert_eq!(h.day_count(), 1);
         let srs = series(&h, i64::MAX, 1);
@@ -1213,9 +1479,9 @@ mod tests {
         assert_eq!(srs[0].joins, 1);
         let _ = summary(&srs);
 
-        let h = record_join(&History::new(&s), i64::MIN, &s);
+        let h = record_join(&History::new(&s), i64::MIN, i64::MIN, &s);
         assert_eq!(h.get(-106_751_991_167_301).unwrap().joins, 1);
-        let h = record_join(&h, i64::MAX, &s);
+        let h = record_join(&h, i64::MAX, i64::MIN, &s);
         assert_eq!(h.get(-106_751_991_167_300).unwrap().joins, 1);
         assert!(h.get(106_751_991_167_300).is_none());
         assert_eq!(h.day_count(), 2);
@@ -1229,11 +1495,11 @@ mod tests {
         let _ = summary(&series(&h, i64::MIN, 30));
         let _ = summary(&series(&h, i64::MAX, u32::MAX));
 
-        let h = record_member_total(&History::new(&s), 0, u32::MAX, &s);
+        let h = record_member_total(&History::new(&s), 0, 0, u32::MAX, &s);
         assert_eq!(h.get(0).unwrap().members_end, Some(u32::MAX));
-        let h = record_member_total(&h, 0, 0, &s);
+        let h = record_member_total(&h, 0, 0, 0, &s);
         assert_eq!(h.get(0).unwrap().members_end, Some(0));
-        let h = record_leave(&History::new(&s), i64::MIN, &s);
+        let h = record_leave(&History::new(&s), i64::MIN, i64::MIN, &s);
         assert_eq!(h.get(-106_751_991_167_301).unwrap().leaves, 1);
 
         let empty_id = record_use(&Usage::new(), UsageKind::Emoji, "", 0, &s);
@@ -1274,7 +1540,7 @@ mod tests {
         assert_eq!(ranks[0].count, 1);
         let rank_shown = format!("{:?}", ranks[0]);
         assert!(!rank_shown.contains(SENTINEL), "{rank_shown}");
-        let h = record_join(&History::new(&s), 0, &s);
+        let h = record_join(&History::new(&s), 0, 0, &s);
         assert!(!format!("{h:?}").contains(SENTINEL));
         let settings = HistorySettings::from_lookup(|key| {
             if key == "STATSHIST_RETENTION_DAYS" {
@@ -1363,9 +1629,11 @@ mod tests {
                 let mut u = u0.clone();
                 for ev in evs {
                     match ev {
-                        Ev::Join(at) => h = record_join(&h, *at, &settings),
-                        Ev::Leave(at) => h = record_leave(&h, *at, &settings),
-                        Ev::Total(at, total) => h = record_member_total(&h, *at, *total, &settings),
+                        Ev::Join(at) => h = record_join(&h, *at, *at, &settings),
+                        Ev::Leave(at) => h = record_leave(&h, *at, *at, &settings),
+                        Ev::Total(at, total) => {
+                            h = record_member_total(&h, *at, *at, *total, &settings)
+                        }
                         Ev::Emoji(id, at) => {
                             u = record_use(&u, UsageKind::Emoji, id, *at, &settings)
                         }
@@ -1417,7 +1685,8 @@ mod tests {
                 }
                 let oldest = max_day.saturating_sub(29);
                 let before = h.clone();
-                let after = record_join(&before, i64::MIN, &settings);
+                let now = max_day.saturating_mul(86_400);
+                let after = record_join(&before, i64::MIN, now, &settings);
                 for day in oldest..=max_day {
                     if let Some(prev) = before.get(day) {
                         let now_point = after.get(day).expect("lost a day newer than retention");
@@ -1448,9 +1717,9 @@ mod tests {
             }
 
             if stream % 100 == 0 {
-                let frozen = record_join(&h, 123, &off);
+                let frozen = record_join(&h, 123, 123, &off);
                 assert_eq!(frozen, h);
-                let side = record_join(&History::new(&shadow), 0, &shadow);
+                let side = record_join(&History::new(&shadow), 0, 0, &shadow);
                 assert!(side.is_shadow());
                 assert_eq!(side.get(0).unwrap().joins, 1);
                 let used = record_use(&Usage::new(), UsageKind::Emoji, "side", 0, &shadow);
