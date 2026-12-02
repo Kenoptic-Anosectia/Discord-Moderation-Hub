@@ -27,6 +27,7 @@ mod stats;
 mod storage;
 mod text_helpers;
 mod tickets;
+mod verification;
 mod voice_rooms;
 mod welcome;
 
