@@ -1560,6 +1560,25 @@ mod tests {
     }
 
     #[test]
+    fn a_success_clears_the_failure_and_the_next_rename_is_planned() {
+        // The interval is written out and not read from the constant.
+        let s = live(&[(KEY_DOCKS, "111=members:M {n}"), (KEY_INTERVAL_SECS, "900")]);
+        let failed = record_failed(&State::new(), 111, NOW);
+        let applied = record_applied(&failed, 111, "M 1000", NOW + 100);
+        assert_eq!(
+            applied.dock(111).and_then(|d| d.last_failure()),
+            None,
+            "a success must clear the pending failure"
+        );
+        // The failure is gone, so no backoff holds the dock back: the interval has
+        // elapsed and the name differs, so the dock is renamed again.
+        let mut f = facts_at(NOW + 1_000);
+        f.member_total = Some(1_001);
+        let (_, updates) = plan(&applied, &f, &s);
+        assert_eq!(names(&updates), vec!["M 1001"]);
+    }
+
+    #[test]
     fn the_backoff_after_a_failure_is_capped_at_a_day() {
         // The limits are written out and not read from the constants.
         let mut s = live(&[(KEY_DOCKS, "111=members:M {n}")]);
