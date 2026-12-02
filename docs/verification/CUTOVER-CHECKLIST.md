@@ -195,16 +195,17 @@ Tickets have no mode: the switch is `TICKETS_ENABLED=true` (`src/config.rs`: `Co
 Owner requirement: every feature must be removable without orphan keys, tables or commands.
 Mostly MANUAL today; no retire command, migration tool or key audit exists on this base.
 1. Set its mode to `off` (tickets: `TICKETS_ENABLED=false`) and restart.
-2. Confirm the startup report: no `Feature <name> on/planned` line, and its command is absent.
+2. Confirm the startup report has no `Feature <name> on/planned` line (`stays off` is fine).
 3. Stop writing: wait for in-flight jobs, closures or swaps; restore the old bot's writer.
 4. Decide on stored data: keep, export or delete per the retention schedule (ticket archives:
    `TICKET_ARCHIVE_RETENTION_DAYS`, dry run only) and the planned data-request tool (DSR1 is a
    pure policy, not a tool). Rows stay; there are no down-migrations. Back up first.
-5. Remove its keys from the environment file by hand. A startup list of unknown keys by name
-   is planned with the config file (CF3, not on this base), not available now.
-6. Remove its command registration: optional commands follow the plan, so `off` drops them at
-   the next startup's global registration (`src/main.rs`: `framework_commands`). `/reactionrole`
-   is always registered; dropping it needs a code change.
+5. Remove its keys by hand; the startup unknown-key report is planned (CF3, not on this base).
+6. Command removal is NOT a startup-log line. With the plan off, `/safeword`, `/embed`, `/bump`
+   and (`TICKETS_ENABLED=false`) the ticket commands leave the global list (`src/main.rs`:
+   `framework_commands`, `configured_commands`). `/reactionrole` and `/age-verified` are always
+   registered (dropping needs code); flash, welcome, logger have no command. Rests on bulk
+   global registration; not live-tested; client command lists can lag.
 7. Archive its `docs/verification/` page and update this checklist's label.
 
 ## Summary — owner gates before any live run
