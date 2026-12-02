@@ -316,9 +316,7 @@ fn prune(points: &mut BTreeMap<i64, DailyPoint>, max_day: i64, retention: u32) {
 }
 
 fn clock_jump(last: Option<i64>, now_day: i64) -> Option<ClockFault> {
-    let Some(prev) = last else {
-        return None;
-    };
+    let prev = last?;
     if now_day.saturating_sub(prev) > MAX_CLOCK_JUMP_DAYS {
         return Some(ClockFault::FutureJump);
     }
@@ -2519,7 +2517,7 @@ mod tests {
             let mut h = History::new(&settings);
             let mut u = Usage::new();
             for step in 0..40 {
-                if rng.next() % 5 == 0 {
+                if rng.next().is_multiple_of(5) {
                     clock = clock.saturating_sub(1);
                 } else {
                     clock = clock.saturating_add((rng.next() % 3) as i64);
@@ -2590,7 +2588,7 @@ mod tests {
             for _ in 0..15 {
                 let i = (rng.next() % 60) as i64;
                 let id = format!("s{stream:02}{i:02}");
-                let emoji = rng.next() % 2 == 0;
+                let emoji = rng.next().is_multiple_of(2);
                 let at = 1_000 + i;
                 oracle_use(&mut uses, emoji, &id, at);
                 let kind = if emoji {
