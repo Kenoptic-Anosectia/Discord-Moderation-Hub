@@ -1002,12 +1002,11 @@ pub fn sanitize_name(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
+    // `trimmed` holds no leading and no trailing space, so the cut always keeps at
+    // least its first character and can never be empty: the check above is the one
+    // an empty name needs.
     let cut: String = trimmed.chars().take(MAX_NAME_CHARS).collect();
-    let cut = cut.trim_end();
-    if cut.is_empty() {
-        return None;
-    }
-    Some(cut.to_string())
+    Some(cut.trim_end().to_string())
 }
 
 /// True for a control character or a zero-width character.
@@ -1242,12 +1241,14 @@ mod tests {
 
     #[test]
     fn a_template_of_the_maximum_length_is_accepted_and_one_more_is_refused() {
-        let at_limit = format!("{} {{n}}", "x".repeat(MAX_TEMPLATE_CHARS - 4));
-        assert_eq!(at_limit.chars().count(), MAX_TEMPLATE_CHARS);
+        // The limits are written out and not read from the constant: a test that
+        // follows the constant cannot catch a wrong constant.
+        let at_limit = format!("{} {{n}}", "x".repeat(76));
+        assert_eq!(at_limit.chars().count(), 80);
         let s = live(&[(KEY_DOCKS, &format!("111=members:{at_limit}"))]);
         assert_eq!(s.docks.len(), 1);
-        let over = format!("{} {{n}}", "x".repeat(MAX_TEMPLATE_CHARS - 3));
-        assert_eq!(over.chars().count(), MAX_TEMPLATE_CHARS + 1);
+        let over = format!("{} {{n}}", "x".repeat(77));
+        assert_eq!(over.chars().count(), 81);
         let e = settings(&[(KEY_DOCKS, &format!("111=members:{over}"))]).expect_err("too long");
         assert_eq!(e.key(), KEY_DOCKS);
         assert_eq!(e.kind(), SettingsErrorKind::Malformed);
@@ -1350,6 +1351,10 @@ mod tests {
         let target = NOW + 100_000;
         let s = live(&[(KEY_DOCKS, &format!("111=countdown:{target}:{{n}}"))]);
         let table = [
+            (target - 59, "0d 0h 0m"),
+            (target - 60, "0d 0h 1m"),
+            (target - 3_599, "0d 0h 59m"),
+            (target - 3_600, "0d 1h 0m"),
             (target - 3_661i64, "0d 1h 1m"),
             (target - 86_400, "1d 0h 0m"),
             (target - 90_061, "1d 1h 1m"),
@@ -1556,17 +1561,38 @@ mod tests {
 
     #[test]
     fn the_backoff_after_a_failure_is_capped_at_a_day() {
+        // The limits are written out and not read from the constants.
         let mut s = live(&[(KEY_DOCKS, "111=members:M {n}")]);
-        s.interval_secs = MAX_INTERVAL_SECS;
+        s.interval_secs = 86_400;
         let failed = record_failed(&State::new(), 111, NOW);
-        let mut f = facts_at(NOW + MAX_BACKOFF_SECS - 1);
+        let mut f = facts_at(NOW + 86_399);
         f.member_total = Some(5);
         let (_, updates) = plan(&failed, &f, &s);
         assert!(updates.is_empty(), "the capped backoff must hold");
-        let mut f = facts_at(NOW + MAX_BACKOFF_SECS);
+        let mut f = facts_at(NOW + 86_400);
         f.member_total = Some(5);
         let (_, updates) = plan(&failed, &f, &s);
         assert_eq!(names(&updates), vec!["M 5"]);
+    }
+
+    #[test]
+    fn the_budget_window_ends_exactly_one_hour_after_the_rename() {
+        // The limits are written out and not read from the constants.
+        let s = live(&[
+            (KEY_DOCKS, "111=members:A {n}"),
+            (KEY_MAX_RENAMES_PER_HOUR, "1"),
+        ]);
+        let state = record_applied(&State::new(), 111, "A 1", NOW);
+        // One second before the window ends the rename of the hour still counts.
+        let mut f = facts_at(NOW + 3_599);
+        f.member_total = Some(2);
+        let (_, updates) = plan(&state, &f, &s);
+        assert!(updates.is_empty(), "the rename of the hour still counts");
+        // At the end of the window it does not count any more.
+        let mut f = facts_at(NOW + 3_600);
+        f.member_total = Some(2);
+        let (_, updates) = plan(&state, &f, &s);
+        assert_eq!(names(&updates), vec!["A 2"]);
     }
 
     #[test]
@@ -1610,41 +1636,41 @@ mod tests {
 
     #[test]
     fn the_state_stays_bounded() {
+        // The limits are written out and not read from the constants: a test that
+        // follows the constant cannot catch a wrong constant.
         let mut state = State::new();
         for channel in 1..=200u64 {
             state = record_applied(&state, channel, "M 1", NOW);
         }
-        assert!(state.tracked_docks() <= MAX_TRACKED_DOCKS);
-        assert!(state.rename_count() <= MAX_RENAME_HISTORY);
+        assert_eq!(state.tracked_docks(), 64);
+        assert!(state.rename_count() <= 512);
         // The name the state keeps is cut at the channel-name limit.
         let long = "z".repeat(500);
         let state = record_applied(&State::new(), 7, &long, NOW);
         let kept = state.dock(7).and_then(|d| d.last_name()).unwrap_or("");
-        assert_eq!(kept.chars().count(), MAX_NAME_CHARS);
+        assert_eq!(kept.chars().count(), 100);
         // Many renames of one channel do not grow the history without limit.
         let mut state = State::new();
         for step in 0..1_000 {
             state = record_applied(&state, 7, "M 1", NOW + step);
         }
-        assert!(state.rename_count() <= MAX_RENAME_HISTORY);
+        assert_eq!(state.rename_count(), 512);
     }
 
     #[test]
     fn the_role_map_is_bounded() {
+        // The limit is written out and not read from the constant.
         let mut roles = RoleCounts::new();
-        for role in 1..=MAX_ROLE_ENTRIES as u64 {
+        for role in 1..=64u64 {
             assert!(roles.insert(role, Some(role)), "role {role}");
         }
-        assert_eq!(roles.len(), MAX_ROLE_ENTRIES);
-        assert!(
-            !roles.insert(MAX_ROLE_ENTRIES as u64 + 1, Some(1)),
-            "the map is full"
-        );
+        assert_eq!(roles.len(), 64);
+        assert!(!roles.insert(65, Some(1)), "the map is full");
         assert!(
             roles.insert(1, Some(9)),
             "a role the map already holds may be replaced"
         );
-        assert_eq!(roles.len(), MAX_ROLE_ENTRIES);
+        assert_eq!(roles.len(), 64);
         // A role the runtime could not read reads as missing.
         let roles = RoleCounts::from_pairs([(5, None)]);
         assert_eq!(roles.get(5), None);

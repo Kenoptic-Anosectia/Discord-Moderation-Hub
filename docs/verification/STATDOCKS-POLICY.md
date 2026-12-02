@@ -10,8 +10,7 @@ the state. The runtime that renames the channels is a later card; this module on
   applied, the dock's own interval has elapsed and the global hourly budget allows it. Exactly
   at the interval is allowed, one second earlier is not. The docks that want a rename are served
   in the order they have waited: a dock that was never renamed has waited longest and goes
-  first, then the oldest rename, ties by channel id. A dock that does not get its turn waits
-  for the next run; it is never dropped.
+  first, then the oldest rename, ties by channel id. A dock that waits is never dropped.
 - The interval has a FLOOR of 600 s (10 min). A configured value below the floor is raised to it
   and the correction is reported as `SD_INTERVAL_RAISED_TO_FLOOR`; a value above 86400 is
   refused. The floor wins even for a hand-built settings value.
@@ -47,24 +46,25 @@ Entries are separated by `|`; a template may hold a colon but no `|`. One malfor
 refuses the WHOLE key (`malformed`), a second entry for a channel that is already named is
 refused (`duplicate`), more than ten docks are refused (`too_many`).
 ## KNOWN LIMIT
-Discord's channel-rename rate limit is NOT verified against Discord's documentation. The card
-quotes about 2 renames per 10 minutes per channel; the floor of 600 s and the hourly budget
-come from that unverified figure, so both are settings and a wrong figure is a configuration
-change, not a code change. VR3 treats the same limit as data (2 per 600 s) in the same
-unverified way. The budget counts the renames the state recorded: a runtime that renames a
-channel without telling the policy loses that rename from the count.
+Discord's channel-rename rate limit is NOT verified against Discord's documentation: the card
+quotes about 2 renames per 10 minutes per channel, and the floor of 600 s and the hourly
+budget come from that unverified figure, so both are settings: a wrong figure is a
+configuration change, not a code change. VR3 treats the same limit as data (2 per 600 s) in
+the same unverified way. The budget counts the renames the state recorded.
 ## TESTED
-37 unit tests in `policy.rs`: RED `3e1955b` (27 of 31 failed) -> GREEN this commit. Covered:
-the settings and grammar tables, the render table with the compact boundaries (9999/10000 and
-999999/1000000), the countdown boundaries and the clamp, the name sanitising, the spacing
-(exactly at the interval allowed, one second earlier refused), the hourly budget (window end,
-budget spent, nothing dropped), the failure backoff and its cap, shadow and off, the duplicate
-channel, the padded number, the template length, the bounded state and role map, the privacy
-sentinels, the `i64` extremes and a seeded sweep of 20000 random fact streams and clocks.
+38 unit tests in `policy.rs`: RED `3e1955b` (27 of 31 failed) -> GREEN. Covered: the settings
+and grammar tables, the render table with the compact boundaries (9999/10000 and 999999/1000000),
+the countdown boundaries and the clamp, the name sanitising, the spacing (exactly at the interval
+allowed, one second earlier refused), the hourly budget (window end, budget spent, nothing
+dropped), the failure backoff and its cap, shadow and off, the duplicate channel, the padded
+number, the template length, the bounded state and role map, the privacy sentinels, the `i64`
+extremes and a seeded sweep of 20000 random fact streams and clocks.
+MUTATIONS: 62 targets (every constant, comparison and guard), 73 runs: 58 killed, 3 equivalent
+(the clear of the failure on success, the single-id check, the purity of the input state) and one
+that went with the dead check. 11 read the constant they checked and were fixed to literals.
 ## NOT DONE
 No runtime, no Discord registration, no commands, no persistence, no `.env` / `config.rs` /
 `features.rs` change. The `mod statdocks;` line in `src/main.rs` is the only change outside this
 module and nothing calls it. `#![allow(dead_code)]` in `src/statdocks/mod.rs` is temporary: the
 wiring card removes it. The runtime MUST call `record_applied` for every rename it made and
-`record_failed` for every failed rename, with the stamp of the attempt, or the spacing and the
-budget are not enforced.
+`record_failed` for every failed rename, or the spacing and the budget are not enforced.
