@@ -865,6 +865,48 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_stored_flags_keep_dnd_through_high_quality_press() {
+        let room = RoomView::new(
+            &RoomRow {
+                owner: 1,
+                channel: 10,
+                guild: 20,
+                locked: false,
+                user_limit: 0,
+                created_at: 0,
+            },
+            RoomFlags {
+                looking_for_more: true,
+                do_not_disturb: true,
+                ..RoomFlags::default()
+            },
+            96_000,
+        );
+        let projected = RoomFlags {
+            looking_for_more: false,
+            do_not_disturb: true,
+            ..RoomFlags::default()
+        };
+        assert_eq!(room.flags(), projected);
+        assert_eq!(
+            press(
+                &room,
+                StateButton::HighQuality,
+                1,
+                buttons(true, AgeAccess::Unknown, 64_000)
+            ),
+            Outcome::Updated {
+                flags: RoomFlags {
+                    high_quality: true,
+                    ..projected
+                },
+                cleared: None,
+                granted_bitrate: Some(64_000)
+            }
+        );
+    }
+
+    #[test]
     fn owner_age_and_bitrate_checks() {
         let mut room = room();
         for (age, code) in [
@@ -1048,6 +1090,35 @@ mod tests {
             request_join(&room, 10, 180, &mut pending, member()).code(),
             "requested"
         );
+    }
+
+    #[test]
+    fn review_expires_stale_requests_without_a_sweep() {
+        let room = ask_room();
+        for (now, approve, deny) in [
+            (129, "grant_connect", "denied"),
+            (130, "not_pending", "not_pending"),
+        ] {
+            let mut pending = Pending::new(&Settings::default());
+            assert_eq!(
+                request_join(&room, 10, 10, &mut pending, member()).code(),
+                "requested"
+            );
+            // Each decision starts with the same unswept request in its own queue.
+            let mut for_approval = pending.clone();
+            assert_eq!(
+                for_approval
+                    .approve(&room, 10, reviewer(1, now), member(), true)
+                    .code(),
+                approve,
+                "approve at {now}"
+            );
+            assert_eq!(
+                pending.deny(&room, 10, reviewer(1, now)).code(),
+                deny,
+                "deny at {now}"
+            );
+        }
     }
 
     #[test]
