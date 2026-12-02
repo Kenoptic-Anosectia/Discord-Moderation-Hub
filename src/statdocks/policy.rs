@@ -1,28 +1,61 @@
-//! Pure statdocks policy (RED stage: types and stubs, behavior not implemented yet).
+//! Pure statdocks policy: voice-channel-name counters.
+//!
+//! This module is the Discord-free decision core of the statdocks feature: it decides
+//! which voice channel names should change, what those names may look like and how
+//! often a rename may happen. The runtime that performs the renames is a later card;
+//! this module only plans.
+//!
+//! Everything here is a pure function of plain data. There is no serenity type, no
+//! I/O, no clock read and no randomness: the caller passes `now` (unix seconds) in the
+//! facts and every id is passed in with the facts and the settings.
+//!
+//! Privacy notes:
+//! * The policy reads no environment variable and no file. The configuration keys are
+//!   listed as constants for the wiring card to read.
+//! * `Debug` and `Display` never print a channel id, a role id, a count value, a
+//!   template or a name. They print stable codes, flags and item counts only.
+//! * An error names the configuration KEY that was refused and never echoes its value.
+//!
+//! The module-level `allow(dead_code)` in `super::mod` is removed by the wiring card.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::settings::Mode;
+use crate::settings::{parse_duration_secs, parse_id_list, parse_mode, Mode, SettingError};
 
 // ---------------------------------------------------------------------------
 // Configuration keys, defaults and bounds.
 // ---------------------------------------------------------------------------
 
 /// Environment key holding the operating mode of the statdocks feature.
+///
+/// Default: `off`. Read by the wiring card, not by this module.
 pub const KEY_MODE: &str = "STATDOCK_MODE";
 /// Environment key holding the number of seconds between two renames of one channel.
+///
+/// Default: [`DEFAULT_INTERVAL_SECS`]. Read by the wiring card, not by this module.
 pub const KEY_INTERVAL_SECS: &str = "STATDOCK_INTERVAL_SECS";
 /// Environment key holding the compact list of docks to keep up to date.
+///
+/// Default: empty (no dock). Read by the wiring card, not by this module.
 pub const KEY_DOCKS: &str = "STATDOCK_DOCKS";
 /// Environment key holding how a count is rendered into a channel name.
+///
+/// Default: `exact`. Read by the wiring card, not by this module.
 pub const KEY_ROUNDING: &str = "STATDOCK_ROUNDING";
 /// Environment key holding how many renames all docks together may make in one hour.
+///
+/// Default: [`DEFAULT_MAX_RENAMES_PER_HOUR`]. Read by the wiring card, not by this
+/// module.
 pub const KEY_MAX_RENAMES_PER_HOUR: &str = "STATDOCK_MAX_RENAMES_PER_HOUR";
 
 /// Default number of seconds between two renames of one channel (15 minutes).
 pub const DEFAULT_INTERVAL_SECS: u64 = 900;
 /// Smallest accepted interval, in seconds (10 minutes).
+///
+/// The floor is the Discord rename rate limit as this card understands it. The limit
+/// itself is NOT verified against Discord's documentation; see
+/// `docs/verification/STATDOCKS-POLICY.md`.
 pub const MIN_INTERVAL_SECS: u64 = 600;
 /// Largest accepted interval, in seconds (24 hours).
 pub const MAX_INTERVAL_SECS: u64 = 86_400;
@@ -39,6 +72,9 @@ pub const MAX_DOCKS: usize = 10;
 /// Largest number of characters a Discord channel name may have.
 pub const MAX_NAME_CHARS: usize = 100;
 /// Largest number of characters a template may have.
+///
+/// A template may be at most this long because the rendered number can be 20
+/// characters and a Discord channel name holds at most [`MAX_NAME_CHARS`].
 pub const MAX_TEMPLATE_CHARS: usize = 80;
 /// Largest number of role counts one set of facts may carry.
 pub const MAX_ROLE_ENTRIES: usize = 64;
@@ -145,6 +181,20 @@ impl fmt::Display for SettingsError {
 }
 
 impl std::error::Error for SettingsError {}
+
+/// Maps a helper error of `crate::settings` onto a refused value of this module.
+///
+/// The helper error names the key it refused; only the kind is carried over, so the
+/// value never reaches the log.
+fn map_setting_error(key: &'static str, err: SettingError) -> SettingsError {
+    let kind = match err {
+        SettingError::OutOfRange(_) => SettingsErrorKind::OutOfRange,
+        SettingError::Unset(_) | SettingError::InvalidValue(_) | SettingError::ParseError(_) => {
+            SettingsErrorKind::Invalid
+        }
+    };
+    SettingsError::new(key, kind)
+}
 
 /// A value the parser corrected instead of refusing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,17 +333,57 @@ impl StatdockSettings {
     /// Reads and validates every key through `lookup`.
     ///
     /// A key that is unset or blank takes its default. The first refused value is
-    /// returned as an error that names the KEY only.
+    /// returned as an error that names the KEY only. An unknown mode reads as
+    /// `off`.
     ///
     /// The interval is the one value the parser does not refuse: a value below
     /// [`MIN_INTERVAL_SECS`] is raised to the floor and the correction is reported in
     /// [`StatdockSettings::clamp`], because the floor is a rate limit and not a taste.
+    /// A value above [`MAX_INTERVAL_SECS`] is refused.
     pub fn from_lookup<F>(lookup: F) -> Result<Self, SettingsError>
     where
         F: Fn(&str) -> Option<String>,
     {
-        let _ = lookup;
-        Ok(Self::default())
+        let get = |key: &str| lookup(key).filter(|v| !v.trim().is_empty());
+        let mut s = Self::default();
+        if let Some(raw) = get(KEY_MODE) {
+            s.mode = match parse_mode(KEY_MODE, Some(raw.trim())) {
+                Ok(mode) => mode,
+                Err(_) => Mode::Off,
+            };
+        }
+        if let Some(raw) = get(KEY_INTERVAL_SECS) {
+            let secs =
+                parse_duration_secs(KEY_INTERVAL_SECS, Some(raw.trim()), 0, MAX_INTERVAL_SECS)
+                    .map_err(|err| map_setting_error(KEY_INTERVAL_SECS, err))?;
+            if secs < MIN_INTERVAL_SECS {
+                s.interval_secs = MIN_INTERVAL_SECS;
+                s.clamp = Some(ClampCode::IntervalRaisedToFloor);
+            } else {
+                s.interval_secs = secs;
+            }
+        }
+        if let Some(raw) = get(KEY_DOCKS) {
+            s.docks = parse_docks(&raw)?;
+        }
+        if let Some(raw) = get(KEY_ROUNDING) {
+            s.rounding = match raw.trim().to_ascii_lowercase().as_str() {
+                "exact" => Rounding::Exact,
+                "compact" => Rounding::Compact,
+                _ => return Err(SettingsError::new(KEY_ROUNDING, SettingsErrorKind::Invalid)),
+            };
+        }
+        if let Some(raw) = get(KEY_MAX_RENAMES_PER_HOUR) {
+            let budget = parse_duration_secs(
+                KEY_MAX_RENAMES_PER_HOUR,
+                Some(raw.trim()),
+                MIN_MAX_RENAMES_PER_HOUR,
+                MAX_MAX_RENAMES_PER_HOUR,
+            )
+            .map_err(|err| map_setting_error(KEY_MAX_RENAMES_PER_HOUR, err))?;
+            s.max_renames_per_hour = budget;
+        }
+        Ok(s)
     }
 
     /// The stable code of the correction the parser made, if it made one.
@@ -304,6 +394,14 @@ impl StatdockSettings {
     /// True when the feature does nothing at all.
     pub fn is_off(&self) -> bool {
         self.mode == Mode::Off
+    }
+
+    /// The interval the planner uses: the configured one, never below the floor.
+    ///
+    /// The floor wins even for a configuration that was built by hand, so no caller
+    /// can make a dock rename more often than the rate limit allows.
+    pub fn effective_interval_secs(&self) -> u64 {
+        self.interval_secs.max(MIN_INTERVAL_SECS)
     }
 }
 
@@ -341,36 +439,109 @@ fn mode_code(mode: Mode) -> &'static str {
 /// KIND           = 'members' | 'humans' | 'bots' | 'boosts' | 'channels'
 ///                | 'role:' ROLE_ID ':' TEMPLATE
 ///                | 'countdown:' UNIX_TS ':' TEMPLATE
-/// CHANNEL_ID     = one or more ASCII digits, not zero
-/// ROLE_ID        = one or more ASCII digits, not zero
-/// UNIX_TS        = one or more ASCII digits
+/// CHANNEL_ID     = plain ASCII digits, no leading zero, not zero
+/// ROLE_ID        = plain ASCII digits, no leading zero, not zero
+/// UNIX_TS        = plain ASCII digits, no leading zero
 /// TEMPLATE       = the channel name text with exactly one '{n}' placeholder
 /// ```
 ///
-/// One malformed entry refuses the whole key: a half-configured dock is a mistake, not
-/// a dock to run without. The template may not hold a `|`: the pipe separates the
-/// entries.
+/// The kind is read first and the template is everything behind it, so a template may
+/// hold a colon. One malformed entry refuses the whole key: a half-configured dock is
+/// a mistake, not a dock to run without. The template may not hold a `|`: the pipe
+/// separates the entries.
 fn parse_docks(raw: &str) -> Result<Vec<Dock>, SettingsError> {
-    let _ = raw;
-    Ok(Vec::new())
+    let mut docks: Vec<Dock> = Vec::new();
+    for entry in raw.split('|') {
+        if docks.len() >= MAX_DOCKS {
+            return Err(SettingsError::new(KEY_DOCKS, SettingsErrorKind::TooMany));
+        }
+        let (channel_text, rest) = entry
+            .split_once('=')
+            .ok_or_else(|| SettingsError::new(KEY_DOCKS, SettingsErrorKind::Malformed))?;
+        let channel = parse_single_id(channel_text)
+            .ok_or_else(|| SettingsError::new(KEY_DOCKS, SettingsErrorKind::Malformed))?;
+        let (kind, template) = parse_kind_and_template(rest)
+            .ok_or_else(|| SettingsError::new(KEY_DOCKS, SettingsErrorKind::Malformed))?;
+        if validate_template(&template).is_none() {
+            return Err(SettingsError::new(KEY_DOCKS, SettingsErrorKind::Malformed));
+        }
+        if docks.iter().any(|dock| dock.channel == channel) {
+            return Err(SettingsError::new(KEY_DOCKS, SettingsErrorKind::Duplicate));
+        }
+        docks.push(Dock {
+            channel,
+            kind,
+            template,
+        });
+    }
+    Ok(docks)
 }
 
 /// Parses one id that must be a plain, non-zero decimal number.
+///
+/// The id list helper of `crate::settings` does the parsing; the digit check keeps a
+/// list such as `1,1` out of a field that holds exactly one id, and the canonical
+/// check refuses a padded id such as `007`: an id is written the way it is stored.
 fn parse_single_id(raw: &str) -> Option<u64> {
-    let _ = raw;
-    None
+    let trimmed = raw.trim();
+    if !is_canonical_digits(trimmed) {
+        return None;
+    }
+    let ids = parse_id_list(KEY_DOCKS, Some(trimmed)).ok()?;
+    if ids.len() != 1 {
+        return None;
+    }
+    Some(ids[0])
+}
+
+/// True for a decimal number written without padding.
+///
+/// Plain ASCII digits that do not start with a zero, unless the number is exactly
+/// `0`. A padded number (`007`) names the same id as the plain one, and a grammar
+/// that accepts both spellings has two names for one thing.
+fn is_canonical_digits(text: &str) -> bool {
+    if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    text == "0" || !text.starts_with('0')
 }
 
 /// Splits the `KIND:TEMPLATE` part of one entry.
 fn parse_kind_and_template(rest: &str) -> Option<(DockKind, String)> {
-    let _ = rest;
-    None
+    let (head, tail) = rest.split_once(':')?;
+    let (kind, template) = match head {
+        "members" => (DockKind::Members, tail.to_string()),
+        "humans" => (DockKind::Humans, tail.to_string()),
+        "bots" => (DockKind::Bots, tail.to_string()),
+        "boosts" => (DockKind::Boosts, tail.to_string()),
+        "channels" => (DockKind::Channels, tail.to_string()),
+        "role" => {
+            let (id_text, template) = tail.split_once(':')?;
+            (
+                DockKind::Role(parse_single_id(id_text)?),
+                template.to_string(),
+            )
+        }
+        "countdown" => {
+            let (ts_text, template) = tail.split_once(':')?;
+            (
+                DockKind::Countdown(parse_timestamp(ts_text)?),
+                template.to_string(),
+            )
+        }
+        _ => return None,
+    };
+    Some((kind, template))
 }
 
 /// Parses a countdown target: plain decimal digits that fit in an `i64`.
 fn parse_timestamp(raw: &str) -> Option<i64> {
-    let _ = raw;
-    None
+    let trimmed = raw.trim();
+    if !is_canonical_digits(trimmed) {
+        return None;
+    }
+    let secs = parse_duration_secs(KEY_DOCKS, Some(trimmed), 0, i64::MAX.unsigned_abs()).ok()?;
+    i64::try_from(secs).ok()
 }
 
 /// Checks that a template holds exactly one `{n}` and nothing Discord would refuse.
@@ -379,8 +550,22 @@ fn parse_timestamp(raw: &str) -> Option<i64> {
 /// that carries a control character or a zero-width character would put an invisible
 /// character into a channel name.
 fn validate_template(template: &str) -> Option<()> {
-    let _ = template;
-    None
+    if template.is_empty() || template.chars().count() > MAX_TEMPLATE_CHARS {
+        return None;
+    }
+    if template.matches("{n}").count() != 1 {
+        return None;
+    }
+    if template.chars().filter(|c| *c == '{').count() != 1 {
+        return None;
+    }
+    if template.chars().filter(|c| *c == '}').count() != 1 {
+        return None;
+    }
+    if template.chars().any(is_forbidden_char) {
+        return None;
+    }
+    Some(())
 }
 
 // ---------------------------------------------------------------------------
@@ -390,7 +575,8 @@ fn validate_template(template: &str) -> Option<()> {
 /// The role counts one set of facts carries.
 ///
 /// The map is bounded: it holds at most [`MAX_ROLE_ENTRIES`] roles, so a guild with
-/// many roles cannot make the policy's memory grow without limit.
+/// many roles cannot make the policy's memory grow without limit. A role the runtime
+/// could not read is held as `None` and reads as missing.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct RoleCounts {
     entries: BTreeMap<u64, Option<u64>>,
@@ -541,7 +727,9 @@ struct Rename {
 /// The memory the feature keeps between runs.
 ///
 /// It is bounded: at most [`MAX_TRACKED_DOCKS`] channels are tracked and at most
-/// [`MAX_RENAME_HISTORY`] renames are remembered.
+/// [`MAX_RENAME_HISTORY`] renames are remembered. The rename history is only capped
+/// by count, never by age: dropping an old record would hand out budget that was
+/// already spent.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct State {
     docks: BTreeMap<u64, DockState>,
@@ -577,12 +765,17 @@ impl State {
             .count()
     }
 
-    /// Drops the renames that fell out of the budget window and caps the history.
-    fn prune(&mut self, now: i64) {
-        let _ = now;
+    /// Keeps the rename history inside its bound, dropping the oldest records.
+    fn cap_renames(&mut self) {
+        while self.renames.len() > MAX_RENAME_HISTORY {
+            self.renames.remove(0);
+        }
     }
 
     /// Caps the number of tracked channels.
+    ///
+    /// The channel that was renamed longest ago goes first, and a channel with a
+    /// pending failure is kept while another one can be dropped.
     fn cap_docks(&mut self) {
         while self.docks.len() > MAX_TRACKED_DOCKS {
             let victim = self
@@ -649,10 +842,60 @@ impl fmt::Debug for Update {
 /// the interval of the dock has elapsed and the global hourly rename budget allows it.
 /// Docks that do not get their turn wait for the next run; they are never dropped.
 ///
+/// The docks that want a rename are served oldest first: the one that has gone
+/// longest without a rename goes first, so a busy dock cannot starve a quiet one.
+///
 /// In shadow mode the same updates are planned and marked as shadow.
 pub fn plan(state: &State, facts: &Facts, settings: &StatdockSettings) -> (State, Vec<Update>) {
-    let _ = (facts, settings);
-    (state.clone(), Vec::new())
+    let next = state.clone();
+    if settings.is_off() {
+        return (next, Vec::new());
+    }
+    let interval = i64::try_from(settings.effective_interval_secs()).unwrap_or(i64::MAX);
+    let backoff = backoff_secs(interval);
+    let mut wanted: Vec<(i64, u64, String)> = Vec::new();
+    for dock in &settings.docks {
+        let Some(text) = value_text(dock, facts, settings.rounding) else {
+            continue;
+        };
+        let Some(name) = sanitize_name(&dock.template.replace("{n}", &text)) else {
+            continue;
+        };
+        let tracked = next.dock(dock.channel);
+        let unchanged = tracked
+            .and_then(|d| d.last_name())
+            .map(|last| last == name)
+            .unwrap_or(false);
+        if unchanged {
+            continue;
+        }
+        let last_at = tracked.and_then(|d| d.last_at());
+        if let Some(at) = last_at {
+            if facts.now.saturating_sub(at) < interval {
+                continue;
+            }
+        }
+        let failed_at = tracked.and_then(|d| d.last_failure());
+        if let Some(at) = failed_at {
+            if facts.now.saturating_sub(at) < backoff {
+                continue;
+            }
+        }
+        wanted.push((last_at.unwrap_or(i64::MIN), dock.channel, name));
+    }
+    wanted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let used = next.renames_in_window(facts.now) as u64;
+    let room = settings.max_renames_per_hour.saturating_sub(used);
+    let shadow = settings.mode == Mode::Shadow;
+    let mut updates = Vec::new();
+    for (_, channel, name) in wanted.into_iter().take(room as usize) {
+        updates.push(Update {
+            channel,
+            new_name: name,
+            shadow,
+        });
+    }
+    (next, updates)
 }
 
 /// Records a rename the runtime made.
@@ -660,8 +903,15 @@ pub fn plan(state: &State, facts: &Facts, settings: &StatdockSettings) -> (State
 /// The name becomes the name the channel is known to carry, so the next plan does not
 /// plan the same rename again, and the rename counts against the hourly budget.
 pub fn record_applied(state: &State, channel: u64, name: &str, at: i64) -> State {
-    let _ = (channel, name, at);
-    state.clone()
+    let mut next = state.clone();
+    let entry = next.docks.entry(channel).or_default();
+    entry.last_name = Some(name.chars().take(MAX_NAME_CHARS).collect());
+    entry.last_at = Some(at);
+    entry.last_failure = None;
+    next.renames.push(Rename { channel, at });
+    next.cap_renames();
+    next.cap_docks();
+    next
 }
 
 /// Records that a rename of one channel failed.
@@ -670,42 +920,74 @@ pub fn record_applied(state: &State, channel: u64, name: &str, at: i64) -> State
 /// interval before it is tried again, capped at a day, so a failing channel cannot
 /// spin.
 pub fn record_failed(state: &State, channel: u64, at: i64) -> State {
-    let _ = (channel, at);
-    state.clone()
+    let mut next = state.clone();
+    let entry = next.docks.entry(channel).or_default();
+    entry.last_failure = Some(at);
+    next.cap_docks();
+    next
 }
 
 /// The backoff after a failed rename: twice the interval, capped at a day.
-fn backoff_secs(interval_secs: u64) -> i64 {
-    let _ = interval_secs;
-    0
+fn backoff_secs(interval_secs: i64) -> i64 {
+    let doubled =
+        interval_secs.saturating_mul(i64::try_from(BACKOFF_MULTIPLIER).unwrap_or(i64::MAX));
+    doubled.min(MAX_BACKOFF_SECS)
 }
 
 /// The text one dock writes into its channel name, if the count is known.
 fn value_text(dock: &Dock, facts: &Facts, rounding: Rounding) -> Option<String> {
-    let _ = (dock, facts, rounding);
-    None
+    let count = match dock.kind {
+        DockKind::Members => facts.member_total?,
+        DockKind::Humans => facts.human_total?,
+        DockKind::Bots => facts.bot_total?,
+        DockKind::Role(role) => facts.role_count(role)?,
+        DockKind::Boosts => facts.boost_count?,
+        DockKind::Channels => facts.channel_count?,
+        DockKind::Countdown(target) => return Some(countdown_text(target, facts.now)),
+    };
+    Some(format_count(count, rounding))
 }
 
 /// Writes a count into the short or the plain form.
 fn format_count(value: u64, rounding: Rounding) -> String {
-    let _ = (value, rounding);
-    String::new()
+    match rounding {
+        Rounding::Exact => value.to_string(),
+        Rounding::Compact => compact_text(value),
+    }
 }
 
 /// The short form of a count: `12345` becomes `12.3k`.
 ///
 /// The fraction is truncated, never rounded, so the short form never claims more than
-/// the count holds.
+/// the count holds. Below [`COMPACT_THRESHOLD`] the plain digits are kept.
 fn compact_text(value: u64) -> String {
-    let _ = value;
-    String::new()
+    if value < COMPACT_THRESHOLD {
+        return value.to_string();
+    }
+    if value < COMPACT_MILLION {
+        let whole = value / 1_000;
+        let frac = (value % 1_000) / 100;
+        return format!("{whole}.{frac}k");
+    }
+    let whole = value / COMPACT_MILLION;
+    let frac = (value % COMPACT_MILLION) / 100_000;
+    format!("{whole}.{frac}m")
 }
 
 /// The text a countdown dock writes: the time left, `0` at the target and a fixed
 /// word after it.
 fn countdown_text(target: i64, now: i64) -> String {
-    let _ = (target, now);
-    String::new()
+    let remaining = target.saturating_sub(now);
+    if remaining < 0 {
+        return COUNTDOWN_ENDED.to_string();
+    }
+    if remaining == 0 {
+        return "0".to_string();
+    }
+    let days = (remaining / SECONDS_PER_DAY).min(MAX_COUNTDOWN_DAYS);
+    let hours = (remaining % SECONDS_PER_DAY) / SECONDS_PER_HOUR;
+    let minutes = (remaining % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;
+    format!("{days}d {hours}h {minutes}m")
 }
 
 /// Cleans a rendered channel name.
@@ -715,8 +997,17 @@ fn countdown_text(target: i64, now: i64) -> String {
 /// and cut at the character limit. A name that is empty after that is refused: the
 /// dock is skipped rather than given a name Discord would reject.
 pub fn sanitize_name(raw: &str) -> Option<String> {
-    let _ = raw;
-    None
+    let cleaned: String = raw.chars().filter(|c| !is_forbidden_char(*c)).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cut: String = trimmed.chars().take(MAX_NAME_CHARS).collect();
+    let cut = cut.trim_end();
+    if cut.is_empty() {
+        return None;
+    }
+    Some(cut.to_string())
 }
 
 /// True for a control character or a zero-width character.
@@ -724,14 +1015,15 @@ pub fn sanitize_name(raw: &str) -> Option<String> {
 /// Neither may sit in a channel name: a control character breaks the name and a
 /// zero-width character hides part of it.
 fn is_forbidden_char(c: char) -> bool {
-    let _ = c;
-    false
+    c.is_control() || is_zero_width(c)
 }
 
 /// True for the characters that draw nothing.
 fn is_zero_width(c: char) -> bool {
-    let _ = c;
-    false
+    matches!(
+        c,
+        '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}'
+    )
 }
 
 #[cfg(test)]
@@ -936,6 +1228,32 @@ mod tests {
     }
 
     #[test]
+    fn a_number_must_be_written_without_padding() {
+        for raw in [
+            "007=members:M {n}",
+            "111=role:0444:R {n}",
+            "111=countdown:0180000000:E {n}",
+        ] {
+            let e = settings(&[(KEY_DOCKS, raw)]).expect_err("padded number");
+            assert_eq!(e.key(), KEY_DOCKS, "raw {raw:?}");
+            assert_eq!(e.kind(), SettingsErrorKind::Malformed, "raw {raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_template_of_the_maximum_length_is_accepted_and_one_more_is_refused() {
+        let at_limit = format!("{} {{n}}", "x".repeat(MAX_TEMPLATE_CHARS - 4));
+        assert_eq!(at_limit.chars().count(), MAX_TEMPLATE_CHARS);
+        let s = live(&[(KEY_DOCKS, &format!("111=members:{at_limit}"))]);
+        assert_eq!(s.docks.len(), 1);
+        let over = format!("{} {{n}}", "x".repeat(MAX_TEMPLATE_CHARS - 3));
+        assert_eq!(over.chars().count(), MAX_TEMPLATE_CHARS + 1);
+        let e = settings(&[(KEY_DOCKS, &format!("111=members:{over}"))]).expect_err("too long");
+        assert_eq!(e.key(), KEY_DOCKS);
+        assert_eq!(e.kind(), SettingsErrorKind::Malformed);
+    }
+
+    #[test]
     fn more_than_ten_docks_refuse_the_key() {
         let ten: Vec<String> = (1..=10).map(|i| format!("{i}00=members:M {{n}}")).collect();
         let joined = ten.join("|");
@@ -980,7 +1298,7 @@ mod tests {
     fn every_kind_renders_its_own_count() {
         let s = live(&[(
             KEY_DOCKS,
-            "111=members:M {n}|222=humans:H {n}|333=bots:B {n}|444=role:555:R {n}\
+            "111=members:M {n}|222=humans:H {n}|333=bots:B {n}|444=role:444:R {n}\
              |666=boosts:Bo {n}|777=channels:C {n}",
         )]);
         let (state, updates) = plan(&State::new(), &facts_at(NOW), &s);
@@ -1028,15 +1346,17 @@ mod tests {
 
     #[test]
     fn a_countdown_renders_days_hours_and_minutes_then_zero_then_ended() {
-        let s = live(&[(KEY_DOCKS, "111=countdown:1800000000:{n}")]);
+        // The target lies in the future, so the countdown counts down to it.
+        let target = NOW + 100_000;
+        let s = live(&[(KEY_DOCKS, &format!("111=countdown:{target}:{{n}}"))]);
         let table = [
-            (NOW + 3_661i64, "0d 1h 1m"),
-            (NOW + 86_400, "1d 0h 0m"),
-            (NOW + 90_061, "1d 1h 1m"),
-            (NOW + 86_400 + 3_600, "1d 1h 0m"),
-            (NOW, "0"),
-            (NOW - 1, "ended"),
-            (NOW - 86_400, "ended"),
+            (target - 3_661i64, "0d 1h 1m"),
+            (target - 86_400, "1d 0h 0m"),
+            (target - 90_061, "1d 1h 1m"),
+            (target - 86_400 - 3_600, "1d 1h 0m"),
+            (target, "0"),
+            (target + 1, "ended"),
+            (target + 86_400, "ended"),
         ];
         for (now, want) in table {
             let f = facts_at(now);
@@ -1095,6 +1415,14 @@ mod tests {
         assert!(updates.is_empty());
     }
 
+    #[test]
+    fn empty_facts_plan_nothing() {
+        let s = live(&[(KEY_DOCKS, "111=members:M {n}|222=humans:H {n}")]);
+        let (state, updates) = plan(&State::new(), &Facts::default(), &s);
+        assert!(updates.is_empty(), "no fact means no dock");
+        assert_eq!(state.tracked_docks(), 0);
+    }
+
     // ------------------------------------------------------------------
     // Spacing, budget and ordering.
     // ------------------------------------------------------------------
@@ -1138,7 +1466,7 @@ mod tests {
     }
 
     #[test]
-    fn the_oldest_dock_is_served_first_when_the_budget_is_short() {
+    fn the_docks_are_served_in_the_documented_order() {
         let s = live(&[(
             KEY_DOCKS,
             "111=members:A {n}|222=members:B {n}|333=members:C {n}",
@@ -1170,17 +1498,33 @@ mod tests {
         for u in &updates {
             state = record_applied(&state, u.channel, &u.new_name, NOW);
         }
+        let mut f = facts_at(NOW + 60);
+        f.member_total = Some(3);
         let (_, updates) = plan(&state, &f, &s);
         assert!(
             updates.is_empty(),
             "the hourly budget must hold the rest back"
         );
-        // The third dock was not dropped: an hour later it is served.
+        // The interval has elapsed for the two renamed docks, but the budget of the
+        // hour is still spent: the third dock waits for the budget too.
+        let mut f = facts_at(NOW + 900);
+        f.member_total = Some(3);
+        let (_, updates) = plan(&state, &f, &s);
+        assert!(
+            updates.is_empty(),
+            "the hourly budget must hold the rest back once the interval elapsed"
+        );
+        // One second before the window ends the budget is still spent.
+        let mut f = facts_at(NOW + RENAME_WINDOW_SECS - 1);
+        f.member_total = Some(3);
+        let (_, updates) = plan(&state, &f, &s);
+        assert!(updates.is_empty(), "the budget window lasts a full hour");
+        // The third dock was not dropped: an hour later it is served, oldest first.
         let mut f = facts_at(NOW + RENAME_WINDOW_SECS);
         f.member_total = Some(3);
         let (_, updates) = plan(&state, &f, &s);
-        assert_eq!(channels(&updates), vec![333]);
-        assert_eq!(names(&updates), vec!["C 3"]);
+        assert_eq!(channels(&updates), vec![333, 111]);
+        assert_eq!(names(&updates), vec!["C 3", "A 3"]);
     }
 
     #[test]
@@ -1208,6 +1552,21 @@ mod tests {
         f.member_total = Some(2);
         let (_, updates) = plan(&failed, &f, &s);
         assert_eq!(channels(&updates), vec![222]);
+    }
+
+    #[test]
+    fn the_backoff_after_a_failure_is_capped_at_a_day() {
+        let mut s = live(&[(KEY_DOCKS, "111=members:M {n}")]);
+        s.interval_secs = MAX_INTERVAL_SECS;
+        let failed = record_failed(&State::new(), 111, NOW);
+        let mut f = facts_at(NOW + MAX_BACKOFF_SECS - 1);
+        f.member_total = Some(5);
+        let (_, updates) = plan(&failed, &f, &s);
+        assert!(updates.is_empty(), "the capped backoff must hold");
+        let mut f = facts_at(NOW + MAX_BACKOFF_SECS);
+        f.member_total = Some(5);
+        let (_, updates) = plan(&failed, &f, &s);
+        assert_eq!(names(&updates), vec!["M 5"]);
     }
 
     #[test]
@@ -1243,6 +1602,53 @@ mod tests {
         let before = state.clone();
         let _ = plan(&state, &facts_at(NOW + 5_000), &s);
         assert_eq!(state, before);
+    }
+
+    // ------------------------------------------------------------------
+    // Bounded memory.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn the_state_stays_bounded() {
+        let mut state = State::new();
+        for channel in 1..=200u64 {
+            state = record_applied(&state, channel, "M 1", NOW);
+        }
+        assert!(state.tracked_docks() <= MAX_TRACKED_DOCKS);
+        assert!(state.rename_count() <= MAX_RENAME_HISTORY);
+        // The name the state keeps is cut at the channel-name limit.
+        let long = "z".repeat(500);
+        let state = record_applied(&State::new(), 7, &long, NOW);
+        let kept = state.dock(7).and_then(|d| d.last_name()).unwrap_or("");
+        assert_eq!(kept.chars().count(), MAX_NAME_CHARS);
+        // Many renames of one channel do not grow the history without limit.
+        let mut state = State::new();
+        for step in 0..1_000 {
+            state = record_applied(&state, 7, "M 1", NOW + step);
+        }
+        assert!(state.rename_count() <= MAX_RENAME_HISTORY);
+    }
+
+    #[test]
+    fn the_role_map_is_bounded() {
+        let mut roles = RoleCounts::new();
+        for role in 1..=MAX_ROLE_ENTRIES as u64 {
+            assert!(roles.insert(role, Some(role)), "role {role}");
+        }
+        assert_eq!(roles.len(), MAX_ROLE_ENTRIES);
+        assert!(
+            !roles.insert(MAX_ROLE_ENTRIES as u64 + 1, Some(1)),
+            "the map is full"
+        );
+        assert!(
+            roles.insert(1, Some(9)),
+            "a role the map already holds may be replaced"
+        );
+        assert_eq!(roles.len(), MAX_ROLE_ENTRIES);
+        // A role the runtime could not read reads as missing.
+        let roles = RoleCounts::from_pairs([(5, None)]);
+        assert_eq!(roles.get(5), None);
+        assert_eq!(roles.len(), 1);
     }
 
     // ------------------------------------------------------------------
@@ -1328,13 +1734,13 @@ mod tests {
         for _ in 0..ROUNDS {
             // The clock moves forward and sometimes steps back.
             now = now.saturating_add((rng.next() % 1_200) as i64);
-            if rng.next() % 13 == 0 {
+            if rng.next().is_multiple_of(13) {
                 now = now.saturating_sub((rng.next() % 400) as i64);
             }
 
             // Random facts; every count may be missing.
             let maybe = |r: u64| -> Option<u64> {
-                if r % 5 == 0 {
+                if r.is_multiple_of(5) {
                     None
                 } else {
                     Some(r % 5_000)
@@ -1349,7 +1755,7 @@ mod tests {
                 channel_count: Some(rng.next() % 50),
                 now,
             };
-            if rng.next() % 11 == 0 {
+            if rng.next().is_multiple_of(11) {
                 f.role_counts = RoleCounts::new();
             }
 
@@ -1383,11 +1789,13 @@ mod tests {
                 }
             }
 
-            // The hourly budget is never exceeded.
+            // The hourly budget is never exceeded: no hour holds more renames than
+            // the budget allows. The window ends at the rename and reaches back one
+            // hour; a rename recorded later with a larger stamp is not in it yet.
             let window = |t: i64| -> usize {
                 applied
                     .iter()
-                    .filter(|(_, at)| t.saturating_sub(*at) < RENAME_WINDOW_SECS)
+                    .filter(|(_, at)| *at <= t && t.saturating_sub(*at) < RENAME_WINDOW_SECS)
                     .count()
             };
             for (_, at) in &applied {
@@ -1399,7 +1807,7 @@ mod tests {
 
             // The runtime applies (or fails) each planned update.
             for u in &updates {
-                if rng.next() % 17 == 0 {
+                if rng.next().is_multiple_of(17) {
                     state = record_failed(&state, u.channel, now);
                 } else {
                     state = record_applied(&state, u.channel, &u.new_name, now);
