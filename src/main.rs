@@ -23,6 +23,7 @@ mod safeword;
 mod settings;
 mod starboard;
 mod stats;
+mod stats_history;
 mod storage;
 mod text_helpers;
 mod tickets;
