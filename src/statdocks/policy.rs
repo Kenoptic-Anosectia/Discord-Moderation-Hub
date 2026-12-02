@@ -437,8 +437,8 @@ fn mode_code(mode: Mode) -> &'static str {
 /// STATDOCK_DOCKS = ENTRY ('|' ENTRY)*
 /// ENTRY          = CHANNEL_ID '=' KIND ':' TEMPLATE
 /// KIND           = 'members' | 'humans' | 'bots' | 'boosts' | 'channels'
-///                | 'role:' ROLE_ID ':' TEMPLATE
-///                | 'countdown:' UNIX_TS ':' TEMPLATE
+///                | 'role:' ROLE_ID
+///                | 'countdown:' UNIX_TS
 /// CHANNEL_ID     = plain ASCII digits, no leading zero, not zero
 /// ROLE_ID        = plain ASCII digits, no leading zero, not zero
 /// UNIX_TS        = plain ASCII digits, no leading zero
