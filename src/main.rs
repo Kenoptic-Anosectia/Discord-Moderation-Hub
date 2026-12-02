@@ -25,6 +25,7 @@ mod settings;
 mod starboard;
 mod stats;
 mod storage;
+mod suggestions;
 mod text_helpers;
 mod ticket_retention;
 mod tickets;
