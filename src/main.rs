@@ -25,6 +25,7 @@ mod roles;
 mod safeword;
 mod settings;
 mod starboard;
+mod statdocks;
 mod stats;
 mod storage;
 mod suggestions;
