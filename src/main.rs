@@ -10,6 +10,7 @@ mod jobs;
 mod join_gate;
 mod levels;
 mod log_outbox;
+mod log_routing;
 mod moderation;
 mod preflight;
 mod preflight_wiring;
