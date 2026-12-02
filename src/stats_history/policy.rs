@@ -47,6 +47,57 @@ pub const SECONDS_PER_DAY: i64 = 86_400;
 pub const MAX_TOP: u32 = 25;
 /// A recorded day may be at most this many days past the caller `now`.
 pub const FUTURE_SLACK_DAYS: i64 = 1;
+/// Largest plausible step of `now`, in days. Exactly this is accepted; one more
+/// is a clock fault. Above max retention so a long downtime still ages out,
+/// and far below an `i64::MAX` spike.
+pub const MAX_CLOCK_JUMP_DAYS: i64 = 4_096;
+/// Backward observations, each beyond [`MAX_CLOCK_JUMP_DAYS`] and within that
+/// bound of each other, before that clock is adopted. A forward jump never
+/// adopts, so a repeated spike cannot become the anchor.
+pub const CLOCK_ADOPT_HITS: u8 = 3;
+/// Longest accepted opaque id, in bytes. One more is refused.
+pub const MAX_OPAQUE_ID_LEN: usize = 32;
+
+/// A `now` jump that was not applied. The raw timestamp is never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockFault {
+    /// `now` moved forward by more than [`MAX_CLOCK_JUMP_DAYS`].
+    FutureJump,
+    /// `now` moved backward by more than [`MAX_CLOCK_JUMP_DAYS`].
+    BackwardJump,
+}
+
+impl ClockFault {
+    /// Stable code: `clock_future_jump` or `clock_backward_jump`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::FutureJump => "clock_future_jump",
+            Self::BackwardJump => "clock_backward_jump",
+        }
+    }
+}
+
+/// Why an opaque id was not stored. The raw id is never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdFault {
+    /// Empty string.
+    Empty,
+    /// Longer than [`MAX_OPAQUE_ID_LEN`] bytes.
+    TooLong,
+    /// A byte outside ASCII alphanumeric or underscore.
+    Charset,
+}
+
+impl IdFault {
+    /// Stable code: `id_empty`, `id_too_long`, or `id_charset`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Empty => "id_empty",
+            Self::TooLong => "id_too_long",
+            Self::Charset => "id_charset",
+        }
+    }
+}
 
 /// Parsed `STATSHIST_*` settings. A refused value is replaced by the default and
 /// the key name is recorded. The raw value is never stored.
@@ -159,6 +210,10 @@ pub struct DailyPoint {
 pub struct History {
     points: BTreeMap<i64, DailyPoint>,
     max_day: Option<i64>,
+    last_now_day: Option<i64>,
+    pending_day: Option<i64>,
+    pending_hits: u8,
+    clock_fault: Option<ClockFault>,
     retention_days: u32,
     shadow: bool,
 }
@@ -182,9 +237,19 @@ impl History {
         Self {
             points: BTreeMap::new(),
             max_day: None,
+            last_now_day: None,
+            pending_day: None,
+            pending_hits: 0,
+            clock_fault: None,
             retention_days: settings.retention_days,
             shadow: false,
         }
+    }
+
+    /// Clock jump from the last accepted `now` that this state did not apply.
+    /// `None` after a successful record. The raw timestamp is not here.
+    pub fn clock_fault(&self) -> Option<ClockFault> {
+        self.clock_fault
     }
 
     /// Number of stored days. Never above the retention in force.
@@ -275,6 +340,10 @@ fn apply_day(
     History {
         points,
         max_day: Some(max_day),
+        last_now_day: state.last_now_day,
+        pending_day: state.pending_day,
+        pending_hits: state.pending_hits,
+        clock_fault: None,
         retention_days: settings.retention_days,
         shadow: state.shadow || settings.mode == Mode::Shadow,
     }
@@ -400,6 +469,7 @@ impl UsageKind {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Usage {
     entries: BTreeMap<UsageKey, UsageEntry>,
+    id_fault: Option<IdFault>,
     shadow: bool,
 }
 
@@ -435,8 +505,15 @@ impl Usage {
     pub fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
+            id_fault: None,
             shadow: false,
         }
+    }
+
+    /// Why the last id was refused. `None` after a successful record, and after
+    /// `off` (that path returns the previous state unchanged).
+    pub fn id_fault(&self) -> Option<IdFault> {
+        self.id_fault
     }
 
     /// Distinct ids currently tracked, across both kinds.
@@ -521,6 +598,7 @@ pub fn record_use(
     }
     Usage {
         entries,
+        id_fault: None,
         shadow: state.shadow || settings.mode == Mode::Shadow,
     }
 }
@@ -1339,8 +1417,11 @@ mod tests {
         assert_eq!(grown.count(UsageKind::Emoji, "i59"), 1);
 
         let raw = record_use(&Usage::new(), UsageKind::Emoji, "  ab  ", 0, &wide);
-        assert_eq!(raw.count(UsageKind::Emoji, "  ab  "), 1);
+        assert_eq!(raw.len(), 0);
+        assert_eq!(raw.id_fault().map(|fault| fault.code()), Some("id_charset"));
+        assert_eq!(raw.count(UsageKind::Emoji, "  ab  "), 0);
         assert_eq!(raw.count(UsageKind::Emoji, "ab"), 0);
+        assert!(!format!("{raw:?}").contains("ab"));
 
         let mut guarded = Usage::new();
         for i in 0..50 {
@@ -1503,12 +1584,21 @@ mod tests {
         assert_eq!(h.get(-106_751_991_167_301).unwrap().leaves, 1);
 
         let empty_id = record_use(&Usage::new(), UsageKind::Emoji, "", 0, &s);
-        assert_eq!(empty_id.count(UsageKind::Emoji, ""), 1);
-        assert_eq!(top(&empty_id, UsageKind::Emoji, 1)[0].id, "");
+        assert_eq!(empty_id.len(), 0);
+        assert_eq!(
+            empty_id.id_fault().map(|fault| fault.code()),
+            Some("id_empty")
+        );
+        assert_eq!(empty_id.count(UsageKind::Emoji, ""), 0);
+        assert!(top(&empty_id, UsageKind::Emoji, 1).is_empty());
         let long = "Q".repeat(10_000);
         let long_u = record_use(&Usage::new(), UsageKind::Sticker, &long, i64::MAX, &s);
-        assert_eq!(long_u.count(UsageKind::Sticker, &long), 1);
-        assert_eq!(long_u.len(), 1);
+        assert_eq!(long_u.len(), 0);
+        assert_eq!(
+            long_u.id_fault().map(|fault| fault.code()),
+            Some("id_too_long")
+        );
+        assert_eq!(long_u.count(UsageKind::Sticker, &long), 0);
         let shown = format!("{long_u:?}");
         assert!(!shown.contains("QQQQQQQQQQ"));
         assert!(shown.len() < 200);
@@ -1728,6 +1818,692 @@ mod tests {
                 let unused = record_use(&used, UsageKind::Emoji, "side", 1, &off);
                 assert_eq!(unused, used);
             }
+        }
+    }
+
+    #[test]
+    fn clock_recoverable_policy() {
+        let s = live("30", "500");
+
+        // Reviewer's exact sequence: a future spike must not delete day 0 or stick.
+        let h = record_join(&History::new(&s), 0, 0, &s);
+        assert_eq!(h.get(0).map(|p| p.joins), Some(1));
+        assert_eq!(h.newest_day(), Some(0));
+        let spiked = record_join(&h, i64::MAX, i64::MAX, &s);
+        assert_eq!(
+            spiked.get(0).map(|p| p.joins),
+            Some(1),
+            "spike must not delete day 0"
+        );
+        assert_eq!(
+            spiked.newest_day(),
+            Some(0),
+            "spike must not poison newest_day"
+        );
+        assert!(spiked.get(106_751_991_167_300).is_none());
+        assert_eq!(spiked.day_count(), 1);
+        assert_eq!(
+            spiked.clock_fault().map(|fault| fault.code()),
+            Some("clock_future_jump")
+        );
+        let shown = format!("{spiked:?}");
+        assert!(shown.contains("clock_future_jump"), "{shown}");
+        assert!(!shown.contains("106751991167300"), "{shown}");
+        assert!(!shown.contains("9223372036854775807"), "{shown}");
+        let after = record_join(&spiked, 0, 0, &s);
+        assert_eq!(after.get(0).map(|p| p.joins), Some(2));
+        assert_eq!(after.newest_day(), Some(0));
+        assert!(after.get(106_751_991_167_300).is_none());
+        assert_eq!(after.clock_fault(), None);
+        assert_eq!(after.day_count(), 1);
+
+        // A repeated future spike still must not adopt the bad clock.
+        let mut repeated = record_join(&History::new(&s), 0, 0, &s);
+        for _ in 0..3 {
+            repeated = record_join(&repeated, i64::MAX, i64::MAX, &s);
+            assert_eq!(
+                repeated.clock_fault().map(|fault| fault.code()),
+                Some("clock_future_jump")
+            );
+            assert_eq!(repeated.get(0).map(|p| p.joins), Some(1));
+            assert_eq!(repeated.newest_day(), Some(0));
+            assert!(repeated.get(106_751_991_167_300).is_none());
+        }
+        repeated = record_join(&repeated, 86_400, 86_400, &s);
+        assert_eq!(repeated.get(0).map(|p| p.joins), Some(1));
+        assert_eq!(repeated.get(1).map(|p| p.joins), Some(1));
+        assert_eq!(repeated.newest_day(), Some(1));
+        assert_eq!(repeated.clock_fault(), None);
+
+        // Spike, then normal events: prior history and the new events survive.
+        let mut h = History::new(&s);
+        h = record_join(&h, 0, 0, &s);
+        h = record_leave(&h, 86_400, 86_400, &s);
+        h = record_member_total(&h, 86_400, 86_400, 7, &s);
+        h = record_join(&h, i64::MAX, i64::MAX, &s);
+        assert_eq!(
+            h.clock_fault().map(|fault| fault.code()),
+            Some("clock_future_jump")
+        );
+        h = record_join(&h, 2 * 86_400, 2 * 86_400, &s);
+        h = record_leave(&h, 3 * 86_400, 3 * 86_400, &s);
+        assert_eq!(h.get(0).map(|p| p.joins), Some(1));
+        assert_eq!(h.get(1).map(|p| p.leaves), Some(1));
+        assert_eq!(h.get(1).map(|p| p.members_end), Some(Some(7)));
+        assert_eq!(h.get(2).map(|p| p.joins), Some(1));
+        assert_eq!(h.get(3).map(|p| p.leaves), Some(1));
+        assert_eq!(h.newest_day(), Some(3));
+        assert_eq!(h.day_count(), 4);
+        assert_eq!(h.clock_fault(), None);
+        assert!(h.get(106_751_991_167_300).is_none());
+
+        // Within-bound backward clock keeps newer points. An extreme one does not delete them.
+        let mut h = History::new(&s);
+        h = record_join(&h, 10 * 86_400, 10 * 86_400, &s);
+        h = record_join(&h, 20 * 86_400, 20 * 86_400, &s);
+        h = record_join(&h, 5 * 86_400, 5 * 86_400, &s);
+        assert_eq!(h.clock_fault(), None);
+        assert_eq!(h.get(5).map(|p| p.joins), Some(1));
+        assert_eq!(h.get(10).map(|p| p.joins), Some(1));
+        assert_eq!(h.get(20).map(|p| p.joins), Some(1));
+        assert_eq!(h.newest_day(), Some(20));
+        let back = record_join(&h, i64::MIN, i64::MIN, &s);
+        assert_eq!(
+            back.clock_fault().map(|fault| fault.code()),
+            Some("clock_backward_jump")
+        );
+        assert_eq!(back.get(5).map(|p| p.joins), Some(1));
+        assert_eq!(back.get(10).map(|p| p.joins), Some(1));
+        assert_eq!(back.get(20).map(|p| p.joins), Some(1));
+        assert_eq!(back.newest_day(), Some(20));
+        assert!(back.get(-106_751_991_167_301).is_none());
+        let shown = format!("{back:?}");
+        assert!(shown.contains("clock_backward_jump"), "{shown}");
+        assert!(!shown.contains("9223372036854775808"), "{shown}");
+        let again = record_join(&back, 21 * 86_400, 21 * 86_400, &s);
+        assert_eq!(again.clock_fault(), None);
+        assert_eq!(again.get(21).map(|p| p.joins), Some(1));
+        assert_eq!(again.get(20).map(|p| p.joins), Some(1));
+        assert_eq!(again.newest_day(), Some(21));
+
+        // Backward jump bound: 4096 accepted, 4097 refused. The anchor day survives both.
+        let anchor = 5_000_i64;
+        let base = record_join(&History::new(&s), anchor * 86_400, anchor * 86_400, &s);
+        let edge = anchor - 4_096;
+        let kept = record_join(&base, edge * 86_400, edge * 86_400, &s);
+        assert_eq!(kept.clock_fault(), None);
+        assert_eq!(kept.get(anchor).map(|p| p.joins), Some(1));
+        assert_eq!(kept.newest_day(), Some(anchor));
+        let over = anchor - 4_097;
+        let refused = record_join(&base, over * 86_400, over * 86_400, &s);
+        assert_eq!(
+            refused.clock_fault().map(|fault| fault.code()),
+            Some("clock_backward_jump")
+        );
+        assert_eq!(refused.get(anchor).map(|p| p.joins), Some(1));
+        assert_eq!(refused.newest_day(), Some(anchor));
+        assert!(refused.get(over).is_none());
+
+        // Forward jump bound: 4096 accepted and ages a 30-day window. 4097 refused.
+        let start = record_join(&History::new(&s), 0, 0, &s);
+        let forward = record_join(&start, 4_096 * 86_400, 4_096 * 86_400, &s);
+        assert_eq!(forward.clock_fault(), None);
+        assert!(forward.get(0).is_none());
+        assert_eq!(forward.get(4_096).map(|p| p.joins), Some(1));
+        assert_eq!(forward.newest_day(), Some(4_096));
+        assert_eq!(forward.day_count(), 1);
+        let too_far = record_join(&start, 4_097 * 86_400, 4_097 * 86_400, &s);
+        assert_eq!(
+            too_far.clock_fault().map(|fault| fault.code()),
+            Some("clock_future_jump")
+        );
+        assert_eq!(too_far.get(0).map(|p| p.joins), Some(1));
+        assert!(too_far.get(4_097).is_none());
+        assert_eq!(too_far.newest_day(), Some(0));
+
+        // Multi-month gap inside retention keeps both days.
+        let wide = live("365", "500");
+        let mut gap = record_join(&History::new(&wide), 0, 0, &wide);
+        gap = record_join(&gap, 120 * 86_400, 120 * 86_400, &wide);
+        assert_eq!(gap.clock_fault(), None);
+        assert_eq!(gap.get(0).map(|p| p.joins), Some(1));
+        assert_eq!(gap.get(120).map(|p| p.joins), Some(1));
+        assert_eq!(gap.newest_day(), Some(120));
+        assert_eq!(gap.day_count(), 2);
+
+        // Downtime longer than retention, still inside the jump bound, ages day 0 out.
+        let mut aged = record_join(&History::new(&s), 0, 0, &s);
+        aged = record_join(&aged, 90 * 86_400, 90 * 86_400, &s);
+        assert_eq!(aged.clock_fault(), None);
+        assert!(aged.get(0).is_none());
+        assert_eq!(aged.get(90).map(|p| p.joins), Some(1));
+        assert_eq!(aged.newest_day(), Some(90));
+        assert_eq!(aged.day_count(), 1);
+
+        // Longer than max retention (1095) and still inside 4096: ages out.
+        let max_ret = live("1095", "500");
+        let mut long = record_join(&History::new(&max_ret), 0, 0, &max_ret);
+        long = record_join(&long, 1_096 * 86_400, 1_096 * 86_400, &max_ret);
+        assert_eq!(long.clock_fault(), None);
+        assert!(long.get(0).is_none());
+        assert_eq!(long.get(1_096).map(|p| p.joins), Some(1));
+        assert_eq!(long.newest_day(), Some(1_096));
+
+        // Retention edge: days 0..=29 kept, day 30 prunes day 0 and keeps day 1.
+        let mut edge_h = History::new(&s);
+        for day in 0..=29 {
+            edge_h = record_join(&edge_h, day * 86_400, day * 86_400, &s);
+        }
+        assert_eq!(edge_h.day_count(), 30);
+        assert_eq!(edge_h.get(0).map(|p| p.joins), Some(1));
+        assert_eq!(edge_h.get(29).map(|p| p.joins), Some(1));
+        assert_eq!(edge_h.newest_day(), Some(29));
+        edge_h = record_join(&edge_h, 30 * 86_400, 30 * 86_400, &s);
+        assert_eq!(edge_h.day_count(), 30);
+        assert!(edge_h.get(0).is_none());
+        assert_eq!(edge_h.get(1).map(|p| p.joins), Some(1));
+        assert_eq!(edge_h.get(30).map(|p| p.joins), Some(1));
+        assert_eq!(edge_h.newest_day(), Some(30));
+
+        // A first-event spike must not wedge. Two far-backward calls keep it; the third adopts.
+        let far = 20_000_i64;
+        let mut poisoned = record_join(&History::new(&s), far * 86_400, far * 86_400, &s);
+        assert_eq!(poisoned.get(far).map(|p| p.joins), Some(1));
+        assert_eq!(poisoned.newest_day(), Some(far));
+        poisoned = record_join(&poisoned, 0, 0, &s);
+        assert_eq!(
+            poisoned.clock_fault().map(|fault| fault.code()),
+            Some("clock_backward_jump")
+        );
+        assert_eq!(poisoned.get(far).map(|p| p.joins), Some(1));
+        assert!(poisoned.get(0).is_none());
+        assert_eq!(poisoned.newest_day(), Some(far));
+        poisoned = record_join(&poisoned, 86_400, 86_400, &s);
+        assert_eq!(
+            poisoned.clock_fault().map(|fault| fault.code()),
+            Some("clock_backward_jump")
+        );
+        assert_eq!(poisoned.get(far).map(|p| p.joins), Some(1));
+        assert!(poisoned.get(1).is_none());
+        poisoned = record_join(&poisoned, 2 * 86_400, 2 * 86_400, &s);
+        assert_eq!(poisoned.clock_fault(), None);
+        assert!(poisoned.get(far).is_none());
+        assert_eq!(poisoned.get(2).map(|p| p.joins), Some(1));
+        assert_eq!(poisoned.newest_day(), Some(2));
+        assert_eq!(poisoned.day_count(), 1);
+    }
+
+    #[test]
+    fn opaque_id_bounds() {
+        let s = live("30", "50");
+        let off = parsed(&[("STATSHIST_MODE", "off"), ("STATSHIST_EMOJI_CAP", "50")]);
+        let shadow = parsed(&[("STATSHIST_MODE", "shadow"), ("STATSHIST_EMOJI_CAP", "50")]);
+
+        let max_id = "a".repeat(32);
+        let accepted = record_use(&Usage::new(), UsageKind::Emoji, &max_id, 7, &s);
+        assert_eq!(accepted.id_fault(), None);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted.count(UsageKind::Emoji, &max_id), 1);
+        assert_eq!(top(&accepted, UsageKind::Emoji, 1)[0].id, max_id);
+        assert_eq!(top(&accepted, UsageKind::Emoji, 1)[0].count, 1);
+        let shown = format!("{accepted:?}");
+        assert!(!shown.contains(&max_id), "{shown}");
+        let rank = format!("{:?}", top(&accepted, UsageKind::Emoji, 1)[0]);
+        assert!(!rank.contains(&max_id), "{rank}");
+
+        let over = "b".repeat(33);
+        let refused = record_use(&Usage::new(), UsageKind::Sticker, &over, 7, &s);
+        assert_eq!(refused.len(), 0);
+        assert_eq!(
+            refused.id_fault().map(|fault| fault.code()),
+            Some("id_too_long")
+        );
+        assert_eq!(refused.count(UsageKind::Sticker, &over), 0);
+        assert!(top(&refused, UsageKind::Sticker, 1).is_empty());
+
+        let empty = record_use(&Usage::new(), UsageKind::Emoji, "", 0, &s);
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.id_fault().map(|fault| fault.code()), Some("id_empty"));
+        assert_eq!(empty.count(UsageKind::Emoji, ""), 0);
+        assert!(!empty.is_shadow());
+
+        let non_ascii = record_use(&Usage::new(), UsageKind::Emoji, "caf\u{00e9}", 0, &s);
+        assert_eq!(non_ascii.len(), 0);
+        assert_eq!(
+            non_ascii.id_fault().map(|fault| fault.code()),
+            Some("id_charset")
+        );
+        assert_eq!(non_ascii.count(UsageKind::Emoji, "caf\u{00e9}"), 0);
+        assert!(!format!("{non_ascii:?}").contains("caf"));
+
+        let hyphen = record_use(&Usage::new(), UsageKind::Emoji, "ab-cd", 0, &s);
+        assert_eq!(
+            hyphen.id_fault().map(|fault| fault.code()),
+            Some("id_charset")
+        );
+        assert_eq!(hyphen.len(), 0);
+        assert_eq!(hyphen.count(UsageKind::Emoji, "ab"), 0);
+
+        let mb = "Z".repeat(1_000_000);
+        let huge = record_use(&Usage::new(), UsageKind::Sticker, &mb, i64::MAX, &s);
+        assert_eq!(huge.len(), 0);
+        assert_eq!(
+            huge.id_fault().map(|fault| fault.code()),
+            Some("id_too_long")
+        );
+        assert_eq!(huge.count(UsageKind::Sticker, &mb), 0);
+        let huge_shown = format!("{huge:?}");
+        assert!(!huge_shown.contains("ZZZZZZZZZZ"), "{huge_shown}");
+        assert!(huge_shown.len() < 200, "{}", huge_shown.len());
+        assert!(top(&huge, UsageKind::Sticker, 5).is_empty());
+
+        let snowflake = record_use(&Usage::new(), UsageKind::Emoji, "123456789012345678", 1, &s);
+        assert_eq!(snowflake.count(UsageKind::Emoji, "123456789012345678"), 1);
+        assert_eq!(snowflake.id_fault(), None);
+        let mixed = record_use(&Usage::new(), UsageKind::Sticker, "AbC_12", 2, &s);
+        assert_eq!(mixed.count(UsageKind::Sticker, "AbC_12"), 1);
+        assert_eq!(mixed.count(UsageKind::Sticker, "abc_12"), 0);
+
+        let skipped = record_use(&Usage::new(), UsageKind::Emoji, "", 0, &off);
+        assert_eq!(skipped, Usage::new());
+        assert_eq!(skipped.id_fault(), None);
+        assert_eq!(skipped.len(), 0);
+
+        let marked = record_use(&Usage::new(), UsageKind::Emoji, "", 0, &shadow);
+        assert!(!marked.is_shadow());
+        assert_eq!(
+            marked.id_fault().map(|fault| fault.code()),
+            Some("id_empty")
+        );
+        let then = record_use(&marked, UsageKind::Emoji, "ok", 3, &shadow);
+        assert!(then.is_shadow());
+        assert_eq!(then.id_fault(), None);
+        assert_eq!(then.count(UsageKind::Emoji, "ok"), 1);
+
+        let mut full = Usage::new();
+        for i in 0..50 {
+            let id = format!("k{i:02}");
+            full = record_use(&full, UsageKind::Emoji, &id, i64::from(i), &s);
+        }
+        assert_eq!(full.len(), 50);
+        let blocked = record_use(&full, UsageKind::Emoji, &mb, 9, &s);
+        assert_eq!(blocked.len(), 50);
+        assert_eq!(
+            blocked.id_fault().map(|fault| fault.code()),
+            Some("id_too_long")
+        );
+        assert_eq!(blocked.count(UsageKind::Emoji, "k00"), 1);
+        assert_eq!(blocked.count(UsageKind::Emoji, &mb), 0);
+    }
+
+    #[test]
+    fn oracle_window_sweep() {
+        // Vec fold written here. It does not call series, get, prune, or record_*.
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                if x == 0 {
+                    x = 0x9E37_79B9_7F4A_7C15;
+                }
+                self.0 = x;
+                x
+            }
+        }
+
+        struct DayRec {
+            day: i64,
+            joins: u32,
+            leaves: u32,
+            members: Option<u32>,
+        }
+        struct UseRec {
+            emoji: bool,
+            id: String,
+            count: u32,
+            first_seen: i64,
+        }
+
+        fn day_index(at: i64) -> i64 {
+            at.div_euclid(86_400)
+        }
+
+        fn plausible(last: Option<i64>, now_day: i64) -> bool {
+            let Some(prev) = last else {
+                return true;
+            };
+            now_day.saturating_sub(prev) <= 4_096 && prev.saturating_sub(now_day) <= 4_096
+        }
+
+        fn clamp_day(at: i64, now_day: i64) -> i64 {
+            let raw = day_index(at);
+            let limit = now_day.saturating_add(1);
+            if raw > limit {
+                limit
+            } else {
+                raw
+            }
+        }
+
+        fn prune_days(days: &mut Vec<DayRec>) {
+            let Some(max_day) = days.iter().map(|row| row.day).max() else {
+                return;
+            };
+            let oldest = max_day.saturating_sub(29);
+            days.retain(|row| row.day >= oldest);
+        }
+
+        fn ensure_day(days: &mut Vec<DayRec>, day: i64) -> usize {
+            if let Some(index) = days.iter().position(|row| row.day == day) {
+                index
+            } else {
+                days.push(DayRec {
+                    day,
+                    joins: 0,
+                    leaves: 0,
+                    members: None,
+                });
+                days.len() - 1
+            }
+        }
+
+        fn oracle_join(days: &mut Vec<DayRec>, at: i64, now_day: i64) {
+            let index = ensure_day(days, clamp_day(at, now_day));
+            days[index].joins = days[index].joins.saturating_add(1);
+            prune_days(days);
+        }
+
+        fn oracle_leave(days: &mut Vec<DayRec>, at: i64, now_day: i64) {
+            let index = ensure_day(days, clamp_day(at, now_day));
+            days[index].leaves = days[index].leaves.saturating_add(1);
+            prune_days(days);
+        }
+
+        fn oracle_total(days: &mut Vec<DayRec>, at: i64, now_day: i64, total: u32) {
+            let index = ensure_day(days, clamp_day(at, now_day));
+            days[index].members = Some(total);
+            prune_days(days);
+        }
+
+        fn oracle_use(uses: &mut Vec<UseRec>, emoji: bool, id: &str, at: i64) {
+            if let Some(row) = uses
+                .iter_mut()
+                .find(|row| row.emoji == emoji && row.id == id)
+            {
+                row.count = row.count.saturating_add(1);
+                return;
+            }
+            uses.push(UseRec {
+                emoji,
+                id: id.to_string(),
+                count: 1,
+                first_seen: at,
+            });
+            while uses.len() > 50 {
+                let mut victim: Option<usize> = None;
+                for (index, row) in uses.iter().enumerate() {
+                    if row.emoji == emoji && row.id == id {
+                        continue;
+                    }
+                    let replace = match victim {
+                        None => true,
+                        Some(best) => {
+                            let other = &uses[best];
+                            let row_key = (
+                                row.count,
+                                row.first_seen,
+                                row.id.as_str(),
+                                u8::from(!row.emoji),
+                            );
+                            let other_key = (
+                                other.count,
+                                other.first_seen,
+                                other.id.as_str(),
+                                u8::from(!other.emoji),
+                            );
+                            row_key < other_key
+                        }
+                    };
+                    if replace {
+                        victim = Some(index);
+                    }
+                }
+                match victim {
+                    Some(index) => {
+                        uses.remove(index);
+                    }
+                    None => break,
+                }
+            }
+        }
+
+        fn assert_oracle(h: &History, u: &Usage, days: &[DayRec], uses: &[UseRec], label: &str) {
+            assert_eq!(h.day_count(), days.len(), "{label} days");
+            let mut joins = 0u64;
+            let mut leaves = 0u64;
+            for row in days {
+                let point = h
+                    .get(row.day)
+                    .unwrap_or_else(|| panic!("{label} missing {}", row.day));
+                assert_eq!(point.joins, row.joins, "{label} joins {}", row.day);
+                assert_eq!(point.leaves, row.leaves, "{label} leaves {}", row.day);
+                assert_eq!(
+                    point.members_end, row.members,
+                    "{label} members {}",
+                    row.day
+                );
+                joins += u64::from(row.joins);
+                leaves += u64::from(row.leaves);
+            }
+            assert_eq!(h.total_joins(), joins, "{label} join sum");
+            assert_eq!(h.total_leaves(), leaves, "{label} leave sum");
+            assert_eq!(u.len(), uses.len(), "{label} uses");
+            for row in uses {
+                let kind = if row.emoji {
+                    UsageKind::Emoji
+                } else {
+                    UsageKind::Sticker
+                };
+                assert_eq!(u.count(kind, &row.id), row.count, "{label} {}", row.id);
+            }
+        }
+
+        let settings = live("30", "50");
+        assert_eq!(settings.retention_days(), 30);
+        assert_eq!(settings.emoji_cap(), 50);
+
+        let mut days = Vec::new();
+        let mut uses = Vec::new();
+        let mut last: Option<i64> = None;
+        let mut h = History::new(&settings);
+        let mut u = Usage::new();
+        for day in 0..=39 {
+            let at = day * 86_400;
+            assert!(plausible(last, day));
+            oracle_join(&mut days, at, day);
+            h = record_join(&h, at, at, &settings);
+            last = Some(day);
+        }
+        assert_eq!(h.day_count(), 30);
+        assert!(h.get(9).is_none());
+        assert_eq!(h.get(10).map(|p| p.joins), Some(1));
+        assert_eq!(h.get(39).map(|p| p.joins), Some(1));
+        assert_eq!(h.total_joins(), 30);
+        assert_eq!(h.newest_day(), Some(39));
+        assert_oracle(&h, &u, &days, &uses, "after 40 days");
+
+        let back_day = 34_i64;
+        assert!(plausible(last, back_day));
+        oracle_join(&mut days, back_day * 86_400, back_day);
+        h = record_join(&h, back_day * 86_400, back_day * 86_400, &settings);
+        last = Some(back_day);
+        assert_eq!(h.get(39).map(|p| p.joins), Some(1));
+        assert_eq!(h.get(34).map(|p| p.joins), Some(2));
+        assert_eq!(h.get(10).map(|p| p.joins), Some(1));
+        assert_eq!(h.newest_day(), Some(39));
+        assert_eq!(h.total_joins(), 31);
+        assert_oracle(&h, &u, &days, &uses, "backward to 34");
+
+        let before_joins = h.total_joins();
+        let before_newest = h.newest_day();
+        h = record_join(&h, i64::MAX, i64::MAX, &settings);
+        assert_eq!(h.total_joins(), before_joins, "spike deleted history");
+        assert_eq!(h.newest_day(), before_newest, "spike moved newest_day");
+        assert_eq!(
+            h.clock_fault().map(|fault| fault.code()),
+            Some("clock_future_jump")
+        );
+        assert_oracle(&h, &u, &days, &uses, "after spike");
+
+        assert!(plausible(last, 40));
+        oracle_join(&mut days, 40 * 86_400, 40);
+        h = record_join(&h, 40 * 86_400, 40 * 86_400, &settings);
+        assert!(h.get(10).is_none());
+        assert_eq!(h.get(11).map(|p| p.joins), Some(1));
+        assert_eq!(h.get(34).map(|p| p.joins), Some(2));
+        assert_eq!(h.get(40).map(|p| p.joins), Some(1));
+        assert_eq!(h.newest_day(), Some(40));
+        assert_eq!(h.day_count(), 30);
+        assert_eq!(h.total_joins(), 31);
+        assert_eq!(h.clock_fault(), None);
+        assert_oracle(&h, &u, &days, &uses, "day 40");
+
+        // at two days past now clamps to now+1. Hand check, then the oracle.
+        oracle_join(&mut days, 42 * 86_400, 40);
+        h = record_join(&h, 42 * 86_400, 40 * 86_400, &settings);
+        assert!(h.get(42).is_none());
+        assert_eq!(h.get(41).map(|p| p.joins), Some(1));
+        assert_eq!(h.newest_day(), Some(41));
+        assert_oracle(&h, &u, &days, &uses, "clamped future at");
+
+        for i in 0..60 {
+            let id = format!("e{i:02}");
+            oracle_use(&mut uses, true, &id, i64::from(i));
+            u = record_use(&u, UsageKind::Emoji, &id, i64::from(i), &settings);
+        }
+        assert_eq!(u.len(), 50);
+        assert_eq!(u.count(UsageKind::Emoji, "e09"), 0);
+        assert_eq!(u.count(UsageKind::Emoji, "e10"), 1);
+        assert_eq!(u.count(UsageKind::Emoji, "e59"), 1);
+        assert_oracle(&h, &u, &days, &uses, "cap 50");
+        oracle_use(&mut uses, false, "e10", 100);
+        u = record_use(&u, UsageKind::Sticker, "e10", 100, &settings);
+        assert_eq!(u.len(), 50);
+        assert_eq!(u.count(UsageKind::Emoji, "e10"), 0);
+        assert_eq!(u.count(UsageKind::Sticker, "e10"), 1);
+        assert_eq!(u.count(UsageKind::Emoji, "e11"), 1);
+        assert_oracle(&h, &u, &days, &uses, "sticker eviction");
+
+        let mut rng = Rng(0x57A7_0C10_5EED);
+        for stream in 0..30 {
+            let mut clock = (rng.next() % 150) as i64;
+            let mut seen = None;
+            let mut days = Vec::new();
+            let mut uses = Vec::new();
+            let mut h = History::new(&settings);
+            let mut u = Usage::new();
+            for step in 0..40 {
+                if rng.next() % 5 == 0 {
+                    clock = clock.saturating_sub(1);
+                } else {
+                    clock = clock.saturating_add((rng.next() % 3) as i64);
+                }
+                if step == 20 {
+                    clock = clock.saturating_add(35);
+                }
+                let now_day = clock;
+                let now = now_day.saturating_mul(86_400);
+                let at = now.saturating_add((rng.next() % 100) as i64);
+                assert!(
+                    plausible(seen, now_day),
+                    "stream {stream} clock left the bound"
+                );
+                seen = Some(now_day);
+                match rng.next() % 3 {
+                    0 => {
+                        oracle_join(&mut days, at, now_day);
+                        h = record_join(&h, at, now, &settings);
+                    }
+                    1 => {
+                        oracle_leave(&mut days, at, now_day);
+                        h = record_leave(&h, at, now, &settings);
+                    }
+                    _ => {
+                        let total = rng.next() as u32;
+                        oracle_total(&mut days, at, now_day, total);
+                        h = record_member_total(&h, at, now, total, &settings);
+                    }
+                }
+                assert!(h.day_count() <= 30, "stream {stream} days");
+            }
+            clock = clock.saturating_sub(3);
+            let now = clock.saturating_mul(86_400);
+            assert!(plausible(seen, clock), "stream {stream} backward");
+            oracle_join(&mut days, now, clock);
+            h = record_join(&h, now, now, &settings);
+            seen = Some(clock);
+            assert_oracle(&h, &u, &days, &uses, &format!("stream {stream} backward"));
+
+            let joins_before = h.total_joins();
+            let newest_before = h.newest_day();
+            h = record_join(&h, i64::MAX, i64::MAX, &settings);
+            assert_eq!(h.total_joins(), joins_before, "stream {stream} spike");
+            assert_eq!(h.newest_day(), newest_before, "stream {stream} spike day");
+            assert_eq!(
+                h.clock_fault().map(|fault| fault.code()),
+                Some("clock_future_jump"),
+                "stream {stream} spike code"
+            );
+            assert_oracle(&h, &u, &days, &uses, &format!("stream {stream} spike"));
+
+            h = record_join(&h, i64::MIN, i64::MIN, &settings);
+            assert_eq!(h.total_joins(), joins_before, "stream {stream} min");
+            assert_eq!(h.newest_day(), newest_before, "stream {stream} min day");
+            assert_eq!(
+                h.clock_fault().map(|fault| fault.code()),
+                Some("clock_backward_jump")
+            );
+            assert_oracle(&h, &u, &days, &uses, &format!("stream {stream} min"));
+
+            for i in 0..60 {
+                let id = format!("s{stream:02}{i:02}");
+                oracle_use(&mut uses, true, &id, i64::from(i));
+                u = record_use(&u, UsageKind::Emoji, &id, i64::from(i), &settings);
+            }
+            assert_eq!(u.len(), 50, "stream {stream} cap");
+            for _ in 0..15 {
+                let i = (rng.next() % 60) as i64;
+                let id = format!("s{stream:02}{i:02}");
+                let emoji = rng.next() % 2 == 0;
+                let at = 1_000 + i;
+                oracle_use(&mut uses, emoji, &id, at);
+                let kind = if emoji {
+                    UsageKind::Emoji
+                } else {
+                    UsageKind::Sticker
+                };
+                u = record_use(&u, kind, &id, at, &settings);
+                assert!(u.len() <= 50, "stream {stream} cap hold");
+            }
+            assert_oracle(&h, &u, &days, &uses, &format!("stream {stream} uses"));
+
+            clock = clock.saturating_add(1);
+            let now = clock.saturating_mul(86_400);
+            assert!(plausible(seen, clock), "stream {stream} recover clock");
+            oracle_join(&mut days, now, clock);
+            h = record_join(&h, now, now, &settings);
+            assert_eq!(h.clock_fault(), None, "stream {stream} recovered");
+            assert_eq!(
+                h.get(clock).map(|p| p.joins).unwrap_or(0),
+                days.iter()
+                    .find(|row| row.day == clock)
+                    .map(|row| row.joins)
+                    .unwrap_or(0)
+            );
+            assert_oracle(&h, &u, &days, &uses, &format!("stream {stream} recovered"));
         }
     }
 }
