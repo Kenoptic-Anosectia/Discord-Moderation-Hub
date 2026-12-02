@@ -1,4 +1,9 @@
-//! Pure log routing policy (RED stage: types and stubs, behavior not implemented yet).
+//! Pure log routing policy (Discord-free): per-event destinations, presets, ignore lists,
+//! and per-event switches.
+//!
+//! Everything here is a pure, total, deterministic function of [`RouteSettings`], [`LogEvent`],
+//! and [`Context`]. No serenity types, no clock read, no I/O, and no randomness. All `Debug`
+//! and `Display` representations omit Discord IDs and raw setting values.
 
 use std::fmt;
 
@@ -76,15 +81,61 @@ impl LogEvent {
     ];
 
     pub fn code(self) -> &'static str {
-        "unimplemented"
+        match self {
+            Self::MessageDelete => "message_delete",
+            Self::MessageEdit => "message_edit",
+            Self::MessageBulkDelete => "message_bulk_delete",
+            Self::MemberJoin => "member_join",
+            Self::MemberLeave => "member_leave",
+            Self::MemberBan => "member_ban",
+            Self::MemberUnban => "member_unban",
+            Self::MemberTimeout => "member_timeout",
+            Self::NicknameChange => "nickname_change",
+            Self::RoleChange => "role_change",
+            Self::ChannelCreate => "channel_create",
+            Self::ChannelDelete => "channel_delete",
+            Self::ChannelUpdate => "channel_update",
+            Self::VoiceJoin => "voice_join",
+            Self::VoiceLeave => "voice_leave",
+            Self::VoiceMove => "voice_move",
+            Self::InviteCreate => "invite_create",
+            Self::InviteDelete => "invite_delete",
+            Self::EmojiChange => "emoji_change",
+            Self::ModAction => "mod_action",
+        }
     }
 
-    pub fn from_code(_raw: &str) -> Option<Self> {
-        None
+    pub fn from_code(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "message_delete" => Some(Self::MessageDelete),
+            "message_edit" => Some(Self::MessageEdit),
+            "message_bulk_delete" => Some(Self::MessageBulkDelete),
+            "member_join" => Some(Self::MemberJoin),
+            "member_leave" => Some(Self::MemberLeave),
+            "member_ban" => Some(Self::MemberBan),
+            "member_unban" => Some(Self::MemberUnban),
+            "member_timeout" => Some(Self::MemberTimeout),
+            "nickname_change" => Some(Self::NicknameChange),
+            "role_change" => Some(Self::RoleChange),
+            "channel_create" => Some(Self::ChannelCreate),
+            "channel_delete" => Some(Self::ChannelDelete),
+            "channel_update" => Some(Self::ChannelUpdate),
+            "voice_join" => Some(Self::VoiceJoin),
+            "voice_leave" => Some(Self::VoiceLeave),
+            "voice_move" => Some(Self::VoiceMove),
+            "invite_create" => Some(Self::InviteCreate),
+            "invite_delete" => Some(Self::InviteDelete),
+            "emoji_change" => Some(Self::EmojiChange),
+            "mod_action" => Some(Self::ModAction),
+            _ => None,
+        }
     }
 
     pub fn is_message_event(self) -> bool {
-        false
+        matches!(
+            self,
+            Self::MessageDelete | Self::MessageEdit | Self::MessageBulkDelete
+        )
     }
 }
 
@@ -111,8 +162,25 @@ impl Preset {
         }
     }
 
-    pub fn includes(self, _event: LogEvent) -> bool {
-        false
+    pub fn includes(self, event: LogEvent) -> bool {
+        match self {
+            Self::All => true,
+            Self::Moderation => matches!(
+                event,
+                LogEvent::MemberBan
+                    | LogEvent::MemberUnban
+                    | LogEvent::MemberTimeout
+                    | LogEvent::ModAction
+                    | LogEvent::MessageBulkDelete
+                    | LogEvent::MemberJoin
+                    | LogEvent::MemberLeave
+            ),
+            Self::Minimal => matches!(
+                event,
+                LogEvent::MemberBan | LogEvent::MemberUnban | LogEvent::ModAction
+            ),
+            Self::Off => false,
+        }
     }
 }
 
@@ -144,6 +212,10 @@ pub struct SettingsError {
 }
 
 impl SettingsError {
+    fn new(key: &'static str, kind: SettingsErrorKind) -> Self {
+        Self { key, kind }
+    }
+
     pub fn key(&self) -> &'static str {
         self.key
     }
@@ -213,11 +285,53 @@ impl fmt::Debug for RouteSettings {
 }
 
 impl RouteSettings {
-    pub fn from_lookup<F>(_lookup: F) -> Result<Self, SettingsError>
+    pub fn from_lookup<F>(lookup: F) -> Result<Self, SettingsError>
     where
         F: Fn(&str) -> Option<String>,
     {
-        Ok(Self::default())
+        let mode =
+            crate::settings::parse_mode(KEY_MODE, lookup(KEY_MODE).as_deref()).unwrap_or(Mode::Off);
+        let default_channel_id = parse_optional_id(
+            KEY_DEFAULT_CHANNEL_ID,
+            lookup(KEY_DEFAULT_CHANNEL_ID).as_deref(),
+        )?;
+        let preset = parse_preset(KEY_PRESET, lookup(KEY_PRESET).as_deref())?;
+        let routes = parse_routes(KEY_ROUTES, lookup(KEY_ROUTES).as_deref())?;
+        let disabled =
+            parse_disabled_events(KEY_DISABLED_EVENTS, lookup(KEY_DISABLED_EVENTS).as_deref())?;
+        let ignore_channel_ids = parse_bounded_id_list(
+            KEY_IGNORE_CHANNEL_IDS,
+            lookup(KEY_IGNORE_CHANNEL_IDS).as_deref(),
+        )?;
+        let ignore_role_ids =
+            parse_bounded_id_list(KEY_IGNORE_ROLE_IDS, lookup(KEY_IGNORE_ROLE_IDS).as_deref())?;
+        let ignore_user_ids =
+            parse_bounded_id_list(KEY_IGNORE_USER_IDS, lookup(KEY_IGNORE_USER_IDS).as_deref())?;
+        let ignore_bots = parse_bool(KEY_IGNORE_BOTS, lookup(KEY_IGNORE_BOTS).as_deref())?;
+
+        Ok(Self {
+            mode,
+            default_channel_id,
+            preset,
+            routes,
+            disabled,
+            ignore_channel_ids,
+            ignore_role_ids,
+            ignore_user_ids,
+            ignore_bots,
+        })
+    }
+
+    fn is_ignored_channel(&self, id: u64) -> bool {
+        self.ignore_channel_ids.binary_search(&id).is_ok()
+    }
+
+    fn is_ignored_role(&self, id: u64) -> bool {
+        self.ignore_role_ids.binary_search(&id).is_ok()
+    }
+
+    fn is_ignored_user(&self, id: u64) -> bool {
+        self.ignore_user_ids.binary_search(&id).is_ok()
     }
 
     pub fn mode(&self) -> Mode {
@@ -326,7 +440,20 @@ impl DropReason {
     ];
 
     pub fn code(self) -> &'static str {
-        "unimplemented"
+        match self {
+            Self::ModeOff => "mode_off",
+            Self::ForeignGuild => "foreign_guild",
+            Self::PrivateSource => "private_source",
+            Self::EventDisabled => "event_disabled",
+            Self::NotInPreset => "not_in_preset",
+            Self::IgnoredChannel => "ignored_channel",
+            Self::IgnoredCategory => "ignored_category",
+            Self::IgnoredRole => "ignored_role",
+            Self::IgnoredUser => "ignored_user",
+            Self::IgnoredBot => "ignored_bot",
+            Self::NoDestination => "no_destination",
+            Self::DestinationIgnored => "destination_ignored",
+        }
     }
 }
 
@@ -347,8 +474,202 @@ impl fmt::Debug for Decision {
     }
 }
 
-pub fn decide(_settings: &RouteSettings, _event: LogEvent, _ctx: &Context<'_>) -> Decision {
-    Decision::Drop(DropReason::ModeOff)
+/// Decides whether to route `event` in `ctx` to a destination channel or drop it.
+pub fn decide(settings: &RouteSettings, event: LogEvent, ctx: &Context<'_>) -> Decision {
+    // 1. Mode off first.
+    if settings.mode == Mode::Off {
+        return Decision::Drop(DropReason::ModeOff);
+    }
+    // 2. Foreign or unknown guild = drop (fail closed).
+    if ctx.guild_is_home != Tri::Yes {
+        return Decision::Drop(DropReason::ForeignGuild);
+    }
+    // 3. Private or unknown-private source = drop (fail closed).
+    if ctx.private_source != Tri::No {
+        return Decision::Drop(DropReason::PrivateSource);
+    }
+    // 4. Disabled event (wins over both preset and explicit route).
+    if settings.is_disabled(event) {
+        return Decision::Drop(DropReason::EventDisabled);
+    }
+    // 5. Preset membership unless an explicit route enables this event.
+    let explicit_route = settings.route_for(event);
+    if explicit_route.is_none() && !settings.preset.includes(event) {
+        return Decision::Drop(DropReason::NotInPreset);
+    }
+    // 6. Ignore lists: channel, category, role, user, bots.
+    if let Some(ch) = ctx.source_channel {
+        if settings.is_ignored_channel(ch) {
+            return Decision::Drop(DropReason::IgnoredChannel);
+        }
+    }
+    if let Some(cat) = ctx.category {
+        if settings.is_ignored_channel(cat) {
+            return Decision::Drop(DropReason::IgnoredCategory);
+        }
+    }
+    if ctx.actor_roles.iter().any(|r| settings.is_ignored_role(*r)) {
+        return Decision::Drop(DropReason::IgnoredRole);
+    }
+    if let Some(user) = ctx.actor {
+        if settings.is_ignored_user(user) {
+            return Decision::Drop(DropReason::IgnoredUser);
+        }
+    }
+    if settings.ignore_bots && ctx.actor_is_bot == Tri::Yes {
+        return Decision::Drop(DropReason::IgnoredBot);
+    }
+    // 7. Destination: explicit route, else default channel, else no_destination.
+    let channel = match explicit_route.or(settings.default_channel_id) {
+        Some(id) => id,
+        None => return Decision::Drop(DropReason::NoDestination),
+    };
+    // 8. Destination loop / ignore prevention.
+    if settings.is_ignored_channel(channel)
+        || (event.is_message_event() && ctx.source_channel == Some(channel))
+    {
+        return Decision::Drop(DropReason::DestinationIgnored);
+    }
+    // 9. Send (shadow=true in shadow mode).
+    Decision::Send {
+        channel,
+        shadow: settings.mode == Mode::Shadow,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing helpers (key-only errors, never echo values).
+// ---------------------------------------------------------------------------
+
+fn parse_nonzero_id(key: &'static str, raw: &str) -> Result<u64, SettingsError> {
+    let s = raw.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SettingsError::new(key, SettingsErrorKind::Invalid));
+    }
+    let id = s
+        .parse::<u64>()
+        .map_err(|_| SettingsError::new(key, SettingsErrorKind::Invalid))?;
+    if id == 0 {
+        return Err(SettingsError::new(key, SettingsErrorKind::Invalid));
+    }
+    Ok(id)
+}
+
+fn parse_optional_id(key: &'static str, raw: Option<&str>) -> Result<Option<u64>, SettingsError> {
+    let s = match raw {
+        Some(s) => s.trim(),
+        None => return Ok(None),
+    };
+    if s.is_empty() {
+        return Ok(None);
+    }
+    parse_nonzero_id(key, s).map(Some)
+}
+
+fn parse_preset(key: &'static str, raw: Option<&str>) -> Result<Preset, SettingsError> {
+    let s = match raw {
+        Some(s) => s.trim(),
+        None => return Ok(Preset::All),
+    };
+    if s.is_empty() {
+        return Ok(Preset::All);
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "all" => Ok(Preset::All),
+        "moderation" => Ok(Preset::Moderation),
+        "minimal" => Ok(Preset::Minimal),
+        "off" => Ok(Preset::Off),
+        _ => Err(SettingsError::new(key, SettingsErrorKind::Invalid)),
+    }
+}
+
+fn parse_routes(key: &'static str, raw: Option<&str>) -> Result<[Option<u64>; 20], SettingsError> {
+    let mut routes = [None; 20];
+    let s = match raw {
+        Some(s) => s.trim(),
+        None => return Ok(routes),
+    };
+    if s.is_empty() {
+        return Ok(routes);
+    }
+    if s.split(',').take(MAX_ROUTES + 1).count() > MAX_ROUTES {
+        return Err(SettingsError::new(key, SettingsErrorKind::TooMany));
+    }
+    for part in s.split(',') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            return Err(SettingsError::new(key, SettingsErrorKind::Invalid));
+        }
+        let (ev_raw, ch_raw) = entry
+            .split_once('=')
+            .ok_or_else(|| SettingsError::new(key, SettingsErrorKind::Invalid))?;
+        let event = LogEvent::from_code(ev_raw)
+            .ok_or_else(|| SettingsError::new(key, SettingsErrorKind::Invalid))?;
+        let channel = parse_nonzero_id(key, ch_raw)?;
+        let slot = &mut routes[event as usize];
+        if slot.is_some() {
+            return Err(SettingsError::new(key, SettingsErrorKind::Duplicate));
+        }
+        *slot = Some(channel);
+    }
+    Ok(routes)
+}
+
+fn parse_disabled_events(
+    key: &'static str,
+    raw: Option<&str>,
+) -> Result<[bool; 20], SettingsError> {
+    let mut disabled = [false; 20];
+    let s = match raw {
+        Some(s) => s.trim(),
+        None => return Ok(disabled),
+    };
+    if s.is_empty() {
+        return Ok(disabled);
+    }
+    if s.split(',').take(MAX_DISABLED_EVENTS + 1).count() > MAX_DISABLED_EVENTS {
+        return Err(SettingsError::new(key, SettingsErrorKind::TooMany));
+    }
+    for part in s.split(',') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            return Err(SettingsError::new(key, SettingsErrorKind::Invalid));
+        }
+        let event = LogEvent::from_code(entry)
+            .ok_or_else(|| SettingsError::new(key, SettingsErrorKind::Invalid))?;
+        disabled[event as usize] = true;
+    }
+    Ok(disabled)
+}
+
+fn parse_bounded_id_list(key: &'static str, raw: Option<&str>) -> Result<Vec<u64>, SettingsError> {
+    let s = match raw {
+        Some(s) => s.trim(),
+        None => return Ok(Vec::new()),
+    };
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+    if s.split(',').take(MAX_IGNORE_IDS + 1).count() > MAX_IGNORE_IDS {
+        return Err(SettingsError::new(key, SettingsErrorKind::TooMany));
+    }
+    crate::settings::parse_id_list(key, Some(s))
+        .map_err(|_| SettingsError::new(key, SettingsErrorKind::Invalid))
+}
+
+fn parse_bool(key: &'static str, raw: Option<&str>) -> Result<bool, SettingsError> {
+    let s = match raw {
+        Some(s) => s.trim(),
+        None => return Ok(false),
+    };
+    if s.is_empty() {
+        return Ok(false);
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(SettingsError::new(key, SettingsErrorKind::Invalid)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -853,7 +1174,7 @@ mod tests {
             Decision::Drop(DropReason::NotInPreset)
         );
 
-        // Disabled event still wins over explicit route and preset.
+        // Disabled event still wins over explicit route and preset (even when preset is off).
         let s_disabled_wins = ok_settings(&[
             (KEY_MODE, "live"),
             (KEY_PRESET, "all"),
@@ -864,6 +1185,16 @@ mod tests {
         ]);
         assert_eq!(
             decide(&s_disabled_wins, LogEvent::MessageDelete, &ctx),
+            Decision::Drop(DropReason::EventDisabled)
+        );
+        let s_disabled_before_preset = ok_settings(&[
+            (KEY_MODE, "live"),
+            (KEY_PRESET, "off"),
+            (KEY_DEFAULT_CHANNEL_ID, "900"),
+            (KEY_DISABLED_EVENTS, "message_delete"),
+        ]);
+        assert_eq!(
+            decide(&s_disabled_before_preset, LogEvent::MessageDelete, &ctx),
             Decision::Drop(DropReason::EventDisabled)
         );
 
