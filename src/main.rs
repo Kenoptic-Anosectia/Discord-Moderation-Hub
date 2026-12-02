@@ -26,6 +26,7 @@ mod starboard;
 mod stats;
 mod storage;
 mod text_helpers;
+mod ticket_retention;
 mod tickets;
 mod verification;
 mod voice_rooms;
