@@ -29,6 +29,7 @@ mod settings;
 mod starboard;
 mod statdocks;
 mod stats;
+mod stats_history;
 mod storage;
 mod suggestions;
 mod text_helpers;
