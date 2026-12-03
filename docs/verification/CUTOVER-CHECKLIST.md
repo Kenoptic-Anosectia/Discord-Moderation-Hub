@@ -1,10 +1,15 @@
 # Cutover Checklist — per-feature, per-bot
 
-> Wiring on `main` at `974837d8a814ab13b7b1662a0c94bff204d9ed45`, not live approval.
+> Wiring on `main` at `e8090c82cb57cdbf8eac58f8cceeefca07f3d77c`, not live approval.
 > Key names are literal; supply your own IDs, paths and templates privately.
-> Config file: planned, NOT wired yet on this base. `config.toml` would replace the non-secret
-> `.env` keys, the file would win, and `.env` would keep only the token. Today every key below
-> is read from the environment (`src/main.rs`: `main`); do not use a config file yet.
+> Config file: WIRED. `config.toml` (path from the `CONFIG_PATH` environment variable, default
+> `config.toml`) wins over the environment for non-secret keys. `DISCORD_TOKEN`, secret-named
+> keys and `CONFIG_PATH` stay environment-only. An unreadable, oversized or invalid file
+> refuses to start; a missing file keeps environment-only behaviour. `.env` is read only from
+> the working directory. Startup prints `.env: loaded|none|unreadable`, then
+> `Config file: loaded (N keys)|none`, then `Config unknown keys:` and
+> `Config env keys to move:`, each a list of names only, or `none`
+> (`src/app_config/startup.rs`: `load`). No example file exists yet.
 
 **Three labels only.** **WIRED (default off)**: a feature starts with valid opt-in settings.
 Preflight and the job runner inherit opt-in from their consumers; the existing logger is the
@@ -129,6 +134,17 @@ tickets or reaction-role DB. `STAFF_ALERT_CHANNEL_ID` is optional.
 - Starboard: `src/starboard/runtime.rs`: `Runtime::on_star_change`, `src/starboard/discord.rs`:
   `SerenityBoard` (SB2); not in `plan_features`, no reaction arm calls it.
 
+## Pure cores — BUILT, NOT WIRED (no caller; ship off; keep the old bot)
+- Verification decision core: `src/verification/policy.rs`; no caller.
+- Ticket retention policy: `src/ticket_retention/policy.rs`; no caller. The manual retention
+  path in `src/tickets/retention.rs` is separate.
+- Suggestions (submit, vote, decide, expiry): `src/suggestions/policy.rs`; no caller.
+- Lockdown (locks, expiry, exact restore; applies nothing): `src/lockdown/policy.rs`; no caller.
+- Voice room states and setup decisions: `src/voice_rooms/states.rs`; no caller.
+- Log routing (destinations, presets, ignore lists): `src/log_routing/policy.rs`; no caller.
+- Statdocks (voice-channel-name counters): `src/statdocks/policy.rs`; no caller.
+- Data requests (export, erasure, opt-out, deadline): `src/data_requests/policy.rs`; no caller.
+
 ## Wick — keep until last
 - Moderation cases and commands — **BUILT, NOT WIRED** (`src/moderation/command.rs`: `warn`,
   `case`; no `/mod` in `framework_commands`). Save the old moderation settings and logs.
@@ -140,7 +156,8 @@ tickets or reaction-role DB. `STAFF_ALERT_CHANNEL_ID` is optional.
   RJ1). No caller; nothing saves or restores a member's roles today. Wick removal needs X02.
 
 ## Old ticket bot — tickets and archive: WIRED (default off)
-Tickets have no mode: the switch is `TICKETS_ENABLED=true` (`src/config.rs`: `Config::from_env`).
+Tickets have no mode: the switch is `TICKETS_ENABLED=true`
+(`src/config.rs`: `Config::from_lookup`).
 1. **Pre-checks:** Check `TICKET_GUILD_ID`, `STAFF_ROLE_ID`, `TICKET_CATEGORY_ID`,
    `AGE_VERIFICATION_CATEGORY_ID`, `TICKET_DB_PATH` (separate file). Leave
    `TICKET_ARCHIVE_RETENTION_DAYS` unset unless you want an eligibility dry run; not deletion.
@@ -160,7 +177,7 @@ Tickets have no mode: the switch is `TICKETS_ENABLED=true` (`src/config.rs`: `Co
 ## Logger and audit-log retry queue
 - Logger — **WIRED (default off)** only in that the bot is stopped until owner startup; there
   is no logger mode. Evidence: `src/main.rs`: `event_handler`, `route_event`, `log_event`;
-  `src/config.rs`: `Config::from_env` requires `LOG_CHANNEL_ID`. No shadow: use an isolated
+  `src/config.rs`: `Config::from_lookup` requires `LOG_CHANNEL_ID`. No shadow: use an isolated
   log channel. Set `LOG_EXCLUDED_CHANNEL_IDS` and `LOG_EXCLUDED_CATEGORY_IDS`; stop an old
   logger first. `GUILD_ID` is not a logger filter. Verify `Feature layer: guild filter=`, a test
   edit and delete (`Deleted By`), and no DM or ticket content. Rollback: stop SKYNET first.
@@ -193,14 +210,18 @@ Tickets have no mode: the switch is `TICKETS_ENABLED=true` (`src/config.rs`: `Co
 
 ## Retiring a feature
 Owner requirement: every feature must be removable without orphan keys, tables or commands.
-Mostly MANUAL today; no retire command, migration tool or key audit exists on this base.
+Mostly MANUAL today; no retire command or migration tool exists, and the key reports only
+name keys; they remove nothing.
 1. Set its mode to `off` (tickets: `TICKETS_ENABLED=false`) and restart.
 2. Confirm the startup report has no `Feature <name> on/planned` line (`stays off` is fine).
 3. Stop writing: wait for in-flight jobs, closures or swaps; restore the old bot's writer.
 4. Decide on stored data: keep, export or delete per the retention schedule (ticket archives:
-   `TICKET_ARCHIVE_RETENTION_DAYS`, dry run only) and the planned data-request tool (DSR1 is a
-   pure policy, not a tool). Rows stay; there are no down-migrations. Back up first.
-5. Remove its keys by hand; the startup unknown-key report is planned (CF3, not on this base).
+   `TICKET_ARCHIVE_RETENTION_DAYS`, dry run only) and the planned data-request tool
+   (`src/data_requests/policy.rs` is a pure policy, not a tool). Rows stay; there are no
+   down-migrations. Back up first.
+5. Remove its keys by hand from `config.toml` and the environment. Startup prints
+   `Config unknown keys:` (file keys no feature reads) and `Config env keys to move:`
+   (environment keys the file should hold), names only. Nothing edits or deletes keys.
 6. Command removal is NOT a startup-log line. With the plan off, `/safeword`, `/embed`, `/bump`
    and (`TICKETS_ENABLED=false`) the ticket commands leave the global list (`src/main.rs`:
    `framework_commands`, `configured_commands`). `/reactionrole` and `/age-verified` are always
