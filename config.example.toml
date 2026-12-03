@@ -1,0 +1,271 @@
+# Copy this example to config.toml and uncomment only the settings you need.
+# Replace each sample ID with the appropriate distinct ID for your server.
+# For these keys, the file wins over the environment; absent keys fall back to it.
+# Changes apply on restart. Never commit your local config.toml.
+# Keep the bot token in .env; set the CONFIG_PATH environment variable to select another file.
+# All settings below are commented out. Copying this file unchanged enables nothing.
+
+# Core
+# REQUIRED audit log destination; no default; missing or invalid ID stops startup.
+# LOG_CHANNEL_ID = "123456789012345678"
+# REQUIRED first age-verification role; no default; missing or unreadable number stops startup.
+# AGE_ROLE_1 = "123456789012345678"
+# REQUIRED second age-verification role; no default; missing or unreadable number stops startup.
+# AGE_ROLE_2 = "123456789012345678"
+# Filter feature dispatch to one guild; default unset (all guilds); invalid closes dispatch.
+# GUILD_ID = "123456789012345678"
+# Staff role for gated commands and tickets; default unset; missing or bad role denies access.
+# STAFF_ROLE_ID = "123456789012345678"
+# Staff alert channel; default unset; bad ID disables alerts.
+# STAFF_ALERT_CHANNEL_ID = "123456789012345678"
+# Shared SQLite file; default core.sqlite; invalid or unusable file keeps dependent features off.
+# CORE_DB_PATH = "core.sqlite"
+# Comma-separated roles protected from automatic grants; default empty; bad list blocks guarded grants.
+# PROTECTED_ROLE_IDS = "123456789012345678"
+
+# Logger
+# Exclude channels and their threads; default empty; bad list pauses guild message caching and edit/delete logs.
+# LOG_EXCLUDED_CHANNEL_IDS = "123456789012345678"
+# Exclude categories and their descendants; default empty; bad list pauses caching and edit/delete logs.
+# LOG_EXCLUDED_CATEGORY_IDS = "123456789012345678"
+
+# Audit-log retry queue (enabled modes need the home guild, log channel and a readable ticket database; live also needs the core database).
+# Retry mode: off (default), shadow (observe), live (persist failures); invalid stays off.
+# LOG_OUTBOX_MODE = "off"
+# Pending row cap (10–10000); default 500; invalid keeps retries off.
+# LOG_OUTBOX_MAX_ROWS = "500"
+# Pending row age cap in days (1–30); default 7; invalid keeps retries off.
+# LOG_OUTBOX_MAX_AGE_DAYS = "7"
+
+# Tickets (opening remains hard-gated; see docs/verification/TICKET-CREATION.md).
+# Ticket settings and privacy lockdown; default false; only exact true requests them.
+# TICKETS_ENABLED = "false"
+# Ticket home guild; no default; missing or invalid ID makes ticket settings unavailable.
+# TICKET_GUILD_ID = "123456789012345678"
+# Support-ticket category; no default; missing, bad or equal to the age category refuses ticket settings.
+# TICKET_CATEGORY_ID = "123456789012345678"
+# Age-verification ticket category; no default; missing, bad or equal to support refuses ticket settings.
+# AGE_VERIFICATION_CATEGORY_ID = "123456789012345678"
+# Separate ticket SQLite file; no default; missing or blank refuses ticket settings.
+# TICKET_DB_PATH = "tickets.sqlite"
+# Archive dry-run age in days (1–36500); default off (blank); invalid refuses ticket settings.
+# TICKET_ARCHIVE_RETENTION_DAYS = ""
+
+# Reaction roles
+# Shared-role service: off (default) keeps legacy handlers; live replaces them for the home guild; other values keep legacy.
+# REACTION_ROLES_MODE = "off"
+# Reaction-role SQLite file; default reaction_roles.sqlite if blank or unset; open failure stops startup.
+# REACTION_ROLE_DB_PATH = "reaction_roles.sqlite"
+
+# Flash media (needs the home guild; live needs the core database and job runner).
+# Expiring media mode: off (default), shadow (no deletion), live; unknown is off.
+# FLASH_MODE = "off"
+# Comma-separated flash channels; default empty (no expiry); bad list keeps flash off.
+# FLASH_CHANNEL_IDS = "123456789012345678"
+# Notice ping role; default unset (no mention); bad ID keeps flash off.
+# FLASH_PING_ROLE_ID = "123456789012345678"
+# Delay before deletion in seconds (10–86400); default 180; invalid keeps flash off.
+# FLASH_DELAY_SECS = "180"
+# Also expire media in threads of flash channels; default true; bad flag keeps flash off.
+# FLASH_INCLUDE_THREADS = "true"
+
+# Safeword (needs the home guild and core database; strike and clear require the staff role).
+# Safeword mode: off (default), shadow (records intent), live; unknown is off.
+# SAFEWORD_MODE = "off"
+# Role granted under safeword; no default; missing or bad ID keeps safeword off.
+# SAFEWORD_ROLE_ID = "123456789012345678"
+# Channel containing the safeword trigger; no default; missing or bad ID keeps safeword off.
+# SAFEWORD_CHANNEL_ID = "123456789012345678"
+# Message containing the safeword trigger; no default; missing or bad ID keeps safeword off.
+# SAFEWORD_MESSAGE_ID = "123456789012345678"
+# Custom emoji that triggers safeword; no default; missing or bad ID keeps safeword off.
+# SAFEWORD_EMOJI_ID = "123456789012345678"
+# Roles suspended under safeword, comma-separated; default empty; bad list keeps safeword off.
+# SAFEWORD_RESTRICTED_ROLE_IDS = "123456789012345678"
+# Send best-effort activation and release DMs; default on; other than on/off keeps safeword off.
+# SAFEWORD_DM = "on"
+# Defer grants until safeword ends; default on; other than on/off keeps safeword off.
+# SAFEWORD_DEFER_GRANTS = "on"
+
+# Welcome (needs the home guild, core database and job runner).
+# Join welcome mode: off (default), shadow (no grants or posts), live; unknown is off.
+# WELCOME_MODE = "off"
+# Welcome destination; no default; missing or bad ID keeps welcome off.
+# WELCOME_CHANNEL_ID = "123456789012345678"
+# Template basename without extension; no default; bad name or missing template keeps welcome off.
+# WELCOME_TEMPLATE_PATH = "welcome"
+# Comma-separated join roles; default empty (message only); bad or ineligible roles keep welcome off.
+# JOIN_ROLE_IDS = "123456789012345678"
+# Template channel links, comma-separated name=id pairs (max 25); default empty; bad list keeps welcome off.
+# WELCOME_CHANNEL_LINKS = "rules=123456789012345678"
+# Template role links, comma-separated name=id pairs (max 25); default empty; bad list keeps welcome off.
+# WELCOME_ROLE_LINKS = "pings=123456789012345678"
+
+# Managed embeds (needs the home guild and core database).
+# Managed post mode: off (default), shadow (reports intent only), live; unknown is off.
+# EMBED_MODE = "off"
+# Folder of managed post templates; no default; unset or malformed keeps embeds off; unreadable templates fail the command.
+# EMBED_TEMPLATE_DIR = "embed_templates"
+# Who may publish: owner (default) or staff (includes owner); invalid keeps embeds off.
+# EMBED_PUBLISHERS = "owner"
+
+# Bump reminders (needs the home guild; live needs the core database and job runner).
+# Reminder mode: off (default), shadow (dry run), live; invalid stays off.
+# BUMP_MODE = "off"
+# Confirmation and reminder channel; no default; missing or invalid keeps reminders off.
+# BUMP_CHANNEL_ID = "123456789012345678"
+# Only role the reminder may mention; no default; missing or invalid keeps reminders off.
+# BUMP_ROLE_ID = "123456789012345678"
+# Listing bot whose confirmations start cycles; no default; missing or invalid keeps reminders off.
+# BUMP_BOT_ID = "123456789012345678"
+# Seconds between confirmation/reset and reminder (600–86400); default 7200; invalid keeps reminders off.
+# BUMP_INTERVAL_SECS = "7200"
+# Case-sensitive success text in the confirmation or its embeds; default Bump done; invalid keeps reminders off.
+# BUMP_SUCCESS_MARKER = "Bump done"
+
+# Not wired yet: setting these enables nothing.
+# Behavior below describes the existing parsers or policy, not production startup.
+
+# Join gate
+# Join screening mode: off (default), shadow, live; unknown is off.
+# JOINGATE_MODE = "off"
+# Action for no custom avatar; default off; invalid action refuses settings.
+# JOINGATE_NO_AVATAR = "off"
+# Action for young accounts; default off; invalid action refuses settings.
+# JOINGATE_YOUNG_ACCOUNT = "off"
+# Action for ad-like names; default off; invalid action refuses settings.
+# JOINGATE_AD_NAME = "off"
+# Action for a username pattern match; default off; invalid action refuses settings.
+# JOINGATE_USERNAME_LIST_ACTION = "off"
+# Action for an added bot whose adder is not allowed; default off; invalid action refuses settings.
+# JOINGATE_BOT_ADDED = "off"
+# Action for an unverified bot; default off; invalid action refuses settings.
+# JOINGATE_UNVERIFIED_BOT = "off"
+# Account age cutoff in days (1–365); default 7; invalid refuses settings.
+# JOINGATE_MIN_ACCOUNT_DAYS = "7"
+# Username match patterns; default empty; malformed patterns refuse settings.
+# JOINGATE_USERNAME_LIST = ""
+# Comma-separated users allowed to add bots; default empty; bad list refuses settings.
+# JOINGATE_BOT_ADD_ALLOW_USER_IDS = "123456789012345678"
+# Timeout duration in seconds (60–2419200); default 3600; invalid refuses settings.
+# JOINGATE_TIMEOUT_SECS = "3600"
+
+# Raid detection
+# Raid detectors: off (default) or shadow (observe only); anything else, including live, is off.
+# RAID_MODE = "off"
+# Joins needed for a burst (2–200); default 8; invalid refuses settings.
+# RAID_JOIN_BURST_COUNT = "8"
+# Burst window in seconds (5–3600); default 30; invalid refuses settings.
+# RAID_JOIN_BURST_SECS = "30"
+# Age cutoff for new accounts in days (0–365); default 7; invalid refuses settings.
+# RAID_NEW_ACCOUNT_DAYS = "7"
+# Distinct mentions needed for a finding (2–100); default 6; invalid refuses settings.
+# RAID_MASS_MENTION_COUNT = "6"
+# Identical messages needed for a repeat finding (2–50); default 5; invalid refuses settings.
+# RAID_REPEAT_COUNT = "5"
+# Repeat window in seconds (5–600); default 20; invalid refuses settings.
+# RAID_REPEAT_WINDOW_SECS = "20"
+
+# Moderation
+# Moderation command mode: off (default), shadow, live; unknown is off.
+# MODERATION_MODE = "off"
+# Comma-separated moderator roles; default empty (owner only); bad list keeps moderation off.
+# MOD_STAFF_ROLE_IDS = "123456789012345678"
+# Require a reason for moderation actions; default true; invalid keeps moderation off.
+# MOD_REASON_REQUIRED = "true"
+
+# Role administration and role memory
+# Role administration command mode: off (default), shadow, live; unknown is off.
+# ROLE_ADMIN_MODE = "off"
+# Role snapshot and restore mode: off (default), shadow, live; unknown is off.
+# ROLE_MEMORY_MODE = "off"
+# Snapshot lifetime in days (1–730); default 365; invalid refuses settings.
+# ROLE_MEMORY_TTL_DAYS = "365"
+# Explicit protected-role exceptions (up to 50 IDs); default empty; bad list refuses settings.
+# ROLE_MEMORY_ALLOW_ROLE_IDS = "123456789012345678"
+# Always-restore exceptions (up to 20 IDs); default empty; bad list refuses settings.
+# ROLE_MEMORY_ALWAYS_RESTORE_ROLE_IDS = "123456789012345678"
+# Require verification before ordinary restores; default false; invalid refuses settings.
+# ROLE_MEMORY_REQUIRE_VERIFICATION = "false"
+
+# Activity
+# Activity collection mode: off (default), shadow, live; unknown or no home guild is off.
+# ACTIVITY_MODE = "off"
+# AFK channel excluded from voice activity; default unset; invalid refuses settings.
+# ACTIVITY_AFK_CHANNEL_ID = "123456789012345678"
+# Comma-separated channels excluded from activity; default empty; invalid refuses settings.
+# ACTIVITY_EXCLUDED_CHANNEL_IDS = "123456789012345678"
+# Count self-deafened voice time; default false; invalid refuses settings.
+# ACTIVITY_COUNT_SELF_DEAFENED = "false"
+
+# Levels
+# XP and level rewards mode: off (default), shadow, live; unknown is off.
+# LEVELS_MODE = "off"
+# XP-to-level curve; default quadratic:5,50,100; invalid keeps levels off.
+# LEVEL_CURVE = "quadratic:5,50,100"
+# Rewards as comma-separated level=role ID pairs; default empty; bad table keeps levels off.
+# LEVEL_REWARDS = "1=123456789012345678"
+# Keep eligible lower-level rewards too; default true; invalid keeps levels off.
+# LEVEL_REWARD_STACK = "true"
+# Level-up notice channel; default unset (no notice); bad ID keeps levels off.
+# LEVEL_UP_CHANNEL_ID = "123456789012345678"
+# Minimum XP for an eligible message; default 15; invalid keeps levels off.
+# XP_MESSAGE_MIN = "15"
+# Maximum XP for an eligible message; default 25; invalid or below-minimum keeps levels off.
+# XP_MESSAGE_MAX = "25"
+# Seconds between XP awards; default 60; invalid keeps levels off.
+# XP_COOLDOWN_SECS = "60"
+
+# Stats
+# Stats command mode: off (default), shadow, live; unknown is off.
+# STATS_MODE = "off"
+# Who can view others' stats: staff (default) or everyone; invalid falls back to staff.
+# STATS_OTHERS_VISIBLE_TO = "staff"
+# Default query span in days (1–90); default 30; invalid falls back to 30.
+# STATS_DEFAULT_DAYS = "30"
+
+# Starboard
+# Starboard mode: off (default), shadow, live; unknown is off.
+# STARBOARD_MODE = "off"
+# Starboard post destination; default unset; bad ID or missing active destination refuses settings.
+# STARBOARD_CHANNEL_ID = "123456789012345678"
+# Stars needed to post (2–50); default 3; invalid refuses settings.
+# STARBOARD_THRESHOLD = "3"
+# Exclude channels/categories by comma-separated IDs; default empty; bad list refuses settings.
+# STARBOARD_EXCLUDED_CHANNEL_IDS = "123456789012345678"
+
+# Voice rooms: runtime configuration parser
+# Room runtime mode: off (default), shadow, live; unknown or incomplete setup stays inactive.
+# VC_MODE = "off"
+# Comma-separated hubs a member can join to request a room; default empty; bad list refuses settings.
+# VC_HUB_CHANNEL_IDS = "123456789012345678"
+# Destination category for rooms; default unset; invalid refuses settings, and unset prevents readiness.
+# VC_CATEGORY_ID = "123456789012345678"
+# Seconds between room creations (0–86400); default 30; invalid refuses settings.
+# VC_CREATE_COOLDOWN_SECS = "30"
+# Maximum open rooms (1–500); default 25; invalid refuses settings.
+# VC_MAX_ROOMS = "25"
+# Seconds before cleaning up an empty room (0–3600); default 10; invalid refuses settings.
+# VC_EMPTY_GRACE_SECS = "10"
+
+# Voice rooms: policy-only names (not read by the VC parser)
+# Policy mode is documented as off by default; no lookup reads this name, so it cannot enable rooms.
+# VOICE_ROOMS_MODE = "off"
+# Hub to join to ask for a room; default unset; without a hub the policy creates nothing.
+# VOICE_ROOM_HUB_CHANNEL_ID = "123456789012345678"
+# Destination category; default unset; without a category the policy creates nothing.
+# VOICE_ROOM_CATEGORY_ID = "123456789012345678"
+# Rooms allowed per owner; policy default 1; at the cap, creation is refused.
+# VOICE_ROOM_PER_USER_CAP = "1"
+# Rooms allowed across the guild; policy default 25; at the cap, creation is refused.
+# VOICE_ROOM_GLOBAL_CAP = "25"
+# Wait between creations in seconds; policy default 30; creation during the wait is refused.
+# VOICE_ROOM_CREATE_COOLDOWN_SECS = "30"
+# Empty-room cleanup grace in seconds; policy default 60; negative grace prevents cleanup.
+# VOICE_ROOM_EMPTY_GRACE_SECS = "60"
+# Fallback after sanitizing a name; policy default Voice Room; an empty sanitized fallback uses that default.
+# VOICE_ROOM_DEFAULT_NAME = "Voice Room"
+# Renames permitted per room per window; policy default 2; exhausted budget refuses renames.
+# VOICE_ROOM_RENAME_BUDGET = "2"
+# Rename window in seconds; policy default 600; negative window refuses renames.
+# VOICE_ROOM_RENAME_WINDOW_SECS = "600"

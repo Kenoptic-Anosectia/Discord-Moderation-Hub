@@ -35,3 +35,15 @@ The production feature lookup preserves the base behavior: non-Unicode `BUMP_` a
 `LOG_OUTBOX_` values become the NUL refusal sentinel, not lossy UTF-8. Non-Unicode
 core settings and ticket retention remain invalid unless overridden in the file.
 The legacy parent-search helper is compiled only for its unchanged tests.
+
+## Public examples (CF4)
+
+Copy `config.example.toml` to the git-ignored `config.toml`. Uncomment only the
+settings you need, replace each placeholder ID, and restart. The untouched example
+parses as empty, so it neither enables features nor overrides environment values.
+Keep only the bot token in `.env`; `.env.example` shows its placeholder.
+
+`cargo test app_config::example_tests` checks parity with the current key inventory,
+parses every sample through the loader, and checks both examples for private values.
+The example allows no URLs. Its unwired section documents settings that have no effect
+in production, including policy-only names not read by a startup parser.
