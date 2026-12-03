@@ -1,0 +1,1214 @@
+//! Pure signed one-time challenge token policy (RED stage: stubs + tests).
+//!
+//! Discord-free. No serenity type, no I/O, no clock read, no randomness.
+//! Nonces and unix-second timestamps are injected by the caller.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use ring::hmac;
+
+/// Inclusive minimum key length in bytes.
+pub const MIN_KEY_LEN: usize = 32;
+/// Inclusive maximum key length in bytes.
+pub const MAX_KEY_LEN: usize = 128;
+/// Inclusive minimum token TTL in seconds.
+pub const MIN_TTL_SECS: i64 = 30;
+/// Inclusive maximum token TTL in seconds.
+pub const MAX_TTL_SECS: i64 = 900;
+/// Maximum allowed future clock skew for `issued_at` relative to `now`, in seconds.
+pub const MAX_CLOCK_SKEW_SECS: i64 = 5;
+/// Hard byte cap on any incoming token string before parsing or hashing.
+pub const MAX_TOKEN_LEN: usize = 512;
+/// Wire version byte inside the signed payload.
+pub const TOKEN_VERSION: u8 = 1;
+/// Fixed binary payload size in bytes (1 + 8 + 1 + 16 + 8 + 8 = 42).
+pub const PAYLOAD_LEN: usize = 42;
+/// HMAC-SHA256 tag length in bytes.
+pub const MAC_LEN: usize = 32;
+/// Domain separation prefix hashed immediately before the binary payload.
+pub const DOMAIN_SEPARATOR: &[u8] = b"skynet-challenge-v1\0";
+
+/// Stable reason a challenge key was refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KeyError {
+    /// Key was shorter than [`MIN_KEY_LEN`] bytes.
+    TooShort,
+    /// Key was longer than [`MAX_KEY_LEN`] bytes.
+    TooLong,
+}
+
+impl KeyError {
+    /// Stable machine code. Never carries key bytes or length.
+    pub fn code(self) -> &'static str {
+        match self {
+            KeyError::TooShort => "too_short",
+            KeyError::TooLong => "too_long",
+        }
+    }
+}
+
+impl fmt::Debug for KeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl fmt::Display for KeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "challenge key refused: {}", self.code())
+    }
+}
+
+impl std::error::Error for KeyError {}
+
+/// Validated HMAC-SHA256 signing and verification key.
+pub struct ChallengeKey {
+    inner: hmac::Key,
+}
+
+impl ChallengeKey {
+    /// Builds a challenge key from raw secret bytes (`MIN_KEY_LEN..=MAX_KEY_LEN`).
+    pub fn from_bytes(_bytes: &[u8]) -> Result<Self, KeyError> {
+        Err(KeyError::TooShort)
+    }
+}
+
+impl fmt::Debug for ChallengeKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ChallengeKey(redacted)")
+    }
+}
+
+/// Crate-private HMAC-SHA256 helper pinned by RFC 4231 test vectors.
+pub(crate) fn mac(_key: &[u8], _data: &[u8]) -> [u8; MAC_LEN] {
+    [0u8; MAC_LEN]
+}
+
+/// Bound purpose of a challenge token.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Verify,
+    Appeal,
+}
+
+impl Purpose {
+    /// Stable machine code.
+    pub fn code(self) -> &'static str {
+        match self {
+            Purpose::Verify => "verify",
+            Purpose::Appeal => "appeal",
+        }
+    }
+
+    fn as_byte(self) -> u8 {
+        match self {
+            Purpose::Verify => 1,
+            Purpose::Appeal => 2,
+        }
+    }
+
+    fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            1 => Some(Purpose::Verify),
+            2 => Some(Purpose::Appeal),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Debug for Purpose {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl fmt::Display for Purpose {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+/// Verified claims extracted from a challenge token.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Claims {
+    subject: u64,
+    purpose: Purpose,
+    nonce: [u8; 16],
+    issued_at: i64,
+    expires_at: i64,
+}
+
+impl Claims {
+    pub fn subject(&self) -> u64 {
+        self.subject
+    }
+
+    pub fn purpose(&self) -> Purpose {
+        self.purpose
+    }
+
+    pub fn nonce(&self) -> [u8; 16] {
+        self.nonce
+    }
+
+    pub fn issued_at(&self) -> i64 {
+        self.issued_at
+    }
+
+    pub fn expires_at(&self) -> i64 {
+        self.expires_at
+    }
+}
+
+impl fmt::Debug for Claims {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Claims")
+            .field("purpose", &self.purpose.code())
+            .field("has_subject", &(self.subject != 0))
+            .field("has_nonce", &(self.nonce != [0u8; 16]))
+            .finish()
+    }
+}
+
+/// Expected subject and purpose checked during verification.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Expect {
+    pub subject: Option<u64>,
+    pub purpose: Purpose,
+}
+
+impl fmt::Debug for Expect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Expect")
+            .field("purpose", &self.purpose.code())
+            .field("has_subject", &self.subject.is_some())
+            .finish()
+    }
+}
+
+/// Stable reason issuing a token was refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IssueError {
+    InvalidSubject,
+    WeakNonce,
+    TtlTooShort,
+    TtlTooLong,
+    Overflow,
+}
+
+impl IssueError {
+    pub fn code(self) -> &'static str {
+        match self {
+            IssueError::InvalidSubject => "invalid_subject",
+            IssueError::WeakNonce => "weak_nonce",
+            IssueError::TtlTooShort => "ttl_too_short",
+            IssueError::TtlTooLong => "ttl_too_long",
+            IssueError::Overflow => "overflow",
+        }
+    }
+}
+
+impl fmt::Debug for IssueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl fmt::Display for IssueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "challenge token issue refused: {}", self.code())
+    }
+}
+
+impl std::error::Error for IssueError {}
+
+/// Stable reason verifying a token was refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum VerifyError {
+    TooLong,
+    Malformed,
+    BadSignature,
+    WrongPurpose,
+    WrongSubject,
+    NotYetValid,
+    Expired,
+}
+
+impl VerifyError {
+    pub fn code(self) -> &'static str {
+        match self {
+            VerifyError::TooLong => "too_long",
+            VerifyError::Malformed => "malformed",
+            VerifyError::BadSignature => "bad_signature",
+            VerifyError::WrongPurpose => "wrong_purpose",
+            VerifyError::WrongSubject => "wrong_subject",
+            VerifyError::NotYetValid => "not_yet_valid",
+            VerifyError::Expired => "expired",
+        }
+    }
+}
+
+impl fmt::Debug for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "challenge token verify refused: {}", self.code())
+    }
+}
+
+impl std::error::Error for VerifyError {}
+
+/// Stable reason single-use consumption was refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReplayError {
+    Replayed,
+    UsedSetFull,
+}
+
+impl ReplayError {
+    pub fn code(self) -> &'static str {
+        match self {
+            ReplayError::Replayed => "replayed",
+            ReplayError::UsedSetFull => "used_set_full",
+        }
+    }
+}
+
+impl fmt::Debug for ReplayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl fmt::Display for ReplayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "challenge token replay check refused: {}", self.code())
+    }
+}
+
+impl std::error::Error for ReplayError {}
+
+/// Combined error returned by [`verify_and_consume`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConsumeError {
+    Verify(VerifyError),
+    Replay(ReplayError),
+}
+
+impl ConsumeError {
+    pub fn code(self) -> &'static str {
+        match self {
+            ConsumeError::Verify(e) => e.code(),
+            ConsumeError::Replay(e) => e.code(),
+        }
+    }
+}
+
+impl From<VerifyError> for ConsumeError {
+    fn from(err: VerifyError) -> Self {
+        ConsumeError::Verify(err)
+    }
+}
+
+impl From<ReplayError> for ConsumeError {
+    fn from(err: ReplayError) -> Self {
+        ConsumeError::Replay(err)
+    }
+}
+
+impl fmt::Debug for ConsumeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl fmt::Display for ConsumeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "challenge token refused: {}", self.code())
+    }
+}
+
+impl std::error::Error for ConsumeError {}
+
+/// Bounded in-memory replay table for consumed `(subject, nonce)` pairs.
+#[derive(Default)]
+pub struct UsedNonces {
+    entries: BTreeMap<(u64, [u8; 16]), i64>,
+    by_expiry: BTreeSet<(i64, u64, [u8; 16])>,
+}
+
+impl UsedNonces {
+    /// Hard capacity of unexpired entries tracked simultaneously.
+    pub const CAPACITY: usize = 10_000;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Records a token's `(subject, nonce)` until its `expires_at`.
+    pub fn consume(&mut self, _claims: &Claims, _now: i64) -> Result<(), ReplayError> {
+        Err(ReplayError::UsedSetFull)
+    }
+}
+
+impl fmt::Debug for UsedNonces {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UsedNonces")
+            .field("count", &self.entries.len())
+            .field("capacity", &Self::CAPACITY)
+            .finish()
+    }
+}
+
+/// Issues a signed challenge token.
+pub fn issue(
+    _key: &ChallengeKey,
+    _subject: u64,
+    _purpose: Purpose,
+    _nonce: [u8; 16],
+    _issued_at: i64,
+    _ttl_secs: i64,
+) -> Result<String, IssueError> {
+    Err(IssueError::TtlTooShort)
+}
+
+/// Verifies a challenge token without recording its nonce (display/inspection only).
+pub fn verify(
+    _key: &ChallengeKey,
+    _token: &str,
+    _expect: &Expect,
+    _now: i64,
+) -> Result<Claims, VerifyError> {
+    Err(VerifyError::Malformed)
+}
+
+/// Verifies a challenge token and records its nonce as consumed on success.
+pub fn verify_and_consume(
+    _key: &ChallengeKey,
+    _token: &str,
+    _expect: &Expect,
+    _now: i64,
+    _used: &mut UsedNonces,
+) -> Result<Claims, ConsumeError> {
+    Err(ConsumeError::Verify(VerifyError::Malformed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GOLDEN_VERIFY_TOKEN: &str = "v1.0101b69b4ba630f34e01101112131415161718191a1b1c1d1e1f000000006553f100000000006553f22c.ab8c16dddf53c599e3bfa71bada492d11e9c277bb8c8d4984fa21e3a9859f27e";
+    const GOLDEN_APPEAL_TOKEN: &str = "v1.0101b69b4ba630f34e02101112131415161718191a1b1c1d1e1f000000006553f100000000006553f22c.2f9495f5d62b25a6bec79d2a0397df6885926ff50df2d3af995dbc97085c28bf";
+
+    fn golden_key_bytes() -> [u8; 32] {
+        let mut k = [0u8; 32];
+        for (i, b) in k.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        k
+    }
+
+    fn golden_nonce() -> [u8; 16] {
+        let mut n = [0u8; 16];
+        for (i, b) in n.iter_mut().enumerate() {
+            *b = 0x10 + i as u8;
+        }
+        n
+    }
+
+    fn hex_lower(bytes: &[u8]) -> String {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(DIGITS[(b >> 4) as usize] as char);
+            out.push(DIGITS[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    fn sign_raw_payload(key_bytes: &[u8], payload: &[u8; PAYLOAD_LEN]) -> String {
+        let mut mac_input = Vec::with_capacity(DOMAIN_SEPARATOR.len() + PAYLOAD_LEN);
+        mac_input.extend_from_slice(DOMAIN_SEPARATOR);
+        mac_input.extend_from_slice(payload);
+        let tag = mac(key_bytes, &mac_input);
+        format!("v1.{}.{}", hex_lower(payload), hex_lower(&tag))
+    }
+
+    struct XorShift64(u64);
+
+    impl XorShift64 {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn next_nonce(&mut self) -> [u8; 16] {
+            let mut out = [0u8; 16];
+            out[0..8].copy_from_slice(&self.next_u64().to_be_bytes());
+            out[8..16].copy_from_slice(&self.next_u64().to_be_bytes());
+            if out == [0u8; 16] {
+                out[0] = 1;
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn rfc_4231_hmac_sha256_test_vectors() {
+        let tag1 = mac(&[0x0bu8; 20], b"Hi There");
+        assert_eq!(
+            hex_lower(&tag1),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+
+        let tag2 = mac(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            hex_lower(&tag2),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    #[test]
+    fn key_length_bounds_and_redacted_debug() {
+        assert_eq!(
+            ChallengeKey::from_bytes(&[]).unwrap_err(),
+            KeyError::TooShort
+        );
+        assert_eq!(
+            ChallengeKey::from_bytes(&[7u8; 31]).unwrap_err(),
+            KeyError::TooShort
+        );
+        let k32 = ChallengeKey::from_bytes(&[7u8; 32]).expect("32 bytes accepted");
+        let k128 = ChallengeKey::from_bytes(&[9u8; 128]).expect("128 bytes accepted");
+        assert_eq!(
+            ChallengeKey::from_bytes(&[7u8; 129]).unwrap_err(),
+            KeyError::TooLong
+        );
+        assert_eq!(
+            ChallengeKey::from_bytes(&[7u8; 256]).unwrap_err(),
+            KeyError::TooLong
+        );
+
+        assert_eq!(format!("{k32:?}"), "ChallengeKey(redacted)");
+        assert_eq!(format!("{k128:?}"), "ChallengeKey(redacted)");
+    }
+
+    #[test]
+    fn golden_tokens_match_independent_python_hmac() {
+        let key = ChallengeKey::from_bytes(&golden_key_bytes()).unwrap();
+        let subject = 123_456_789_012_345_678u64;
+        let nonce = golden_nonce();
+        let issued_at = 1_700_000_000i64;
+        let ttl = 300i64;
+
+        let verify_tok = issue(&key, subject, Purpose::Verify, nonce, issued_at, ttl).unwrap();
+        assert_eq!(verify_tok, GOLDEN_VERIFY_TOKEN);
+
+        let appeal_tok = issue(&key, subject, Purpose::Appeal, nonce, issued_at, ttl).unwrap();
+        assert_eq!(appeal_tok, GOLDEN_APPEAL_TOKEN);
+
+        let claims = verify(
+            &key,
+            GOLDEN_VERIFY_TOKEN,
+            &Expect {
+                subject: Some(subject),
+                purpose: Purpose::Verify,
+            },
+            issued_at + 10,
+        )
+        .unwrap();
+        assert_eq!(claims.subject(), subject);
+        assert_eq!(claims.purpose(), Purpose::Verify);
+        assert_eq!(claims.nonce(), nonce);
+        assert_eq!(claims.issued_at(), issued_at);
+        assert_eq!(claims.expires_at(), issued_at + ttl);
+
+        let appeal_claims = verify(
+            &key,
+            GOLDEN_APPEAL_TOKEN,
+            &Expect {
+                subject: None,
+                purpose: Purpose::Appeal,
+            },
+            issued_at,
+        )
+        .unwrap();
+        assert_eq!(appeal_claims.purpose(), Purpose::Appeal);
+        assert_eq!(appeal_claims.subject(), subject);
+    }
+
+    #[test]
+    fn stable_codes_match_literals() {
+        assert_eq!(KeyError::TooShort.code(), "too_short");
+        assert_eq!(KeyError::TooLong.code(), "too_long");
+
+        assert_eq!(Purpose::Verify.code(), "verify");
+        assert_eq!(Purpose::Appeal.code(), "appeal");
+
+        assert_eq!(IssueError::InvalidSubject.code(), "invalid_subject");
+        assert_eq!(IssueError::WeakNonce.code(), "weak_nonce");
+        assert_eq!(IssueError::TtlTooShort.code(), "ttl_too_short");
+        assert_eq!(IssueError::TtlTooLong.code(), "ttl_too_long");
+        assert_eq!(IssueError::Overflow.code(), "overflow");
+
+        assert_eq!(VerifyError::TooLong.code(), "too_long");
+        assert_eq!(VerifyError::Malformed.code(), "malformed");
+        assert_eq!(VerifyError::BadSignature.code(), "bad_signature");
+        assert_eq!(VerifyError::WrongPurpose.code(), "wrong_purpose");
+        assert_eq!(VerifyError::WrongSubject.code(), "wrong_subject");
+        assert_eq!(VerifyError::NotYetValid.code(), "not_yet_valid");
+        assert_eq!(VerifyError::Expired.code(), "expired");
+
+        assert_eq!(ReplayError::Replayed.code(), "replayed");
+        assert_eq!(ReplayError::UsedSetFull.code(), "used_set_full");
+
+        assert_eq!(ConsumeError::Verify(VerifyError::Expired).code(), "expired");
+        assert_eq!(
+            ConsumeError::Replay(ReplayError::Replayed).code(),
+            "replayed"
+        );
+    }
+
+    #[test]
+    fn issue_ttl_subject_nonce_and_overflow_bounds() {
+        let key = ChallengeKey::from_bytes(&golden_key_bytes()).unwrap();
+        let nonce = golden_nonce();
+
+        assert_eq!(
+            issue(&key, 0, Purpose::Verify, nonce, 1_000, 60).unwrap_err(),
+            IssueError::InvalidSubject
+        );
+        assert_eq!(
+            issue(&key, 42, Purpose::Verify, [0u8; 16], 1_000, 60).unwrap_err(),
+            IssueError::WeakNonce
+        );
+
+        let mut edge_nonce = [0u8; 16];
+        edge_nonce[15] = 1;
+        assert!(issue(&key, 42, Purpose::Verify, edge_nonce, 1_000, 60).is_ok());
+
+        assert_eq!(
+            issue(&key, 42, Purpose::Verify, nonce, 1_000, i64::MIN).unwrap_err(),
+            IssueError::TtlTooShort
+        );
+        assert_eq!(
+            issue(&key, 42, Purpose::Verify, nonce, 1_000, 0).unwrap_err(),
+            IssueError::TtlTooShort
+        );
+        assert_eq!(
+            issue(&key, 42, Purpose::Verify, nonce, 1_000, 29).unwrap_err(),
+            IssueError::TtlTooShort
+        );
+        assert!(issue(&key, 42, Purpose::Verify, nonce, 1_000, 30).is_ok());
+        assert!(issue(&key, 42, Purpose::Verify, nonce, 1_000, 900).is_ok());
+        assert_eq!(
+            issue(&key, 42, Purpose::Verify, nonce, 1_000, 901).unwrap_err(),
+            IssueError::TtlTooLong
+        );
+        assert_eq!(
+            issue(&key, 42, Purpose::Verify, nonce, 1_000, i64::MAX).unwrap_err(),
+            IssueError::TtlTooLong
+        );
+
+        assert_eq!(
+            issue(&key, 42, Purpose::Verify, nonce, i64::MAX, 30).unwrap_err(),
+            IssueError::Overflow
+        );
+        assert_eq!(
+            issue(&key, 42, Purpose::Verify, nonce, i64::MAX - 29, 30).unwrap_err(),
+            IssueError::Overflow
+        );
+        let max_tok = issue(&key, 42, Purpose::Verify, nonce, i64::MAX - 30, 30).unwrap();
+        let expect = Expect {
+            subject: Some(42),
+            purpose: Purpose::Verify,
+        };
+        let max_claims = verify(&key, &max_tok, &expect, i64::MAX - 1).unwrap();
+        assert_eq!(max_claims.expires_at(), i64::MAX);
+        assert_eq!(
+            verify(&key, &max_tok, &expect, i64::MAX).unwrap_err(),
+            VerifyError::Expired
+        );
+
+        let min_tok = issue(&key, 42, Purpose::Verify, nonce, i64::MIN, 30).unwrap();
+        let min_claims = verify(&key, &min_tok, &expect, i64::MIN).unwrap();
+        assert_eq!(min_claims.issued_at(), i64::MIN);
+        assert_eq!(min_claims.expires_at(), i64::MIN + 30);
+        assert_eq!(
+            verify(&key, &min_tok, &expect, i64::MIN + 30).unwrap_err(),
+            VerifyError::Expired
+        );
+        assert_eq!(
+            verify(&key, &min_tok, &expect, i64::MAX).unwrap_err(),
+            VerifyError::Expired
+        );
+    }
+
+    #[test]
+    fn expiry_and_clock_skew_boundaries() {
+        let key = ChallengeKey::from_bytes(&golden_key_bytes()).unwrap();
+        let issued_at = 2_000_000i64;
+        let ttl = 60i64;
+        let expires_at = issued_at + ttl;
+        let tok = issue(&key, 99, Purpose::Verify, golden_nonce(), issued_at, ttl).unwrap();
+        let expect = Expect {
+            subject: Some(99),
+            purpose: Purpose::Verify,
+        };
+
+        assert_eq!(
+            verify(&key, &tok, &expect, issued_at - 6).unwrap_err(),
+            VerifyError::NotYetValid
+        );
+        assert!(verify(&key, &tok, &expect, issued_at - 5).is_ok());
+        assert!(verify(&key, &tok, &expect, issued_at).is_ok());
+        assert!(verify(&key, &tok, &expect, expires_at - 1).is_ok());
+        assert_eq!(
+            verify(&key, &tok, &expect, expires_at).unwrap_err(),
+            VerifyError::Expired
+        );
+        assert_eq!(
+            verify(&key, &tok, &expect, expires_at + 1).unwrap_err(),
+            VerifyError::Expired
+        );
+        assert_eq!(
+            verify(&key, &tok, &expect, i64::MIN).unwrap_err(),
+            VerifyError::NotYetValid
+        );
+    }
+
+    #[test]
+    fn shape_length_cap_and_check_order_precedence() {
+        let key_bytes = golden_key_bytes();
+        let key = ChallengeKey::from_bytes(&key_bytes).unwrap();
+        let other_key = ChallengeKey::from_bytes(&[0x55u8; 32]).unwrap();
+        let issued_at = 1_700_000_000i64;
+        let expect = Expect {
+            subject: Some(123_456_789_012_345_678),
+            purpose: Purpose::Verify,
+        };
+
+        // Length cap: 512 bytes is malformed (not too_long), 513 bytes is too_long.
+        let len_512 = "a".repeat(512);
+        assert_eq!(
+            verify(&key, &len_512, &expect, issued_at).unwrap_err(),
+            VerifyError::Malformed
+        );
+        let len_513 = "a".repeat(513);
+        assert_eq!(
+            verify(&key, &len_513, &expect, issued_at).unwrap_err(),
+            VerifyError::TooLong
+        );
+        // 10 MB token string must fail fast with TooLong and no panic.
+        let ten_mb = "x".repeat(10 * 1024 * 1024);
+        assert_eq!(
+            verify(&key, &ten_mb, &expect, issued_at).unwrap_err(),
+            VerifyError::TooLong
+        );
+
+        // Uppercase hex in payload or MAC -> Malformed (before MAC check).
+        let upper_payload = GOLDEN_VERIFY_TOKEN.replacen('a', "A", 1);
+        assert_eq!(
+            verify(&other_key, &upper_payload, &expect, issued_at).unwrap_err(),
+            VerifyError::Malformed
+        );
+        let upper_mac = format!(
+            "{}.{}",
+            &GOLDEN_VERIFY_TOKEN[..GOLDEN_VERIFY_TOKEN.rfind('.').unwrap()],
+            GOLDEN_VERIFY_TOKEN[GOLDEN_VERIFY_TOKEN.rfind('.').unwrap() + 1..].to_uppercase()
+        );
+        assert_eq!(
+            verify(&key, &upper_mac, &expect, issued_at).unwrap_err(),
+            VerifyError::Malformed
+        );
+
+        // Truncated, extra segment, wrong prefix, NUL, multi-byte UTF-8 -> Malformed.
+        assert_eq!(
+            verify(
+                &key,
+                &GOLDEN_VERIFY_TOKEN[..GOLDEN_VERIFY_TOKEN.len() - 1],
+                &expect,
+                issued_at
+            )
+            .unwrap_err(),
+            VerifyError::Malformed
+        );
+        assert_eq!(
+            verify(
+                &key,
+                &format!("{GOLDEN_VERIFY_TOKEN}.00"),
+                &expect,
+                issued_at
+            )
+            .unwrap_err(),
+            VerifyError::Malformed
+        );
+        assert_eq!(
+            verify(
+                &key,
+                &GOLDEN_VERIFY_TOKEN.replacen("v1.", "v2.", 1),
+                &expect,
+                issued_at
+            )
+            .unwrap_err(),
+            VerifyError::Malformed
+        );
+        assert_eq!(
+            verify(
+                &key,
+                &GOLDEN_VERIFY_TOKEN.replacen("v1.", "V1.", 1),
+                &expect,
+                issued_at
+            )
+            .unwrap_err(),
+            VerifyError::Malformed
+        );
+        assert_eq!(
+            verify(&key, "v1.\0.\0", &expect, issued_at).unwrap_err(),
+            VerifyError::Malformed
+        );
+        assert_eq!(
+            verify(&key, "v1.🦀🦀.🦀🦀", &expect, issued_at).unwrap_err(),
+            VerifyError::Malformed
+        );
+
+        // Bad MAC beats wrong purpose, wrong subject, expired, and wrong version.
+        let wrong_expect = Expect {
+            subject: Some(999),
+            purpose: Purpose::Appeal,
+        };
+        assert_eq!(
+            verify(
+                &other_key,
+                GOLDEN_VERIFY_TOKEN,
+                &wrong_expect,
+                issued_at + 10_000
+            )
+            .unwrap_err(),
+            VerifyError::BadSignature
+        );
+
+        // Validly signed payloads with invalid inner fields -> Malformed.
+        let make_payload = |ver: u8, subj: u64, purp: u8, nonce: [u8; 16], iat: i64, exp: i64| {
+            let mut p = [0u8; PAYLOAD_LEN];
+            p[0] = ver;
+            p[1..9].copy_from_slice(&subj.to_be_bytes());
+            p[9] = purp;
+            p[10..26].copy_from_slice(&nonce);
+            p[26..34].copy_from_slice(&iat.to_be_bytes());
+            p[34..42].copy_from_slice(&exp.to_be_bytes());
+            p
+        };
+
+        // Wrong version (validly signed) beats wrong purpose.
+        let bad_ver = sign_raw_payload(
+            &key_bytes,
+            &make_payload(2, 42, 2, golden_nonce(), issued_at, issued_at + 60),
+        );
+        assert_eq!(
+            verify(&key, &bad_ver, &expect, issued_at).unwrap_err(),
+            VerifyError::Malformed
+        );
+
+        // Zero subject (validly signed) -> Malformed.
+        let zero_subj = sign_raw_payload(
+            &key_bytes,
+            &make_payload(1, 0, 1, golden_nonce(), issued_at, issued_at + 60),
+        );
+        assert_eq!(
+            verify(
+                &key,
+                &zero_subj,
+                &Expect {
+                    subject: None,
+                    purpose: Purpose::Verify
+                },
+                issued_at
+            )
+            .unwrap_err(),
+            VerifyError::Malformed
+        );
+
+        // Weak all-zero nonce (validly signed) -> Malformed.
+        let weak_nonce = sign_raw_payload(
+            &key_bytes,
+            &make_payload(1, 42, 1, [0u8; 16], issued_at, issued_at + 60),
+        );
+        assert_eq!(
+            verify(
+                &key,
+                &weak_nonce,
+                &Expect {
+                    subject: Some(42),
+                    purpose: Purpose::Verify
+                },
+                issued_at
+            )
+            .unwrap_err(),
+            VerifyError::Malformed
+        );
+
+        // Unknown purpose byte (validly signed) -> Malformed.
+        let bad_purp = sign_raw_payload(
+            &key_bytes,
+            &make_payload(1, 42, 3, golden_nonce(), issued_at, issued_at + 60),
+        );
+        assert_eq!(
+            verify(
+                &key,
+                &bad_purp,
+                &Expect {
+                    subject: Some(42),
+                    purpose: Purpose::Verify
+                },
+                issued_at
+            )
+            .unwrap_err(),
+            VerifyError::Malformed
+        );
+
+        // Non-positive TTL (expires_at <= issued_at, validly signed) -> Malformed.
+        let inverted_time = sign_raw_payload(
+            &key_bytes,
+            &make_payload(1, 42, 1, golden_nonce(), issued_at, issued_at),
+        );
+        assert_eq!(
+            verify(
+                &key,
+                &inverted_time,
+                &Expect {
+                    subject: Some(42),
+                    purpose: Purpose::Verify
+                },
+                issued_at - 1
+            )
+            .unwrap_err(),
+            VerifyError::Malformed
+        );
+
+        // Purpose mismatch beats subject mismatch and expiry.
+        assert_eq!(
+            verify(&key, GOLDEN_VERIFY_TOKEN, &wrong_expect, issued_at + 10_000).unwrap_err(),
+            VerifyError::WrongPurpose
+        );
+
+        // Subject mismatch beats not_yet_valid and expiry.
+        let wrong_subject_only = Expect {
+            subject: Some(999),
+            purpose: Purpose::Verify,
+        };
+        assert_eq!(
+            verify(
+                &key,
+                GOLDEN_VERIFY_TOKEN,
+                &wrong_subject_only,
+                issued_at + 10_000
+            )
+            .unwrap_err(),
+            VerifyError::WrongSubject
+        );
+        assert_eq!(
+            verify(
+                &key,
+                GOLDEN_VERIFY_TOKEN,
+                &wrong_subject_only,
+                issued_at - 100
+            )
+            .unwrap_err(),
+            VerifyError::WrongSubject
+        );
+    }
+
+    #[test]
+    fn tamper_every_byte_position_fails() {
+        let key = ChallengeKey::from_bytes(&golden_key_bytes()).unwrap();
+        let expect = Expect {
+            subject: Some(123_456_789_012_345_678),
+            purpose: Purpose::Verify,
+        };
+        let orig = GOLDEN_VERIFY_TOKEN.as_bytes();
+        for idx in 0..orig.len() {
+            let mut mutated = orig.to_vec();
+            mutated[idx] = match orig[idx] {
+                b'0' => b'1',
+                b'1' => b'2',
+                b'a'..=b'e' => orig[idx] + 1,
+                b'f' => b'0',
+                b'2'..=b'9' => b'0',
+                b'.' => b'-',
+                b'v' => b'w',
+                _ => b'0',
+            };
+            let s = std::str::from_utf8(&mutated).unwrap();
+            assert!(
+                verify(&key, s, &expect, 1_700_000_010).is_err(),
+                "tampering byte at index {idx} unexpectedly verified"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_sweep_reuse_and_verify_and_consume() {
+        let key = ChallengeKey::from_bytes(&golden_key_bytes()).unwrap();
+        let mut used = UsedNonces::new();
+        assert_eq!(UsedNonces::CAPACITY, 10_000);
+        assert!(used.is_empty());
+
+        let nonce = golden_nonce();
+        let t0 = 5_000_000i64;
+        let tok = issue(&key, 77, Purpose::Verify, nonce, t0, 60).unwrap();
+        let expect_ok = Expect {
+            subject: Some(77),
+            purpose: Purpose::Verify,
+        };
+        let expect_wrong_purpose = Expect {
+            subject: Some(77),
+            purpose: Purpose::Appeal,
+        };
+
+        // Bad verify must never burn the nonce.
+        assert_eq!(
+            verify_and_consume(&key, &tok, &expect_wrong_purpose, t0, &mut used).unwrap_err(),
+            ConsumeError::Verify(VerifyError::WrongPurpose)
+        );
+        assert_eq!(used.len(), 0);
+
+        // First valid consume succeeds.
+        let claims = verify_and_consume(&key, &tok, &expect_ok, t0, &mut used).unwrap();
+        assert_eq!(claims.subject(), 77);
+        assert_eq!(used.len(), 1);
+
+        // Replay before expiry fails.
+        assert_eq!(
+            verify_and_consume(&key, &tok, &expect_ok, t0 + 59, &mut used).unwrap_err(),
+            ConsumeError::Replay(ReplayError::Replayed)
+        );
+
+        // Same nonce for a different subject is distinct and succeeds.
+        let tok_other = issue(&key, 78, Purpose::Verify, nonce, t0, 60).unwrap();
+        assert!(verify_and_consume(
+            &key,
+            &tok_other,
+            &Expect {
+                subject: Some(78),
+                purpose: Purpose::Verify,
+            },
+            t0,
+            &mut used
+        )
+        .is_ok());
+        assert_eq!(used.len(), 2);
+
+        // At expiry, old token fails with Expired, and a NEW token with the same nonce+subject succeeds after sweep.
+        assert_eq!(
+            verify_and_consume(&key, &tok, &expect_ok, t0 + 60, &mut used).unwrap_err(),
+            ConsumeError::Verify(VerifyError::Expired)
+        );
+        let new_tok = issue(&key, 77, Purpose::Verify, nonce, t0 + 60, 60).unwrap();
+        assert!(verify_and_consume(&key, &new_tok, &expect_ok, t0 + 60, &mut used).is_ok());
+        assert_eq!(used.len(), 1);
+    }
+
+    #[test]
+    fn used_nonces_full_set_refuses_and_recovers_after_sweep() {
+        let key = ChallengeKey::from_bytes(&golden_key_bytes()).unwrap();
+        let mut used = UsedNonces::new();
+        let t0 = 10_000i64;
+        let expect = Expect {
+            subject: None,
+            purpose: Purpose::Verify,
+        };
+
+        for i in 0..UsedNonces::CAPACITY {
+            let mut nonce = [0u8; 16];
+            nonce[0..8].copy_from_slice(&((i as u64) + 1).to_be_bytes());
+            let ttl = if i == 0 { 30 } else { 600 };
+            let tok = issue(&key, 100, Purpose::Verify, nonce, t0, ttl).unwrap();
+            let claims = verify(&key, &tok, &expect, t0).unwrap();
+            used.consume(&claims, t0).unwrap();
+        }
+        assert_eq!(used.len(), UsedNonces::CAPACITY);
+
+        let mut extra_nonce = [0u8; 16];
+        extra_nonce[0] = 0xff;
+        let extra_tok = issue(&key, 100, Purpose::Verify, extra_nonce, t0, 600).unwrap();
+        let extra_claims = verify(&key, &extra_tok, &expect, t0).unwrap();
+        assert_eq!(
+            used.consume(&extra_claims, t0 + 29).unwrap_err(),
+            ReplayError::UsedSetFull
+        );
+        assert_eq!(used.len(), UsedNonces::CAPACITY);
+
+        // At t0 + 30, entry 0 expires and is swept, freeing 1 slot.
+        assert!(used.consume(&extra_claims, t0 + 30).is_ok());
+        assert_eq!(used.len(), UsedNonces::CAPACITY);
+    }
+
+    #[test]
+    fn privacy_sentinel_never_leaks_key_subject_nonce_or_token() {
+        let key_str = "SENTINEL-KEY-SECRET-999999999999";
+        let key = ChallengeKey::from_bytes(key_str.as_bytes()).unwrap();
+        let subject = 987_654_321_098_765_432u64;
+        let subject_str = subject.to_string();
+        let nonce = [
+            0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe, 0x13, 0x37, 0x42, 0x24, 0x99, 0x88,
+            0x77, 0x66,
+        ];
+        let nonce_hex = hex_lower(&nonce);
+        let tok = issue(&key, subject, Purpose::Verify, nonce, 1_700_000_000, 300).unwrap();
+        let expect = Expect {
+            subject: Some(subject),
+            purpose: Purpose::Verify,
+        };
+        let mut used = UsedNonces::new();
+        let claims = verify_and_consume(&key, &tok, &expect, 1_700_000_000, &mut used).unwrap();
+
+        let claims_dbg = format!("{claims:?}");
+        assert!(claims_dbg.contains("verify"));
+        assert!(claims_dbg.contains("has_subject: true"));
+        assert!(claims_dbg.contains("has_nonce: true"));
+
+        let samples = vec![
+            format!("{key:?}"),
+            claims_dbg,
+            format!("{expect:?}"),
+            format!("{used:?}"),
+            format!("{:?}", KeyError::TooShort),
+            format!("{}", KeyError::TooLong),
+            format!("{:?}", IssueError::InvalidSubject),
+            format!("{}", IssueError::WeakNonce),
+            format!("{}", IssueError::TtlTooShort),
+            format!("{}", IssueError::TtlTooLong),
+            format!("{}", IssueError::Overflow),
+            format!("{:?}", VerifyError::TooLong),
+            format!("{}", VerifyError::Malformed),
+            format!("{}", VerifyError::BadSignature),
+            format!("{}", VerifyError::WrongPurpose),
+            format!("{}", VerifyError::WrongSubject),
+            format!("{}", VerifyError::NotYetValid),
+            format!("{}", VerifyError::Expired),
+            format!("{:?}", ReplayError::Replayed),
+            format!("{}", ReplayError::UsedSetFull),
+            format!("{:?}", ConsumeError::Verify(VerifyError::BadSignature)),
+            format!("{}", ConsumeError::Replay(ReplayError::Replayed)),
+        ];
+
+        let payload_hex = tok.split('.').nth(1).unwrap();
+        let mac_hex = tok.split('.').nth(2).unwrap();
+        for sample in &samples {
+            assert!(!sample.contains(key_str), "leaked key in {sample}");
+            assert!(!sample.contains(&subject_str), "leaked subject in {sample}");
+            assert!(!sample.contains(&nonce_hex), "leaked nonce in {sample}");
+            assert!(!sample.contains(&tok), "leaked token in {sample}");
+            assert!(!sample.contains(payload_hex), "leaked payload in {sample}");
+            assert!(!sample.contains(mac_hex), "leaked mac in {sample}");
+        }
+    }
+
+    #[test]
+    fn seeded_property_sweep_20000_cases() {
+        let mut rng = XorShift64(0x5eed_cafe_1234_5678);
+        let key_a = ChallengeKey::from_bytes(&golden_key_bytes()).unwrap();
+        let key_b = ChallengeKey::from_bytes(&[0xa5u8; 48]).unwrap();
+        let mut used = UsedNonces::new();
+
+        for case in 0..20_000usize {
+            let subject = (rng.next_u64() | 1).max(1);
+            let purpose = if rng.next_u64() & 1 == 0 {
+                Purpose::Verify
+            } else {
+                Purpose::Appeal
+            };
+            let nonce = rng.next_nonce();
+            let issued_at = (rng.next_u64() % 2_000_000_000) as i64 + 1_000_000;
+            let ttl =
+                MIN_TTL_SECS + (rng.next_u64() as i64).rem_euclid(MAX_TTL_SECS - MIN_TTL_SECS + 1);
+            let expires_at = issued_at + ttl;
+
+            let token = issue(&key_a, subject, purpose, nonce, issued_at, ttl).unwrap();
+            let expect = Expect {
+                subject: Some(subject),
+                purpose,
+            };
+
+            // 1. Wrong key never verifies.
+            assert_eq!(
+                verify(&key_b, &token, &expect, issued_at).unwrap_err(),
+                VerifyError::BadSignature
+            );
+
+            // 2. Single-byte tamper at a rotating position covering all three segments fails.
+            let mut bytes = token.as_bytes().to_vec();
+            let pos = case % bytes.len();
+            bytes[pos] = match bytes[pos] {
+                b'0'..=b'8' => bytes[pos] + 1,
+                b'9' => b'a',
+                b'a'..=b'e' => bytes[pos] + 1,
+                b'f' => b'0',
+                b'.' => b'_',
+                b'v' => b'x',
+                _ => b'0',
+            };
+            let tampered = std::str::from_utf8(&bytes).unwrap();
+            assert!(verify(&key_a, tampered, &expect, issued_at).is_err());
+
+            // 3. Monotone validity window: exactly [issued_at - 5 ..= expires_at - 1].
+            assert_eq!(
+                verify(&key_a, &token, &expect, issued_at - 6).unwrap_err(),
+                VerifyError::NotYetValid
+            );
+            assert!(verify(&key_a, &token, &expect, issued_at - 5).is_ok());
+            assert!(verify(&key_a, &token, &expect, issued_at).is_ok());
+            assert!(verify(&key_a, &token, &expect, expires_at - 1).is_ok());
+            assert_eq!(
+                verify(&key_a, &token, &expect, expires_at).unwrap_err(),
+                VerifyError::Expired
+            );
+
+            // 4. Consume-after-consume is always replayed until expiry; capacity never exceeded.
+            // Sweep by using an advancing clock on a sub-stream every 50 cases so capacity stays well-exercised.
+            let base_t = 10_000_000i64 + (case as i64) * 2;
+            let replay_tok = issue(&key_a, subject, purpose, nonce, base_t, 30).unwrap();
+            let first = verify_and_consume(&key_a, &replay_tok, &expect, base_t, &mut used);
+            assert!(first.is_ok());
+            assert!(used.len() <= UsedNonces::CAPACITY);
+            assert_eq!(
+                verify_and_consume(&key_a, &replay_tok, &expect, base_t + 29, &mut used)
+                    .unwrap_err(),
+                ConsumeError::Replay(ReplayError::Replayed)
+            );
+            assert!(used.len() <= UsedNonces::CAPACITY);
+
+            if case % 500 == 0 {
+                // After expiry, old token fails with Expired and new token with same nonce+subject succeeds.
+                assert_eq!(
+                    verify_and_consume(&key_a, &replay_tok, &expect, base_t + 30, &mut used)
+                        .unwrap_err(),
+                    ConsumeError::Verify(VerifyError::Expired)
+                );
+                let fresh = issue(&key_a, subject, purpose, nonce, base_t + 30, 30).unwrap();
+                assert!(
+                    verify_and_consume(&key_a, &fresh, &expect, base_t + 30, &mut used).is_ok()
+                );
+                assert!(used.len() <= UsedNonces::CAPACITY);
+            }
+        }
+    }
+}
