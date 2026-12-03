@@ -1259,7 +1259,7 @@ mod tests {
     #[test]
     fn list_returns_every_row_ordered_by_key() {
         let conn = mem_db();
-        for (index, key) in ["extended-rules", "general-rules", "welcome"]
+        for (index, key) in ["welcome", "extended-rules", "general-rules"]
             .iter()
             .enumerate()
         {
