@@ -1,47 +1,37 @@
 {
-  "content": "Welcome {user_mention} 👋",
+  "content": "Welcome {user_mention}!",
   "embed": {
     "title": "Welcome to {server}!",
-    "description": "Hey {user_mention}, we're excited to have you here!\n\nYou are our **{member_ordinal}** member. 🎉\n\nPlease read the rules and grab your roles below to get full access.",
+    "description": "Hi {user_mention}, we are glad you are here!\n\nYou are our **{member_ordinal}** member. Please take a moment to read the rules and pick your roles.",
     "fields": [
       {
-        "name": "📜 Rules (Main)",
-        "value": "Start by reading our primary rules in {channel:rules_main}.\nThese cover server-wide behavior, Discord ToS compliance, and general expectations.",
+        "name": "Rules",
+        "value": "Start with the server rules in {channel:rules_main}. They cover how we expect everyone to behave.",
         "inline": false
       },
       {
-        "name": "📜 Rules (Extended)",
-        "value": "Then check {channel:rules_extra} for extra rules, extended guidelines, and channel-specific requirements.",
+        "name": "More rules",
+        "value": "Check {channel:rules_extra} for any extra, channel-specific rules.",
         "inline": false
       },
       {
-        "name": "🍵 Roles – General & Pings",
-        "value": "Head over to {channel:roles_general} to:\n> • Pick **general roles** (age, region, pronouns, etc.)\n> • Opt in/out of **ping roles** for announcements and events.",
+        "name": "Roles",
+        "value": "Pick your roles in {channel:roles_general}, for example your region and which announcements you want to hear about.",
         "inline": false
       },
       {
-        "name": "🍋 Roles – Extended Roles",
-        "value": "Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members a",
+        "name": "More roles",
+        "value": "Optional roles are in {channel:roles_extra}.",
         "inline": false
       },
       {
-        "name": "🛡️ Roles – More",
-        "value": "Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members an",
-        "inline": false
-      },
-      {
-        "name": "📌 Quick Tips",
-        "value": "- Be respectful and follow all rules at all times.\n- Need help? Make a ticket in {channel:tickets}.\n- Use the proper channels for each topic.",
-        "inline": false
-      },
-      {
-        "name": "💬 Community Engagement",
-        "value": "We encourage you to participate in discussions, events, and activities. Your presence makes our community stronger!",
+        "name": "Need help?",
+        "value": "Open a ticket in {channel:tickets} and a moderator will get back to you.",
         "inline": false
       }
     ],
     "footer": {
-      "text": "Welcome aboard, {username} • Total members: {member_count}"
+      "text": "Welcome aboard, {username} \u2022 Total members: {member_count}"
     },
     "author": {
       "name": "{user_mention}"

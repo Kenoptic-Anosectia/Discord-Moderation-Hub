@@ -506,12 +506,12 @@ mod tests {
     /// clearly synthetic ids: the real ones are server specific and this repo is public.
     const GENERAL_RULES: &str = r#"{
         "title": "Server Rules (General)",
-        "description": "Be kind and respectful. Follow Discord's Terms of Service. Admins and moderators have final say; listen to them. No spam: no emotes, repeated characters, stickers, GIFs, etc. Some channels are age-restricted. Age verification may be required; refusal = kick, knowingly underage = permanent ban. Check pins in new channels for channel-specific rules. Respect pronouns, gender, orientation, race, citizenship, etc. No discrimination. Use a custom profile: at minimum a non-default PFP. Staff may ask you to change it; refusal = kick. Rules are guided by common sense: just behave.",
+        "description": "Be kind and respectful. Follow Discord's Terms of Service. Admins and moderators have final say; listen to them. No spam: no emotes, repeated characters, stickers, GIFs, etc. Age-restricted channels require age verification; refusing verification means no access to those channels. Check pins in new channels for channel-specific rules. Respect pronouns, gender, orientation, race, citizenship, etc. No discrimination. Use a custom profile: at minimum a non-default PFP. Staff may ask you to change it; refusal = kick. Rules are guided by common sense: just behave.",
         "color": 5793266,
         "fields": [
             {
                 "name": "📌 Key Points",
-                "value": "• Follow Discord TOS\n• Mods/admins have final say\n• No spam of any kind\n• 18+ only; age checks enforced\n• Check channel pins for extra rules\n• Respect identities; no discrimination\n• Non-default PFP required\n• Common sense applies",
+                "value": "• Follow Discord TOS\n• Mods/admins have final say\n• No spam of any kind\n• Age-restricted channels need verification\n• Check channel pins for extra rules\n• Respect identities; no discrimination\n• Non-default PFP required\n• Common sense applies",
                 "inline": false
             }
         ],
@@ -519,34 +519,34 @@ mod tests {
     }"#;
 
     /// The Extended Rules embed of the old YAGPDB bot, rebuilt from `YAG:199-248`.
-    /// The safeword emoji ids and the staff role id are synthetic.
+    /// The status emoji ids and the staff role id are synthetic.
     const EXTENDED_RULES: &str = r#"{
         "title": "Extended Rules",
         "color": 15525061,
         "fields": [
             {
-                "name": "⚠️ General Extended Rules",
-                "value": "Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members and follow the guidelines for each channel. Moderators ",
+                "name": "⚠️ Age-Restricted Channels",
+                "value": "Every general server rule also applies in age-restricted channels.\n\nAccess to these channels requires age verification. Read the channel topic and the pinned messages before posting, because each channel can add its own requirements.\n\nStatus emotes used by moderators:\n<:Status_Green:1000000000000000001> = \"Resolved; no further action needed.\"\n<:Status_Yellow:1000000000000000002> = \"Under review. Please pause the discussion until a moderator replies.\"\n<:Status_Red:1000000000000000003> = \"Urgent. A moderator is needed right away.\"\n\nIf a request for help goes unanswered, mention <@&1000000000000000004> and describe the situation briefly.",
                 "inline": false
             },
             {
-                "name": "🎭 Role Selection (Pick ONE)",
-                "value": "Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respect",
+                "name": "🎭 Roles and Permissions",
+                "value": "Choose the notification roles that match your interests and change them whenever you like.\n\nMember: Standard access to the community channels. Can change their own nickname within the nickname rules.\n\nContributor: Everything a Member can do, plus access to the project discussion and planning channels. Expected to keep threads on topic.\n\nGuest: Read access and limited posting while an account is new or still being reviewed. Some permissions, such as free nickname changes, are not available yet.\n\nVolunteer: Takes part in community events and helps new members find the right channel. Requests for this role are reviewed by the moderators, and the role can be removed at any time if the expectations above are no longer met.",
                 "inline": false
             },
             {
-                "name": "❤️ Consent & Safety",
-                "value": "Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respe",
+                "name": "🤝 Respect and Safety",
+                "value": "Treat every member with courtesy. If someone asks you to stop, you stop immediately. Violations lead to moderator action.\n\nDo not share personal information about other people, including real names, addresses, or private messages, without their permission. Keep heated disagreements out of public channels and take them to direct messages or to the moderators.\n\nNo content involving minors in any channel, including reposted links. Violation = immediate ban, no negotiation.",
                 "inline": false
             },
             {
-                "name": "🩹 Additional Guidelines",
-                "value": "Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a questio",
+                "name": "📋 Reports and Follow-up",
+                "value": "Report problems to the moderators as soon as you notice them. Quick reports help us keep the community safe for everyone.\n\nIf a report is not handled, the member who reported it may contact a moderator again. After a first warning, repeated problems are escalated to a temporary or permanent removal depending on severity and history.\n\nIf a member asks not to be addressed by a particular nickname or title, respect that. Channels marked as casual are intended for relaxed conversation; use special titles only when everyone present agrees.\n\nIf you see someone with a <:Status_Red:1000000000000000003> next to their name, be patient with them because they may need support. If needed, mention <@&1000000000000000004>.",
                 "inline": false
             },
             {
-                "name": "🍋🍵 Protocol and Conduct",
-                "value": "Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members and follow the guidelines for each channel. Moderators have the final say and are happy to help if you have a question. Please be respectful to other members and follow the guidelines for each channel. Mode",
+                "name": "🔖 Channel Prefixes and Etiquette",
+                "value": "Off-topic posts are generally not allowed in project channels. Members may only post off-topic in the channels marked for it. If someone ignores this, contact <@&1000000000000000004>.\n\nChannel prefixes:\n🍋 = Focused channel: moderators enforce the channel topic closely (stay on topic; off-topic posts are removed).\n🍵 = Casual channel: moderators do NOT enforce the topic. If you want to continue a long personal discussion with another member, move it to direct messages or to a focused channel, not into the 🍵 channel.\n🍋 + 🍵 = Mixed channel: a blend of focused and casual. Moderators enforce less strictly, but members should still stay respectful. If a project discussion starts in a mixed channel, members MUST follow the topic rules during that discussion.",
                 "inline": false
             }
         ]
@@ -1041,7 +1041,7 @@ mod tests {
     }
 
     /// A newline is not a control character that is refused: a rules post is
-    /// written with line breaks, and the real extended rules embed uses them.
+    /// written with line breaks, and the real Extended Rules embed uses them.
     #[test]
     fn a_newline_is_allowed() {
         let template = expect_ok(r#"{"fields":[{"name":"a","value":"one\ntwo"}]}"#);

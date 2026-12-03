@@ -1226,7 +1226,6 @@ mod tests {
         map.insert_channel("rules_extra", RULES_CHANNEL);
         map.insert_channel("roles_general", RULES_CHANNEL);
         map.insert_channel("roles_extra", RULES_CHANNEL);
-        map.insert_channel("roles_more", RULES_CHANNEL);
         map.insert_channel("tickets", RULES_CHANNEL);
         map.insert_role("member", MEMBER_ROLE);
         map

@@ -2018,7 +2018,14 @@ mod tests {
 
         let mut other = record(HASH_A);
         other.key = "extended-rules".to_string();
-        let result = apply(&conn, &Plan::Create { key: "extended-rules" }, &other, 2);
+        let result = apply(
+            &conn,
+            &Plan::Create {
+                key: "extended-rules",
+            },
+            &other,
+            2,
+        );
         assert_eq!(result.unwrap_err(), RepoError::Sqlite);
         // The row was not written.
         assert!(get(&conn, "extended-rules").unwrap().is_none());
