@@ -2617,4 +2617,74 @@ mod tests {
             assert_oracle(&h, &u, &days, &uses, &format!("stream {stream} recovered"));
         }
     }
+
+    #[test]
+    fn forward_spike_resets_backward_counter() {
+        let s = live("30", "500");
+        let anchor = 5_000_i64;
+        let back = anchor - 4_097;
+        let spike = anchor + 4_097;
+        let at = |day: i64| day * 86_400;
+
+        let h = record_join(&History::new(&s), at(anchor), at(anchor), &s);
+        assert_eq!(h.newest_day(), Some(5_000));
+        assert_eq!(h.get(5_000).map(|p| p.joins), Some(1));
+        assert_eq!(h.clock_fault(), None);
+        assert_eq!(h.pending_hits, 0);
+
+        // Backward observation: hit 1. Refused. History kept.
+        let hit1 = record_join(&h, at(back), at(back), &s);
+        assert_eq!(hit1.pending_hits, 1);
+        assert_eq!(hit1.pending_day, Some(903));
+        assert_eq!(
+            hit1.clock_fault().map(|fault| fault.code()),
+            Some("clock_backward_jump")
+        );
+        assert_eq!(hit1.get(5_000).map(|p| p.joins), Some(1));
+        assert_eq!(hit1.newest_day(), Some(5_000));
+        assert!(hit1.get(903).is_none());
+
+        // Forward spike resets the backward counter.
+        let spiked = record_join(&hit1, at(spike), at(spike), &s);
+        assert_eq!(spiked.pending_hits, 0);
+        assert_eq!(spiked.pending_day, None);
+        assert_eq!(
+            spiked.clock_fault().map(|fault| fault.code()),
+            Some("clock_future_jump")
+        );
+        assert_eq!(spiked.get(5_000).map(|p| p.joins), Some(1));
+        assert_eq!(spiked.newest_day(), Some(5_000));
+        assert!(spiked.get(9_097).is_none());
+
+        // Backward observation: hit 1 again, not a continuation of the pre-spike hit.
+        let again = record_join(&spiked, at(back), at(back), &s);
+        assert_eq!(again.pending_hits, 1);
+        assert_eq!(
+            again.clock_fault().map(|fault| fault.code()),
+            Some("clock_backward_jump")
+        );
+        assert_eq!(again.get(5_000).map(|p| p.joins), Some(1));
+        assert_eq!(again.newest_day(), Some(5_000));
+        assert!(again.get(903).is_none());
+
+        // Hit 2: still refused, history kept.
+        let hit2 = record_join(&again, at(back), at(back), &s);
+        assert_eq!(hit2.pending_hits, 2);
+        assert_eq!(
+            hit2.clock_fault().map(|fault| fault.code()),
+            Some("clock_backward_jump")
+        );
+        assert_eq!(hit2.get(5_000).map(|p| p.joins), Some(1));
+        assert_eq!(hit2.newest_day(), Some(5_000));
+        assert!(hit2.get(903).is_none());
+        assert_eq!(hit2.day_count(), 1);
+
+        // Hit 3: adopts. Day 5000 is newer than now + 1, so it is dropped.
+        let adopted = record_join(&hit2, at(back), at(back), &s);
+        assert_eq!(adopted.pending_hits, 0);
+        assert_eq!(adopted.clock_fault(), None);
+        assert!(adopted.get(5_000).is_none());
+        assert_eq!(adopted.get(903).map(|p| p.joins), Some(1));
+        assert_eq!(adopted.newest_day(), Some(903));
+    }
 }
