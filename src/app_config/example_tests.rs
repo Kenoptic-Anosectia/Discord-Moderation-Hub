@@ -58,10 +58,17 @@ fn uncommented_example_parses_without_unknown_keys() {
 }
 
 #[test]
-fn toml_omits_secrets_and_bootstrap_assignments() {
+fn examples_omit_nonpublic_secrets_and_toml_omits_bootstrap() {
+    let dotenv_comments = DOTENV
+        .lines()
+        .filter(|line| line.trim_start().starts_with('#'));
     assert!(
-        !CONFIG.split(|c| !key_char(c)).any(is_secret_key),
-        "the TOML example mentions a secret key"
+        !CONFIG
+            .lines()
+            .chain(dotenv_comments)
+            .flat_map(|line| line.split(|c| !key_char(c)))
+            .any(is_secret_key),
+        "a public example documents a secret key outside the token assignment"
     );
     assert!(
         !CONFIG.lines().any(|line| {
@@ -101,7 +108,12 @@ fn has_private_locator(text: &str) -> bool {
         .any(|word| {
             let public_filename = matches!(
                 word,
-                "env" | "config.toml" | "config.example.toml" | "TICKET-CREATION.md"
+                "config.toml"
+                    | "config.example.toml"
+                    | "TICKET-CREATION.md"
+                    | "core.sqlite"
+                    | "reaction_roles.sqlite"
+                    | "tickets.sqlite"
             );
             !public_filename
                 && (word.eq_ignore_ascii_case("localhost")
