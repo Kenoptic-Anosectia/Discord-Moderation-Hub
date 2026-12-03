@@ -30,7 +30,7 @@ Library-only foundations with no feature of their own: K02 jobs, K04 grant execu
 
 ### Rules embeds (epic EM1 — policy/library only, no runtime (not wired))
 1. **What:** Will let staff publish rules embeds as managed, editable posts. Mode key `EMBEDS_MODE=off|shadow|live`: to be added by the wiring card; not read by any module today.
-2. **Pre-checks (owner):** YAGPDB two CCs post the General and Extended rules embeds; save their text. Key named by EM1 for the wiring card: `EMBED_TEMPLATE_DIR`.
+2. **Pre-checks (owner):** YAGPDB two CCs post the General and Extended (age-restricted) rules embeds; save their text. Key named by EM1 for the wiring card: `EMBED_TEMPLATE_DIR`.
 3. **Shadow:** NOT YET POSSIBLE: needs runtime card EM2 (with W3). Will be: `EMBEDS_MODE=shadow`; SKYNET loads templates and logs what it would post; compare fields with YAGPDB.
 4. **Handover:** NOT YET POSSIBLE: needs runtime card EM2. Will be: (a) delete/disable the YAGPDB rules CCs, (b) set `EMBEDS_MODE=live`, then run `/embed post` (planned EM2 command; it does not exist).
 5. **Rollback:** NOT YET POSSIBLE: needs runtime card EM2. Will be: `EMBEDS_MODE=off`, re-create the YAGPDB CCs from the saved text.

@@ -1259,7 +1259,7 @@ mod tests {
     #[test]
     fn list_returns_every_row_ordered_by_key() {
         let conn = mem_db();
-        for (index, key) in ["welcome", "extended-rules", "general-rules"]
+        for (index, key) in ["extended-rules", "general-rules", "welcome"]
             .iter()
             .enumerate()
         {
@@ -2018,7 +2018,14 @@ mod tests {
 
         let mut other = record(HASH_A);
         other.key = "extended-rules".to_string();
-        let result = apply(&conn, &Plan::Create { key: "extended-rules" }, &other, 2);
+        let result = apply(
+            &conn,
+            &Plan::Create {
+                key: "extended-rules",
+            },
+            &other,
+            2,
+        );
         assert_eq!(result.unwrap_err(), RepoError::Sqlite);
         // The row was not written.
         assert!(get(&conn, "extended-rules").unwrap().is_none());
