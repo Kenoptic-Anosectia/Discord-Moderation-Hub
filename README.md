@@ -1,139 +1,97 @@
 # Discord // Moderation Hub
 
-Discord // Moderation Hub is a custom Discord bot built for a specific private server environment using Rust, [Poise](https://github.com/serenity-rs/poise), and [Serenity](https://github.com/serenity-rs/serenity). It handles moderation logging, role workflows, age-verification support tools, reaction roles, and other server-specific utility systems.
+[![Rust](https://github.com/Kenoptic-Anosectia/Discord-Moderation-Hub/actions/workflows/rust.yml/badge.svg)](https://github.com/Kenoptic-Anosectia/Discord-Moderation-Hub/actions/workflows/rust.yml)
 
-## Important
+Discord // Moderation Hub is a custom Discord bot for one private community, written in Rust with
+[Poise](https://github.com/serenity-rs/poise) and [Serenity](https://github.com/serenity-rs/serenity).
+It brings moderation logging, role workflows, support tickets and several community features into a
+single service that I run myself.
 
-## This bot is **not** a generic drag-and-drop public bot.
+## Not a drop-in public bot
 
-This codebase was built explicitly for **my server**, with **my role structure**, **my channel layout**, **my moderation flow**, and **my hardcoded server IDs** in mind.
+This code was written for **my server**: its roles, channels, moderation flow and workflows. It will
+not work correctly in another server without changes, and it is best read as a **reference
+implementation** or starting point, not a ready-made package.
 
-If someone else wants to use this code:
-- It will **not** work correctly as-is.
-- It is **not** plug-and-play.
-- It will require manual changes before it can be used in another server.
-- The most obvious required changes are things like **role IDs**, **channel IDs**, **log channel IDs**, **ticket category IDs**, and any other guild-specific constants.
-- Some command behavior also assumes server-specific moderation logic and server-specific workflow expectations.
+A separate, general-purpose public edition is **planned**. It is only an idea at this stage, not a
+commitment, and it has no schedule or promised features. If it happens it will live in its own
+repository, and nothing in this one should be read as a promise about it.
 
-In other words: this repository is best treated as a **reference implementation** or **starting point**, not a ready-made public bot package.
+## What it does
 
-## What the bot does
+Feature status is described honestly, because much of the work is built and tested but not yet switched on.
 
-The bot currently includes or is being built to include systems such as:
+| Area | Status |
+| --- | --- |
+| Event logging: message edits and deletions, voice, invites, roles, joins, leaves, bans, AutoMod | Live |
+| Staff-authorized age-role command ([details](docs/age-role-command.md)) | Live |
+| Support tickets with verified, restorable archives | Available, off by default |
+| Reaction roles (`/reactionrole` command and reaction bindings) | Live |
+| Welcome messages and join roles, managed rules embeds | Available, off by default |
+| Flash-media expiry timer, bump reminders, member-triggered role snapshot and restore ("safeword") | Available, off by default |
+| Audit-log retry queue (re-sends log entries that failed to post) | Available, off by default |
+| Role commands and menus, temporary voice rooms, XP and levels, activity statistics | Built and tested, not yet connected |
+| Moderation case records and commands, starboard | Built and tested, not yet connected |
+| Raid detection, join screening, role memory (decision logic only) | Built and tested, not yet connected |
 
-- Moderation and server event logging
-- Message delete and edit logging
-- Voice state logging
-- Invite logging
-- Role create, update, and delete logging
-- Member join, leave, kick, ban, and unban logging
-- AutoMod rule logging
-- Age-verification support commands
-- Reaction role backend with slash commands
-- Ticket-related support tooling
+"Off by default" means a feature does nothing until it is enabled in configuration. Most optional
+features have three modes: `off`, `shadow` (observe and report without acting) and `live`.
+Support tickets are switched on with a single `TICKETS_ENABLED` setting. Reaction roles are always
+on: `REACTION_ROLES_MODE` only chooses which implementation handles them, `off` (the default) keeps
+the original handlers and `live` replaces them with the newer one; `shadow` is refused.
 
-Several systems are tightly integrated with the structure of the target server, which is why reuse in other communities requires adaptation.
+## How it is built
+
+- **Decisions are separate from Discord.** The logic that decides what should happen is kept in
+  plain functions with no network or clock access, and the code that talks to Discord and the
+  database sits behind small interfaces. This keeps the decisions testable offline.
+- **Fail closed.** A missing, malformed or ambiguous setting turns a feature off or refuses the
+  action instead of guessing.
+- **Durable by design.** State is stored in SQLite with versioned migrations, and background work
+  runs through a persistent job queue with bounded retries.
+- **Tested.** More than 3,100 automated tests (unit and integration). Continuous integration on
+  GitHub runs formatting checks, a locked-dependency build and the test suite on Linux with a pinned
+  Rust version (1.99.1). Strict Clippy lints are also run locally before changes are merged.
+- **Documented.** `docs/architecture.md` explains the code layout with diagrams, and
+  `docs/verification/` has a design and test note for most features.
 
 ## Tech stack
 
-- Rust
-- Poise
-- Serenity
-- Tokio
-- SQLite via `tokio-rusqlite` and `rusqlite`
-- dotenvy
-- serde / serde_json
+Rust, Poise, Serenity, Tokio, SQLite (`rusqlite` and `tokio-rusqlite`), `reqwest`, `ring`, serde.
 
 ## Setup
 
-### 1. Clone the repository
+Requirements: Rust 1.99.1 (the version pinned in the CI workflow) and a Discord bot application.
 
 ```bash
 git clone https://github.com/Kenoptic-Anosectia/Discord-Moderation-Hub
-cd discord-moderation-hub
+cd Discord-Moderation-Hub
+cp .env.example .env     # then set DISCORD_TOKEN
+cargo run --release
 ```
 
-### 2. Create a `.env`
+`.env.example` documents every setting. Server-specific values such as role, channel and category
+IDs are read from environment settings, not hardcoded in the source, and the placeholders in that
+file are not usable values. Optional features stay off until you set their mode. Never commit your
+`.env`; it holds the bot token.
 
-Create a `.env` file in the project root:
-
-```env
-DISCORD_TOKEN=your_bot_token_here
-```
-
-### 3. Update server-specific constants
-
-Before compiling or running the bot, you must update all hardcoded IDs in the source code to match your own server.
-
-This includes things such as:
-- Role IDs
-- Channel IDs
-- Log channel IDs
-- Ticket category IDs
-- Any moderation-specific or workflow-specific constants
-
-If you skip this step, parts of the bot will break, point to the wrong places, or silently fail.
-
-### Staff-authorized age-role command
-
-Configure `STAFF_ROLE_ID`, `AGE_ROLE_1` and `AGE_ROLE_2` in your local `.env`
-(see `.env.example`; the values there are placeholders, not usable configuration).
-`/age-verified user:<member>` requires the caller to hold the configured staff
-role **in the invoking server**. Caller Manage Roles, Administrator or server
-ownership alone does not authorize it; staff members do not need Manage Roles.
-The bot still needs Manage Roles and Discord must permit it to assign the roles.
-
-`STAFF_ROLE_ID` is required for this command, but remains optional for existing
-logger/reaction functionality. Missing, malformed, zero, @everyone or nonexistent
-staff-role configuration disables the command safely. Grant roles must exist in
-the invoking server and cannot be zero, @everyone or the configured staff role.
-No role's semantic meaning needs to be identified or renamed.
-
-Each authorized invocation requests **both** configured roles, `AGE_ROLE_1` then
-`AGE_ROLE_2`, additively. It never replaces unrelated roles. Already-held roles
-and deliberate repeated invocations are supported, including restoring either
-configured role after manual removal. Staff can remove channel access manually
-later; there is no revocation database or separate restore command.
-
-Replies are private and deferred before network work. Grants are two sequential
-Discord requests, **not an atomic transaction**. A first failure stops the pair;
-a second failure reports that the first request succeeded. There is no automatic
-rollback/removal. A failed network response can leave Discord's final state
-uncertain, so inspect the member before retrying. No full success is reported
-unless both requests succeeded. Reply failures propagate a sanitized error.
-
-The generated command no longer has a caller Manage Roles permission/visibility
-gate. Existing Discord registrations or server-level command overrides may need
-an authorized future refresh; this change does not register commands or deploy.
-
-## Build and run
+To run the checks:
 
 ```bash
-cargo run
+cargo fmt --all -- --check
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
 ```
 
-For a release build:
+## Before you reuse it
 
-```bash
-cargo build --release
-```
-
-## Notes for reuse
-
-Anyone adapting this bot for another server should expect to:
-- replace all guild-specific constants,
-- review permissions on every slash command,
-- adjust logging expectations,
-- update ticket flow behavior,
-- update role logic,
-- and test every command in a staging server before production use.
-
-Again, this project was not designed as a universal public bot template. It was designed around one specific server’s operational needs.
+Expect to review the permissions on every command, adjust the logging, ticket and role behavior to
+your server, and test everything in a staging server before production use.
 
 ## Project status
 
-This bot is actively being refined and expanded. Some systems are complete, some are in progress, and some are intentionally scaffolded in stages while the server workflow is finalized.
+Actively developed. Features are added in small, tested steps and switched on one at a time.
 
 ## License
 
-This repository is licensed under the MIT License unless otherwise noted.
+MIT. See [LICENSE](LICENSE).

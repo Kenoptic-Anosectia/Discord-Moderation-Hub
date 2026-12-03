@@ -1,8 +1,12 @@
+#[cfg(test)]
+use std::env;
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fmt;
+#[cfg(test)]
 use std::path::PathBuf;
-use std::{env, ffi::OsStr};
 
+use crate::app_config::startup;
 use crate::settings::parse_id_list;
 use crate::tickets::{
     policy::Settings,
@@ -11,6 +15,7 @@ use crate::tickets::{
 use crate::Error;
 
 /// Name of the environment file the bot looks for.
+#[cfg(test)]
 pub const ENV_FILE_NAME: &str = ".env";
 
 /// Why the environment file could not be loaded.
@@ -18,6 +23,7 @@ pub const ENV_FILE_NAME: &str = ".env";
 /// The variants are stable codes: they never carry the offending value or any
 /// other user supplied text, so the reason can be logged safely.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum EnvFileError {
     /// No environment file was found in the start directory or any of its parents.
     NotFound,
@@ -25,6 +31,7 @@ pub enum EnvFileError {
     Unreadable,
 }
 
+#[cfg(test)]
 impl fmt::Display for EnvFileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -38,6 +45,7 @@ impl fmt::Display for EnvFileError {
     }
 }
 
+#[cfg(test)]
 impl std::error::Error for EnvFileError {}
 
 /// Loads the environment file for the current working directory.
@@ -53,6 +61,7 @@ impl std::error::Error for EnvFileError {}
 /// The real process environment wins: a value that is already set in the
 /// environment is never replaced by the file. Only variables that the
 /// environment does not hold are taken from the file.
+#[cfg(test)]
 pub fn load_env() -> Result<PathBuf, EnvFileError> {
     dotenvy::dotenv().map_err(env_file_error)
 }
@@ -61,6 +70,7 @@ pub fn load_env() -> Result<PathBuf, EnvFileError> {
 ///
 /// The reason is a code: it never carries the path of the file or any text
 /// that came from it.
+#[cfg(test)]
 fn env_file_error(error: dotenvy::Error) -> EnvFileError {
     if error.not_found() {
         EnvFileError::NotFound
@@ -153,32 +163,44 @@ impl fmt::Debug for Config {
 }
 
 impl Config {
+    #[cfg(test)]
     pub fn from_env() -> Result<Self, Error> {
+        Self::from_lookup(&startup::process_env)
+    }
+
+    pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, Error> {
+        let optional = |key: &str| optional_string(lookup, key);
+        // Keep the original OsString when UTF-8 lookup could not represent a set value.
+        // Retention and core privacy settings distinguish that case from an absent setting.
+        let raw = |key: &str| {
+            lookup(key)
+                .map(OsString::from)
+                .or_else(|| startup::raw_env(key))
+        };
         let (tickets, ticket_archive_retention) =
-            match ticket_configuration(optional_string, env::var_os(RETENTION_DAYS_KEY).as_deref())
-            {
+            match ticket_configuration(optional, raw(RETENTION_DAYS_KEY).as_deref()) {
                 Ok(configuration) => configuration,
                 Err(message) => {
                     eprintln!("{message}");
                     (None, RetentionPolicy::Disabled)
                 }
             };
-        let core = core_settings(|key| env::var_os(key));
+        let core = core_settings(raw);
         for message in core.messages() {
             eprintln!("{message}");
         }
         Ok(Self {
-            discord_token: required_string("DISCORD_TOKEN")?,
-            log_channel_id: required_discord_id("LOG_CHANNEL_ID")?,
-            age_role_1: required_u64("AGE_ROLE_1")?,
-            age_role_2: required_u64("AGE_ROLE_2")?,
-            reaction_role_db_path: optional_string("REACTION_ROLE_DB_PATH")
+            discord_token: required_string(&startup::process_env, "DISCORD_TOKEN")?,
+            log_channel_id: required_discord_id(lookup, "LOG_CHANNEL_ID")?,
+            age_role_1: required_u64(lookup, "AGE_ROLE_1")?,
+            age_role_2: required_u64(lookup, "AGE_ROLE_2")?,
+            reaction_role_db_path: optional("REACTION_ROLE_DB_PATH")
                 .unwrap_or_else(|| "reaction_roles.sqlite".to_string()),
             // Invalid staff configuration disables the command, not the logger.
-            staff_role_id: parse_staff_role(optional_string("STAFF_ROLE_ID").as_deref()),
+            staff_role_id: parse_staff_role(optional("STAFF_ROLE_ID").as_deref()),
             tickets,
             ticket_archive_retention,
-            ticket_privacy_lockdown: optional_string("TICKETS_ENABLED").as_deref() == Some("true"),
+            ticket_privacy_lockdown: optional("TICKETS_ENABLED").as_deref() == Some("true"),
             core_db_path: core.core_db_path,
             guild_id: core.guild_id,
             staff_alert_channel_id: core.staff_alert_channel_id,
@@ -221,9 +243,9 @@ fn ticket_configuration(
     Ok((ticket_settings(lookup), retention))
 }
 
-fn required_string(key: &str) -> Result<String, Error> {
+fn required_string(lookup: &dyn Fn(&str) -> Option<String>, key: &str) -> Result<String, Error> {
     let value =
-        env::var(key).map_err(|_| format!("Missing required environment variable: {}", key))?;
+        lookup(key).ok_or_else(|| format!("Missing required environment variable: {}", key))?;
 
     if value.trim().is_empty() {
         return Err(format!("Environment variable {} cannot be empty", key).into());
@@ -232,12 +254,12 @@ fn required_string(key: &str) -> Result<String, Error> {
     Ok(value)
 }
 
-fn optional_string(key: &str) -> Option<String> {
-    env::var(key).ok().filter(|v| !v.trim().is_empty())
+fn optional_string(lookup: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<String> {
+    lookup(key).filter(|v| !v.trim().is_empty())
 }
 
-fn required_u64(key: &str) -> Result<u64, Error> {
-    let raw = required_string(key)?;
+fn required_u64(lookup: &dyn Fn(&str) -> Option<String>, key: &str) -> Result<u64, Error> {
+    let raw = required_string(lookup, key)?;
     raw.parse::<u64>()
         .map_err(|_| format!("Environment variable {} must be a valid u64", key).into())
 }
@@ -281,14 +303,17 @@ impl fmt::Display for ConfigValueError {
 
 impl std::error::Error for ConfigValueError {}
 
-/// Reads a required Discord id from the environment.
+/// Reads a required Discord id from the settings lookup.
 ///
 /// A Discord id is a snowflake: a non-zero unsigned 64 bit number. Zero is not
 /// a usable id, so a variable set to zero is treated the same way as a missing
 /// or unparsable one: the configuration does not load and the bot refuses to
 /// start instead of pointing its logger at a channel that does not exist.
-fn required_discord_id(key: &'static str) -> Result<u64, Error> {
-    let raw = required_string(key)?;
+fn required_discord_id(
+    lookup: &dyn Fn(&str) -> Option<String>,
+    key: &'static str,
+) -> Result<u64, Error> {
+    let raw = required_string(lookup, key)?;
     parse_discord_id(&raw).map_err(|code| Box::new(ConfigValueError { key, code }) as Error)
 }
 
