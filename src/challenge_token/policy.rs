@@ -443,14 +443,14 @@ fn decode_hex_nibble(byte: u8) -> Option<u8> {
 }
 
 fn decode_hex_lower<const N: usize>(hex: &str) -> Option<[u8; N]> {
-    let raw = hex.as_bytes();
-    if raw.len() != N * 2 {
+    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() || pairs.len() != N {
         return None;
     }
     let mut out = [0u8; N];
-    for (slot, pair) in out.iter_mut().zip(raw.chunks_exact(2)) {
-        let hi = decode_hex_nibble(pair[0])?;
-        let lo = decode_hex_nibble(pair[1])?;
+    for (slot, &[hi_byte, lo_byte]) in out.iter_mut().zip(pairs) {
+        let hi = decode_hex_nibble(hi_byte)?;
+        let lo = decode_hex_nibble(lo_byte)?;
         *slot = (hi << 4) | lo;
     }
     Some(out)
