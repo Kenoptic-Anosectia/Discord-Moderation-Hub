@@ -1,7 +1,13 @@
-//! Pure signed one-time challenge token policy (RED stage: stubs + tests).
+//! Pure signed one-time challenge token policy.
 //!
 //! Discord-free. No serenity type, no I/O, no clock read, no randomness.
-//! Nonces and unix-second timestamps are injected by the caller.
+//! Nonces and unix-second timestamps are injected by the caller. Every `Debug`
+//! and `Display` implementation prints codes, counts or presence booleans only:
+//! never a key, token, subject id, nonce or timestamp.
+//!
+//! Callers performing a real verification or appeal MUST call
+//! [`verify_and_consume`]. [`verify`] alone does not record the nonce and is
+//! intended for display or pre-flight inspection only.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -69,8 +75,16 @@ pub struct ChallengeKey {
 
 impl ChallengeKey {
     /// Builds a challenge key from raw secret bytes (`MIN_KEY_LEN..=MAX_KEY_LEN`).
-    pub fn from_bytes(_bytes: &[u8]) -> Result<Self, KeyError> {
-        Err(KeyError::TooShort)
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, KeyError> {
+        if bytes.len() < MIN_KEY_LEN {
+            return Err(KeyError::TooShort);
+        }
+        if bytes.len() > MAX_KEY_LEN {
+            return Err(KeyError::TooLong);
+        }
+        Ok(Self {
+            inner: hmac::Key::new(hmac::HMAC_SHA256, bytes),
+        })
     }
 }
 
@@ -81,8 +95,12 @@ impl fmt::Debug for ChallengeKey {
 }
 
 /// Crate-private HMAC-SHA256 helper pinned by RFC 4231 test vectors.
-pub(crate) fn mac(_key: &[u8], _data: &[u8]) -> [u8; MAC_LEN] {
-    [0u8; MAC_LEN]
+pub(crate) fn mac(key: &[u8], data: &[u8]) -> [u8; MAC_LEN] {
+    let signing_key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let tag = hmac::sign(&signing_key, data);
+    let mut out = [0u8; MAC_LEN];
+    out.copy_from_slice(tag.as_ref());
+    out
 }
 
 /// Bound purpose of a challenge token.
@@ -358,9 +376,37 @@ impl UsedNonces {
         self.entries.is_empty()
     }
 
+    /// Removes every recorded entry whose `expires_at <= now`.
+    pub fn sweep(&mut self, now: i64) {
+        while let Some(&(expires_at, subject, nonce)) = self.by_expiry.first() {
+            if expires_at <= now {
+                self.by_expiry.pop_first();
+                self.entries.remove(&(subject, nonce));
+            } else {
+                break;
+            }
+        }
+    }
+
     /// Records a token's `(subject, nonce)` until its `expires_at`.
-    pub fn consume(&mut self, _claims: &Claims, _now: i64) -> Result<(), ReplayError> {
-        Err(ReplayError::UsedSetFull)
+    ///
+    /// Sweeps expired entries first. Fails closed with [`ReplayError::UsedSetFull`]
+    /// if the table is full of unexpired entries.
+    pub fn consume(&mut self, claims: &Claims, now: i64) -> Result<(), ReplayError> {
+        self.sweep(now);
+        let key = (claims.subject, claims.nonce);
+        if self.entries.contains_key(&key) {
+            return Err(ReplayError::Replayed);
+        }
+        if self.entries.len() >= Self::CAPACITY {
+            return Err(ReplayError::UsedSetFull);
+        }
+        if claims.expires_at > now {
+            self.entries.insert(key, claims.expires_at);
+            self.by_expiry
+                .insert((claims.expires_at, claims.subject, claims.nonce));
+        }
+        Ok(())
     }
 }
 
@@ -373,37 +419,189 @@ impl fmt::Debug for UsedNonces {
     }
 }
 
+fn mac_message(payload: &[u8; PAYLOAD_LEN]) -> [u8; DOMAIN_SEPARATOR.len() + PAYLOAD_LEN] {
+    let mut buf = [0u8; DOMAIN_SEPARATOR.len() + PAYLOAD_LEN];
+    buf[..DOMAIN_SEPARATOR.len()].copy_from_slice(DOMAIN_SEPARATOR);
+    buf[DOMAIN_SEPARATOR.len()..].copy_from_slice(payload);
+    buf
+}
+
+fn push_hex_lower(bytes: &[u8], out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_lower<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    let raw = hex.as_bytes();
+    if raw.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (slot, pair) in out.iter_mut().zip(raw.chunks_exact(2)) {
+        let hi = decode_hex_nibble(pair[0])?;
+        let lo = decode_hex_nibble(pair[1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn read_u64_be(slice: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(slice);
+    u64::from_be_bytes(buf)
+}
+
+fn read_i64_be(slice: &[u8]) -> i64 {
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(slice);
+    i64::from_be_bytes(buf)
+}
+
 /// Issues a signed challenge token.
 pub fn issue(
-    _key: &ChallengeKey,
-    _subject: u64,
-    _purpose: Purpose,
-    _nonce: [u8; 16],
-    _issued_at: i64,
-    _ttl_secs: i64,
+    key: &ChallengeKey,
+    subject: u64,
+    purpose: Purpose,
+    nonce: [u8; 16],
+    issued_at: i64,
+    ttl_secs: i64,
 ) -> Result<String, IssueError> {
-    Err(IssueError::TtlTooShort)
+    if subject == 0 {
+        return Err(IssueError::InvalidSubject);
+    }
+    if nonce == [0u8; 16] {
+        return Err(IssueError::WeakNonce);
+    }
+    if ttl_secs < MIN_TTL_SECS {
+        return Err(IssueError::TtlTooShort);
+    }
+    if ttl_secs > MAX_TTL_SECS {
+        return Err(IssueError::TtlTooLong);
+    }
+    let expires_at = issued_at
+        .checked_add(ttl_secs)
+        .ok_or(IssueError::Overflow)?;
+
+    let mut payload = [0u8; PAYLOAD_LEN];
+    payload[0] = TOKEN_VERSION;
+    payload[1..9].copy_from_slice(&subject.to_be_bytes());
+    payload[9] = purpose.as_byte();
+    payload[10..26].copy_from_slice(&nonce);
+    payload[26..34].copy_from_slice(&issued_at.to_be_bytes());
+    payload[34..42].copy_from_slice(&expires_at.to_be_bytes());
+
+    let msg = mac_message(&payload);
+    let tag = hmac::sign(&key.inner, &msg);
+
+    let mut token = String::with_capacity(3 + PAYLOAD_LEN * 2 + 1 + MAC_LEN * 2);
+    token.push_str("v1.");
+    push_hex_lower(&payload, &mut token);
+    token.push('.');
+    push_hex_lower(tag.as_ref(), &mut token);
+    Ok(token)
 }
 
 /// Verifies a challenge token without recording its nonce (display/inspection only).
+///
+/// For real consumption, callers MUST use [`verify_and_consume`].
 pub fn verify(
-    _key: &ChallengeKey,
-    _token: &str,
-    _expect: &Expect,
-    _now: i64,
+    key: &ChallengeKey,
+    token: &str,
+    expect: &Expect,
+    now: i64,
 ) -> Result<Claims, VerifyError> {
-    Err(VerifyError::Malformed)
+    // 1. Length cap before any parsing or hashing.
+    if token.len() > MAX_TOKEN_LEN {
+        return Err(VerifyError::TooLong);
+    }
+
+    // 2. Strict shape: `v1.<payload_hex>.<mac_hex>` with lowercase hex only.
+    let mut parts = token.split('.');
+    let prefix = parts.next().ok_or(VerifyError::Malformed)?;
+    let payload_hex = parts.next().ok_or(VerifyError::Malformed)?;
+    let mac_hex = parts.next().ok_or(VerifyError::Malformed)?;
+    if parts.next().is_some() || prefix != "v1" {
+        return Err(VerifyError::Malformed);
+    }
+    let payload = decode_hex_lower::<PAYLOAD_LEN>(payload_hex).ok_or(VerifyError::Malformed)?;
+    let mac_bytes = decode_hex_lower::<MAC_LEN>(mac_hex).ok_or(VerifyError::Malformed)?;
+
+    // 3. Constant-time MAC verification over domain-separated payload.
+    let msg = mac_message(&payload);
+    hmac::verify(&key.inner, &msg, &mac_bytes).map_err(|_| VerifyError::BadSignature)?;
+
+    // 4. Version byte inside signed payload.
+    if payload[0] != TOKEN_VERSION {
+        return Err(VerifyError::Malformed);
+    }
+
+    // 5. Structural validity of signed claims.
+    let subject = read_u64_be(&payload[1..9]);
+    if subject == 0 {
+        return Err(VerifyError::Malformed);
+    }
+    let purpose = Purpose::from_byte(payload[9]).ok_or(VerifyError::Malformed)?;
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&payload[10..26]);
+    if nonce == [0u8; 16] {
+        return Err(VerifyError::Malformed);
+    }
+    let issued_at = read_i64_be(&payload[26..34]);
+    let expires_at = read_i64_be(&payload[34..42]);
+    if expires_at <= issued_at {
+        return Err(VerifyError::Malformed);
+    }
+
+    // 6. Expected purpose, expected subject, clock skew and expiry.
+    if purpose != expect.purpose {
+        return Err(VerifyError::WrongPurpose);
+    }
+    if let Some(expected_subject) = expect.subject {
+        if subject != expected_subject {
+            return Err(VerifyError::WrongSubject);
+        }
+    }
+    if issued_at > now.saturating_add(MAX_CLOCK_SKEW_SECS) {
+        return Err(VerifyError::NotYetValid);
+    }
+    if now >= expires_at {
+        return Err(VerifyError::Expired);
+    }
+
+    Ok(Claims {
+        subject,
+        purpose,
+        nonce,
+        issued_at,
+        expires_at,
+    })
 }
 
 /// Verifies a challenge token and records its nonce as consumed on success.
+///
+/// A failed verification never burns a nonce. Callers MUST use this function
+/// for every real verification or appeal action.
 pub fn verify_and_consume(
-    _key: &ChallengeKey,
-    _token: &str,
-    _expect: &Expect,
-    _now: i64,
-    _used: &mut UsedNonces,
+    key: &ChallengeKey,
+    token: &str,
+    expect: &Expect,
+    now: i64,
+    used: &mut UsedNonces,
 ) -> Result<Claims, ConsumeError> {
-    Err(ConsumeError::Verify(VerifyError::Malformed))
+    let claims = verify(key, token, expect, now)?;
+    used.consume(&claims, now)?;
+    Ok(claims)
 }
 
 #[cfg(test)]
@@ -817,11 +1015,16 @@ mod tests {
             p
         };
 
-        // Wrong version (validly signed) beats wrong purpose.
+        // Wrong version with bad MAC must fail with BadSignature (MAC before version).
         let bad_ver = sign_raw_payload(
             &key_bytes,
             &make_payload(2, 42, 2, golden_nonce(), issued_at, issued_at + 60),
         );
+        assert_eq!(
+            verify(&other_key, &bad_ver, &expect, issued_at).unwrap_err(),
+            VerifyError::BadSignature
+        );
+        // Wrong version (validly signed) beats wrong purpose.
         assert_eq!(
             verify(&key, &bad_ver, &expect, issued_at).unwrap_err(),
             VerifyError::Malformed
