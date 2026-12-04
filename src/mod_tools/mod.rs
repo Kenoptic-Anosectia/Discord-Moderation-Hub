@@ -8,3 +8,4 @@
 #![allow(dead_code, reason = "wired by a later card")]
 
 pub mod policy;
+pub mod scoped_summary;
