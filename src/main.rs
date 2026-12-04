@@ -16,6 +16,7 @@ mod levels;
 mod lockdown;
 mod log_outbox;
 mod log_routing;
+mod mod_tools;
 mod moderation;
 mod permissions;
 mod preflight;
