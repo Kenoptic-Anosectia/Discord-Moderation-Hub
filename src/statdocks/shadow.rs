@@ -298,6 +298,28 @@ mod tests {
     }
 
     #[test]
+    fn an_off_or_live_tick_hands_the_whole_memory_back() {
+        // The memory is NOT empty here: a fresh memory would look the same as a
+        // memory that was thrown away, so the tick would pass either way.
+        let shadow_settings = shadow(&[(KEY_DOCKS, "111=members:M {n}")]);
+        let seeded = simulate(&ShadowState::new(), &facts_at(NOW), &shadow_settings).state;
+        assert_eq!(seeded.tracked_docks(), 1);
+        assert_eq!(seeded.simulated_renames(), 1);
+
+        for mode in ["off", "live"] {
+            let s = settings(mode, &[(KEY_DOCKS, "111=members:M {n}")]);
+            let outcome = simulate(&seeded, &facts_at(NOW + 60), &s);
+            assert_eq!(
+                outcome.state, seeded,
+                "the memory must be handed back whole in the {mode} mode"
+            );
+            assert_eq!(outcome.state.tracked_docks(), 1);
+            assert_eq!(outcome.state.simulated_renames(), 1);
+            assert_eq!(outcome.report.renames_simulated, 0);
+        }
+    }
+
+    #[test]
     fn live_does_not_trigger_the_adapter_and_changes_nothing() {
         let s = settings("live", &[(KEY_DOCKS, "111=members:M {n}")]);
         let state = ShadowState::new();
