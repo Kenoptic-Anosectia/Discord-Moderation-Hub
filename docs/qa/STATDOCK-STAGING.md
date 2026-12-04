@@ -124,7 +124,10 @@ hand-built settings value (`src/statdocks/policy.rs:403-405`).
 ### S3 - Hourly budget boundary (budget 2, three docks)
 
 Docks `111`, `222`, `333`. At `T0` the count is `2`, so all three want the name `... 2`. The
-first plan serves two of them and the runtime records both as applied.
+first plan serves two of them and **the runtime records both as applied** (`record_applied`).
+The count has become `3` by `T0+3600`, so every dock's rendered name differs from the name it
+last wore and only the interval and the budget decide. **The runtime records every rename it
+applies, including the two of `T0+3600`** - the row at `T0+3601` below depends on that.
 
 | Timestamp | Expected planned renames | Channels (in order) | Expected names | Budget spent in window | Why |
 | --- | ---: | --- | --- | ---: | --- |
@@ -134,7 +137,15 @@ first plan serves two of them and the runtime records both as applied.
 | `T0+900` | **0** | - | - | 2 | The interval elapsed for 111 and 222, **but the budget of the hour is still spent**. The third dock waits for the budget too. |
 | `T0+3599` | **0** | - | - | 2 | **One second before the window ends the budget is still spent.** |
 | `T0+3600` | **2** | 333, 111 | `C 3`, `A 3` | 2 | The window ended; the third dock is served - **it was not dropped**. |
-| `T0+3601` | **2** | 333, 111 | `C 3`, `A 3` | 2 | Same window state. |
+| `T0+3601` | **0** | - | - | 2 | The two renames of `T0+3600` are **1 s old and therefore still inside the window** (`3601 - 3600 = 1 < 3600`), so the budget of the hour is spent again and nothing is planned. |
+
+**Why `T0+3601` is 0 and not 2.** The window filter is `now - rename_at < RENAME_WINDOW_SECS`
+(`src/statdocks/policy.rs:83`, `src/statdocks/policy.rs:761-766`). A rename made at `T0+3600`
+leaves the window only at `T0+7200`, so at `T0+3601` the two renames of `T0+3600` still count
+against the budget of 2 and the room is 0. The value `2` would only appear for a runtime that
+renames **without** calling `record_applied`; that runtime is forbidden by this document
+(the preamble above and the limitation list), so `0` is the value to expect. This is the same
+shape as S10, where the tick after a pair of renames is `0` (`T0+3900`).
 
 **Code:** the window is `now - rename_at < RENAME_WINDOW_SECS` where `RENAME_WINDOW_SECS = 3600`
 (`src/statdocks/policy.rs:83`, `src/statdocks/policy.rs:761-766`); the room is
@@ -389,7 +400,8 @@ throughout. No network, no `.env`, no production DB, no bot startup, no command 
 | `cargo fmt --all -- --check` | 0 | No formatting diffs. |
 | `cargo check --locked --offline` | 0 | Compilation check passed; no lockfile change (`git status --porcelain Cargo.lock Cargo.toml` empty). |
 | `cargo test --locked --offline --bin discord-moderation-hub statdocks::policy::tests` | 0 | **39 passed**, 0 failed, 0 ignored (3667 filtered out). The full SD1 unit suite. |
-| `cargo test --locked --offline --bin discord-moderation-hub statdocks::policy::tests -- --exact <10 named boundary tests>` | 0 | **10 passed**, 0 failed. The named tests of the trace table. |
+| `cargo test --locked --offline --bin discord-moderation-hub statdocks::policy::tests -- --exact <the 16 tests named in the trace table>` | 0 | **16 passed**, 0 failed. Every test this document names. |
+| `cargo test --locked --offline --bin discord-moderation-hub statdocks::policy::tests -- --exact <the 2 tests named outside the trace table>` | 0 | **2 passed**, 0 failed: `the_plan_never_changes_the_state_it_was_given`, `no_id_count_or_name_reaches_a_debug_or_display_output`. |
 | `cargo clippy --locked --offline --all-targets -- -D deprecated -D clippy::result_large_err -D clippy::type_complexity` | 0 | Finished clean. |
 | `cargo clippy --locked --offline --all-targets -- -D warnings` | 0 | Finished clean. |
 | `python tools/check_architecture_refs.py --doc docs/qa/STATDOCK-STAGING.md` | 0 | **Zero findings.** Every file reference and every line range in this document resolves against the repository at the base. |
@@ -420,6 +432,16 @@ afterwards, and the final tree contains **only this document** as a change.
 
 The probe output is the evidence for every "Expected planned renames" cell in this document.
 Where this document and the probe could have disagreed, the probe won.
+
+**One cell was corrected after a review, and the correction was re-executed, not reasoned
+about.** The row `S3 / T0+3601` first read `2` planned renames. Re-running the probe over the
+same three docks showed that this value is only reachable for a runtime that renames **without**
+calling `record_applied`; a runtime that records its renames - the only runtime this document
+describes - plans `0` there, because the two renames of `T0+3600` are 1 s old and therefore
+still inside the window (`3601 - 3600 = 1 < 3600`). The cell now reads `0`, the S3 preamble
+states that the `T0+3600` renames are recorded, and the row agrees with S10, where the tick
+after a pair of renames is also `0`. The probe confirmed the `0` for every timing of the count
+change, so the value does not depend on when the count moves.
 
 ## LIMITATIONS - what this table does NOT establish
 
