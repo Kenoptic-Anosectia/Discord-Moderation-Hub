@@ -1,4 +1,5 @@
 mod activity;
+mod alt_signal;
 mod app_config;
 mod archive_safety;
 mod bump;
