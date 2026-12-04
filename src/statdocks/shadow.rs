@@ -168,11 +168,21 @@ pub struct ShadowOutcome {
     pub report: ShadowReport,
 }
 
-/// The scaffold of one tick: it compiles and does nothing.
+/// Simulates one tick of the feature.
 ///
-/// This is the RED shape of [`simulate`]: the mode is read, but the memory is
-/// handed back unchanged and the report carries no counts, so every behavioural
-/// test fails.
+/// The adapter runs only in the `shadow` mode: `off` and `live` leave it out
+/// and the tick returns the memory it was given, unchanged, with the
+/// disposition that says why.
+///
+/// The policy plans the updates and the adapter records them; the adapter makes
+/// no decision of its own. Every planned update that is marked as a shadow
+/// update is recorded with [`policy::record_applied`] as if the rename had
+/// happened, so the next tick does not plan the same name again and the hourly
+/// budget is spent. An update that is NOT marked as a shadow update is refused
+/// and counted: the adapter never records a live update.
+///
+/// The function is pure: the memory it is given is not changed, the time comes
+/// in with the facts and nothing is read from the clock or from Discord.
 pub fn simulate(
     state: &ShadowState,
     facts: &policy::Facts,
@@ -183,12 +193,47 @@ pub fn simulate(
         Mode::Off => ShadowDisposition::Off,
         Mode::Live => ShadowDisposition::Live,
     };
-    let _ = facts;
+    if disposition != ShadowDisposition::Simulated {
+        // The adapter did not run: the memory is handed back unchanged and the
+        // report carries no counts at all.
+        return ShadowOutcome {
+            state: state.clone(),
+            report: ShadowReport {
+                disposition,
+                ..ShadowReport::default()
+            },
+        };
+    }
+
+    let (planned, updates) = policy::plan(&state.inner, facts, settings);
+
+    let mut next = planned;
+    let mut renames_simulated = 0usize;
+    let mut renames_not_shadow = 0usize;
+    for update in &updates {
+        if !update.shadow {
+            renames_not_shadow += 1;
+            continue;
+        }
+        next = policy::record_applied(&next, update.channel, &update.new_name, facts.now);
+        renames_simulated += 1;
+    }
+
+    let renames_in_window = next.renames_in_window(facts.now);
+    let used = u64::try_from(renames_in_window).unwrap_or(u64::MAX);
+    let budget_remaining = settings.max_renames_per_hour.saturating_sub(used);
+    let docks_configured = settings.docks.len();
+
     ShadowOutcome {
-        state: state.clone(),
+        state: ShadowState { inner: next },
         report: ShadowReport {
             disposition,
-            ..ShadowReport::default()
+            docks_configured,
+            docks_not_simulated: docks_configured.saturating_sub(renames_simulated),
+            renames_simulated,
+            renames_not_shadow,
+            renames_in_window,
+            budget_remaining: usize::try_from(budget_remaining).unwrap_or(usize::MAX),
         },
     }
 }
@@ -490,7 +535,10 @@ mod tests {
             0,
             "the live state must not carry the simulated rename"
         );
-        assert!(!live_updates[0].shadow, "a live update is not a shadow update");
+        assert!(
+            !live_updates[0].shadow,
+            "a live update is not a shadow update"
+        );
     }
 
     #[test]
@@ -503,7 +551,10 @@ mod tests {
         assert_eq!(live_outcome.report.renames_simulated, 0);
         assert_eq!(live_outcome.state.tracked_docks(), 0);
         let shadow_outcome = simulate(&state, &facts_at(NOW), &s);
-        assert_eq!(shadow_outcome.report.disposition, ShadowDisposition::Simulated);
+        assert_eq!(
+            shadow_outcome.report.disposition,
+            ShadowDisposition::Simulated
+        );
         assert_eq!(shadow_outcome.report.renames_simulated, 1);
         assert_eq!(shadow_outcome.report.renames_not_shadow, 0);
     }
@@ -537,11 +588,7 @@ mod tests {
             report = outcome.report,
             next_state = outcome.state
         );
-        for secret in [
-            "1111222333444555666",
-            "SentinelName",
-            "4242424",
-        ] {
+        for secret in ["1111222333444555666", "SentinelName", "4242424"] {
             assert!(!shown.contains(secret), "leaked {secret}: {shown}");
         }
     }
@@ -558,9 +605,10 @@ mod tests {
 
     #[test]
     fn extreme_inputs_never_panic() {
-        let s = shadow(&[
-            (KEY_DOCKS, "111=members:M {n}|222=countdown:1800000000:C {n}"),
-        ]);
+        let s = shadow(&[(
+            KEY_DOCKS,
+            "111=members:M {n}|222=countdown:1800000000:C {n}",
+        )]);
         for now in [i64::MIN, i64::MAX, 0, -1, NOW] {
             let mut f = facts_at(now);
             f.member_total = Some(u64::MAX);
