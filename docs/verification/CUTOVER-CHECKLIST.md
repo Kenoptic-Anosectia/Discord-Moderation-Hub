@@ -1,15 +1,19 @@
 # Cutover Checklist — per-feature, per-bot
 
-> Wiring on `main` at `e8090c82cb57cdbf8eac58f8cceeefca07f3d77c`, not live approval.
-> Key names are literal; supply your own IDs, paths and templates privately.
-> Config file: WIRED. `config.toml` (path from the `CONFIG_PATH` environment variable, default
-> `config.toml`) wins over the environment for non-secret keys. `DISCORD_TOKEN`, secret-named
+> Wiring on `main` at `9cdaf86b406788e91eaa8123bdef046702d5295c` (Wave 6 clean landing), not
+> live approval. Key names are literal; supply your own IDs, paths and templates privately.
+> Config file: WIRED. The settings file is read from the path in the `CONFIG_PATH` environment
+> variable and defaults to config.toml in the working directory. It wins over the environment
+> for non-secret keys.
+> `DISCORD_TOKEN`, secret-named
 > keys and `CONFIG_PATH` stay environment-only. An unreadable, oversized or invalid file
 > refuses to start; a missing file keeps environment-only behaviour. `.env` is read only from
 > the working directory. Startup prints `.env: loaded|none|unreadable`, then
 > `Config file: loaded (N keys)|none`, then `Config unknown keys:` and
 > `Config env keys to move:`, each a list of names only, or `none`
-> (`src/app_config/startup.rs`: `load`). No example file exists yet.
+> (`src/app_config/startup.rs`: `load`). The settings file is never committed; the tracked
+> non-secret example is `../../config.example.toml` (copy it to the settings file; every
+> setting in it is commented out).
 
 **Three labels only.** **WIRED (default off)**: a feature starts with valid opt-in settings.
 Preflight and the job runner inherit opt-in from their consumers; the existing logger is the
@@ -23,6 +27,51 @@ private guild or skip the switch. Config changes require a restart. Keep the old
 verified offline DB backups; record the date, startup lines and test outcomes without private data.
 Set `GUILD_ID` to the home guild. `CORE_DB_PATH` is shared storage and must not alias the
 tickets or reaction-role DB. `STAFF_ALERT_CHANNEL_ID` is optional.
+
+## Wave 6 — what this refresh covers
+
+Wave 6 is the integration batch that landed on `main` as
+`integration/skynet-wave6-clean-landing` == `9cdaf86b406788e91eaa8123bdef046702d5295c`.
+This base adds **policy, storage and test** work only. Every Wave 6 addition is a pure or
+offline building block; **none of it is wired into startup, the slash-command list or the
+event router.** The Wave 6 items are therefore **BUILT, NOT WIRED**, and none is a cutover
+candidate on this base.
+
+| Wave 6 item | Source | Status on this base |
+| --- | --- | --- |
+| Permission model (PM1) | `src/permissions/policy.rs` | BUILT, NOT WIRED (`src/permissions/mod.rs`: `#![allow(dead_code)]`) |
+| Role memory repository (RJ2) | `src/role_memory/repository.rs` | BUILT, NOT WIRED (`src/role_memory/mod.rs`: `#![allow(dead_code)]`) |
+| Stats history (ST3) | `src/stats_history/policy.rs` | BUILT, NOT WIRED (`src/stats_history/mod.rs`: `#![allow(dead_code)]`) |
+| Alt-signal policy (VP2) | `src/alt_signal/policy.rs` | BUILT, NOT WIRED (`src/alt_signal/mod.rs`: `#![allow(dead_code)]`) |
+| Levels XP retention (LV-RET) | `src/levels/retention.rs` | BUILT, NOT WIRED (`src/levels/mod.rs`: `#![allow(dead_code)]`) |
+| Moderation tools policy (MO3a) | `src/mod_tools/policy.rs` | BUILT, NOT WIRED (`src/mod_tools/mod.rs`: `#![allow(dead_code)]`) |
+| Challenge token (VP3) | `src/challenge_token/policy.rs` | BUILT, NOT WIRED (`src/challenge_token/mod.rs`: `#![allow(dead_code)]`) |
+| QA baseline index | `docs/qa/BASELINE-STATUS.md` | Documentation only; no runtime effect |
+
+`src/main.rs` declares these modules (`src/main.rs`: 2 `alt_signal`, `src/main.rs`: 15 `levels`,
+`src/main.rs`: 19 `mod_tools`,
+`src/main.rs`: 20 `moderation`, `src/main.rs`: 21 `permissions`, `src/main.rs`: 27 `role_memory`,
+`src/main.rs`: 35 `stats_history`,
+`src/main.rs`: 41 `verification`), but `src/features.rs`: `plan_features`
+plans only flash, safeword, reaction roles, welcome, embeds, bump and the log outbox, and
+`src/main.rs`: `framework_commands` registers only `/age-verified`, `/reactionrole`, the ticket
+commands (when `TICKETS_ENABLED`), `/safeword`, `/embed` and `/bump`. A declared module is not
+a wired feature: the label follows the caller, not the `mod` line.
+
+## The four evidence layers
+
+Before any feature below may be enabled, the owner must be able to point at evidence in
+**all four** layers. A missing layer is a stop condition, not a note.
+
+| Layer | What it proves | What it does NOT prove |
+| --- | --- | --- |
+| **1. Reviewed policy** | A reviewed decision document states the rules and the refusals (one document per feature under `docs/verification/`), with a stable code for every refusal. | That any code reads those rules. |
+| **2. Repository** | The storage layer persists and re-reads the facts the policy decided, with its own migration and rollback story. | That the repository is opened, or opened on the right file. |
+| **3. Integration tests** | Local tests drive the real production code over synthetic fixtures, injected I/O and in-memory SQLite. | That the feature starts, registers or reaches Discord. |
+| **4. Real runtime wiring** | `plan_features` plans it, `framework_commands` or the router registers it, the startup report shows the expected plan and preflight lines, and the job runner owns its kinds. | That the Discord behaviour is correct in production. |
+
+A feature with layers 1–3 but no layer 4 is **BUILT, NOT WIRED**. Do not enable it, and do not
+describe a unit or integration test as "verified live".
 
 ## YAGPDB
 ### Flash timer — WIRED (default off)
@@ -107,6 +156,9 @@ tickets or reaction-role DB. `STAFF_ALERT_CHANNEL_ID` is optional.
 - Bulk role ops — **BUILT, NOT WIRED** (`src/role_admin/bulk.rs`: `preview`, `confirm`; RA2).
   Neither is in `src/main.rs`: `framework_commands`; wiring is planned. `/age-verified` is not
   a role admin replacement; keep the old workflows.
+- `ROLE_ADMIN_MODE` is a known key (`src/app_config/keys.rs`: `KNOWN_KEYS`) and appears in
+  `../../config.example.toml`, but nothing reads it to start a feature: a mode key with no planner
+  behind it changes no behaviour.
 
 ## Bump Buddy — bump reminders: WIRED (default off)
 1. **Pre-checks:** Set `BUMP_CHANNEL_ID`, `BUMP_ROLE_ID`, `BUMP_BOT_ID` (one ID each), optional
@@ -144,6 +196,11 @@ tickets or reaction-role DB. `STAFF_ALERT_CHANNEL_ID` is optional.
 - Log routing (destinations, presets, ignore lists): `src/log_routing/policy.rs`; no caller.
 - Statdocks (voice-channel-name counters): `src/statdocks/policy.rs`; no caller.
 - Data requests (export, erasure, opt-out, deadline): `src/data_requests/policy.rs`; no caller.
+- Permission model (PM1): `src/permissions/policy.rs`; no caller.
+- Alt-signal policy (VP2): `src/alt_signal/policy.rs`; no caller.
+- Stats history (ST3): `src/stats_history/policy.rs`; no caller.
+- Challenge token (VP3): `src/challenge_token/policy.rs`; no caller.
+- Moderation tools policy (MO3a): `src/mod_tools/policy.rs`; no caller.
 
 ## Wick — keep until last
 - Moderation cases and commands — **BUILT, NOT WIRED** (`src/moderation/command.rs`: `warn`,
@@ -154,6 +211,134 @@ tickets or reaction-role DB. `STAFF_ALERT_CHANNEL_ID` is optional.
 - Join gate — **BUILT, NOT WIRED** (`src/join_gate/policy.rs`: `decide`; JG1). No caller.
 - Role memory — **BUILT, NOT WIRED** (`src/role_memory/policy.rs`: `RoleMemorySettings::capture`;
   RJ1). No caller; nothing saves or restores a member's roles today. Wick removal needs X02.
+
+## Wave 6 cutover blockers — role memory, XP cleanup, moderation, verification
+
+These four are the blockers this refresh must make explicit. Each one already has a reviewed
+policy document and, for two of them, a repository; none has layer 4 (real runtime wiring).
+**None of them may be enabled on this base.** The evidence below is what a later wiring card
+must produce before the owner can approve a staged switch.
+
+### Role memory (capture and restore a member's roles) — BUILT, NOT WIRED
+- **Layers 1–3 present.** Policy: `src/role_memory/policy.rs` (`capture`, `restore_plan`,
+  `sweep_expired`, `RoleMemorySettings::capture`) with the reviewed rules in
+  `docs/verification/ROLE-MEMORY-POLICY.md`. Repository: `src/role_memory/repository.rs`
+  (`save`, `load`, `forget`, `count`, `due`, `purge`, `migrate`) with
+  `docs/verification/ROLE-MEMORY-REPOSITORY.md`.
+- **Layer 4 absent.** No production caller: `src/role_memory/mod.rs` carries
+  `#![allow(dead_code, reason = "wired by a later card")]`, and nothing outside the module
+  calls it. `ROLE_MEMORY_MODE` is a known key and is documented in `../../config.example.toml`, but
+  `src/features.rs`: `plan_features` does not plan it, so setting it changes no behaviour.
+- **Repository gate.** `docs/verification/ROLE-MEMORY-REPOSITORY.md` states that nothing calls
+  `migrate` yet and that this is an owner gate: the wiring card must decide when the
+  `role_memory` table is created, on which database file, and how a restart is reconciled.
+- **Blockers to clear before enabling:** (a) a wiring card that plans the feature, registers
+  its commands and connects the repository to the core database; (b) a purge job kind owned
+  by the runner — no role-memory job kind is registered today, so expired records would
+  never be swept; (c) the restore path needs the caller-supplied privileged/protected facts
+  (`PROTECTED_ROLE_IDS`, safeword restricted roles) and the hierarchy, which only the
+  permission model (PM1) and the role hierarchy code can supply; (d) `ROLE_MEMORY_REQUIRE_VERIFICATION`
+  depends on a verification decision that does not exist yet — see below.
+- **Evidence still owed:** a plan/preflight line for role memory; a registered job kind for the
+  sweep; a synthetic end-to-end leave-and-restore run against a staging member; and the owner
+  decision on migration timing.
+
+### XP retention cleanup (departed members' XP) — BUILT, NOT WIRED
+- **Layers 1–3 present.** Policy: `src/levels/retention.rs` (`decide`, `RetentionSettings`,
+  `due`) and the repository in the same file (`migrate`, `mark_left`, `clear_left`,
+  `forget_all`, `count_left`, `due`, `purge`), with `docs/verification/LEVELS-RETENTION.md`.
+- **Layer 4 absent.** `src/levels/mod.rs` carries `#![allow(dead_code)]` and no caller outside
+  the module exists. `LEVELS_MODE` is planned nowhere, so XP itself never accrues on this base;
+  the retention code has nothing to retain.
+- **Key-registration gap.** `docs/verification/LEVELS-RETENTION.md` states that
+  `XP_RETENTION_MODE` and `XP_RETENTION_DAYS` "are not registered in `KNOWN_KEYS` yet", and
+  that is still true on this base: `src/app_config/keys.rs`: `KNOWN_KEYS` contains no
+  `XP_RETENTION` entry, and `../../config.example.toml` does not list them either. A key that is not
+  in `KNOWN_KEYS` is reported by startup as an unknown key, so it cannot be set through
+  the settings file without an "unknown keys" warning, and it is not in the published example.
+- **Destructive path.** XP cleanup **deletes** XP rows. `docs/verification/LEVELS-RETENTION.md`
+  records that a ban asks to delete XP and the departure marker immediately, "even in `off`",
+  and that a purge only succeeds when guild, user, time and departure identity still match the
+  observed row. A mis-wired purge is unrecoverable without a backup.
+- **Blockers to clear before enabling:** (a) register `XP_RETENTION_MODE` and
+  `XP_RETENTION_DAYS` in `KNOWN_KEYS` and publish them in `../../config.example.toml`, or state in
+  writing that the feature stays off by key omission; (b) a wiring card that plans the mode and
+  connects the repository to the core database, which currently owns `xp_members`; (c) a
+  purge job kind in the runner — none is registered, so nothing would call `purge`;
+  (d) a documented backup-and-restore rehearsal on a synthetic database before any live
+  deletion; (e) the owner decision on the ban-immediate-delete rule.
+- **Evidence still owed:** the registered keys and the example entry; a plan line for the mode;
+  a registered sweep job kind; a synthetic leave/rejoin/purge run showing the exact boundary
+  (kept at `days × 86,400` seconds, due one second later); and a rehearsed restore from a
+  backup.
+
+### Moderation (`/mod warn|note|timeout|kick|ban|unban|case|history`) — BUILT, NOT WIRED
+- **Layers 1–3 present.** Cases: `src/moderation/policy.rs` (`check`), `src/moderation/repository.rs`
+  (`open_case`, `get`, `list_for_target`, `close_case`, `expire_due`, `migrate`) with
+  `docs/verification/MODERATION-CASES.md`. Commands: `src/moderation/command.rs` (`warn`,
+  `note`, `timeout`, `kick`, `ban`, `unban`, `case`, `history`, `parse_duration`),
+  `src/moderation/discord.rs` (`SerenityModeration`, `classify_status`) and
+  `src/moderation/config.rs` (`moderation_settings`, `KEY_MODE`) with
+  `docs/verification/MODERATION-COMMANDS.md`. Moderation tools (MO3a): `src/mod_tools/policy.rs`
+  with `docs/verification/MOD-TOOLS-POLICY.md`.
+- **Layer 4 absent.** There is no `/mod` command. `src/main.rs`: `configured_commands` returns
+  `age_verified()` and `reactionrole()` plus the ticket commands, and `framework_commands` adds
+  only the optional safeword, embed and bump commands. `src/moderation/mod.rs` carries
+  `#![allow(dead_code)]` with the note that the wiring card is W5. `MODERATION_MODE`,
+  `MOD_STAFF_ROLE_IDS` and `MOD_REASON_REQUIRED` are known keys and are in
+  `../../config.example.toml`, but nothing reads them to start a feature.
+- **Destructive path.** Kick, ban and timeout act on a member; a ban deletes no messages but
+  removes the member. `docs/verification/MODERATION-COMMANDS.md` records the write ordering:
+  the Discord action runs first and the case is written only after it succeeded, and an action
+  that happened but whose case could not be written answers `case_not_recorded` and raises one
+  staff alert. A wrongly wired moderator path is not undoable by the bot.
+- **Blockers to clear before enabling:** (a) a wiring card that registers `/mod` and the
+  commands it needs; (b) `MOD_STAFF_ROLE_IDS` resolved against the home guild and the real
+  role hierarchy, with `actor_not_staff`, `target_outranks_actor` and `target_outranks_bot`
+  enforced at the Discord layer, not only in the policy; (c) the moderation tools (purge,
+  case paging, reason edit, export, activity summary) are a **separate** pure core with their
+  own wiring — enabling `/mod` does not enable them; (d) the `docs/verification/MOD-TOOLS-POLICY.md` planning
+  values (the 14-day bulk-delete age, the 2..=100 bulk range and the 100-message count) must be
+  re-checked against Discord before any card relies on them; (e) a staff alert channel and a
+  staff role that the owner names.
+- **Evidence still owed:** the registered command list at startup; a synthetic `warn` and a
+  synthetic `case` readback in a staging guild with a synthetic member; a proof that a
+  non-staff actor is refused with no Discord call; and a staff-alert delivery check.
+
+### Verification (CAPTCHA and tiered verification) — BUILT, NOT WIRED
+- **Layers 1–3 present.** Decision core: `src/verification/policy.rs` (`decide`,
+  `VerificationSettings::parse`, `AttemptFacts`, `Tier`, `Challenge`) with
+  `docs/verification/VERIFICATION-POLICY.md`. Supporting pure cores: alt-signal (VP2)
+  `src/alt_signal/policy.rs` with `docs/verification/ALT-SIGNAL-POLICY.md`, and the signed
+  one-time challenge token (VP3) `src/challenge_token/policy.rs` with
+  `docs/verification/CHALLENGE-TOKEN-POLICY.md`.
+- **Layer 4 absent.** `src/verification/mod.rs` carries `#![allow(dead_code)] // wired by a later
+  card` and no caller exists outside the module. There is no verification command, no attempt
+  store and no attempt counter, so the policy's own count rules (the user cap, the network cap,
+  the cooldown) have nothing to count.
+- **Hard dependency on role memory.** `src/role_memory/policy.rs` blocks a restore when
+  "required verification pending", and `ROLE_MEMORY_REQUIRE_VERIFICATION` is an existing key.
+  Enabling role memory with that key on requires a verification decision that does not exist;
+  enabling it with the key off leaves the restore path unguarded by the owner's intent.
+- **Blockers to clear before enabling:** (a) an attempt store and its own repository and
+  migration, so the caps and the cooldown can be counted rather than asserted; (b) a challenge
+  delivery path — the VP3 token core needs a caller and a page; (c) the age and signal lookups
+  (account age, VPN/datacenter, banned-account link) need live sources, and an `Unknown` lookup
+  must stay a non-denial, as `docs/verification/VERIFICATION-POLICY.md` requires; (d) a review
+  queue for the `PassPending` outcomes, and a staff alert path for the tier-3 `linked_to_banned`
+  alert; (e) an owner decision on which of role memory and verification lands first, because
+  `ROLE_MEMORY_REQUIRE_VERIFICATION` couples them.
+- **Evidence still owed:** a plan line and a registered command; a synthetic attempt sequence
+  that trips the cap and the cooldown; an age/signals lookup that returns `Unknown` and still
+  passes; and a review-item readback.
+
+### Blockers shared by all four
+- No job kind for the role-memory sweep, the XP sweep or the moderation expiry exists. The
+  runner only owns the kinds the wired features register (`flash_delete_source`,
+  `flash_delete_notice`, `bump_reminder`, `log_send`), so a "scheduled" cleanup that is not
+  registered is a manual command or nothing at all.
+- Several of these policies carry an "owner gate" in their own documents (the role-memory
+  `migrate` gate is explicit). A gate is not satisfied by a passing test.
 
 ## Old ticket bot — tickets and archive: WIRED (default off)
 Tickets have no mode: the switch is `TICKETS_ENABLED=true`
@@ -173,6 +358,13 @@ Tickets have no mode: the switch is `TICKETS_ENABLED=true`
    keep private ticket channels out of the logger.
 6. **Evidence:** `src/main.rs`: `main`, `configured_commands`; `src/tickets/runtime.rs`:
    `opening_permitted` (`OPENING_APPROVED` is false); `src/tickets/archive_manage.rs`.
+
+### Ticket opening hold — unchanged and not owner-releasable from this checklist
+Ticket opening stays hard-disabled. `src/tickets/runtime.rs`: `OPENING_APPROVED` is the constant
+`false`, and `opening_permitted` returns `approved && RECONCILED_CLEAN`, so opening is refused
+whatever the reconcile state. No mode key, no config file entry and no environment variable
+turns it on. Enabling `TICKETS_ENABLED` opens the **close, recover and archive** scope only.
+The owner alone may change the constant, in code, under the privacy and archive rollout review.
 
 ## Logger and audit-log retry queue
 - Logger — **WIRED (default off)** only in that the bot is stopped until owner startup; there
@@ -194,6 +386,8 @@ Tickets have no mode: the switch is `TICKETS_ENABLED=true`
 1. Start with `/embed` in staging, then one low-stakes managed post. Next welcome message only;
    trial join roles separately. Then reaction roles, bump, flash and safeword, with uptime and
    rollback checks before the last two. Enable the retry queue after the logger is proven.
+   Do not attempt role memory, XP cleanup, moderation or verification on this base: they have
+   no runtime wiring, and the last two delete data or act on members.
 2. Startup preflight — **WIRED (default off)** via consumer modes, no key of its own. Evidence:
    `src/features.rs`: `preflight_requests`, `start_gated`, `gate_plan`;
    `src/preflight_wiring.rs`: `startup_preflight`. It checks flash channels, safeword and
@@ -208,6 +402,82 @@ Tickets have no mode: the switch is `TICKETS_ENABLED=true`
    Watch `Job runner started; restart reconcile:` or `Job runner could not start`. Roll back
    by setting consumer modes to `off`; the runner stops and durable rows stay on disk.
 
+## Safe synthetic staging sequence
+
+Every step below is synthetic and offline: a separate Discord application, a separate guild, a
+separate SQLite file per feature, synthetic ids and synthetic fixtures. Never point a staging
+run at the live bot token, the live database or the live guild, and never run two instances of
+one Discord application. A step that cannot be completed synthetically is a **stop**, not a
+reason to try it live.
+
+**Stage 0 — offline, before anything touches Discord.**
+1. Build and test the exact SHA on an isolated target directory: `cargo fmt --all -- --check`,
+   `cargo check --locked --offline`, `cargo test --locked --offline`, and a strict
+   `cargo clippy --locked --offline --all-targets -- -D warnings`.
+2. Run the offline reference checker over this document:
+   `python tools/check_architecture_refs.py --root . --doc docs/verification/CUTOVER-CHECKLIST.md`.
+   Every reported path must resolve; an `unresolved_context` finding must be resolved by
+   writing the full path, not silenced.
+3. Confirm by existence check only that no `.env` is present in the working directory, and that
+   `CORE_DB_PATH`, `TICKET_DB_PATH` and `REACTION_ROLE_DB_PATH` point at throwaway files.
+
+**Stage 1 — synthetic local, no network.**
+4. Run the pure cores over their own fixtures: the role-memory capture/restore/sweep decisions,
+   the XP retention boundary, the moderation `check` refusals and the verification tier
+   decisions. This is layer 3 evidence only; record it as such.
+5. Exercise the storage layer against in-memory SQLite: migrate, save, load, purge, and the
+   refused cases (`CorruptRow`, `missing_levels`, a changed observation). Copy the real
+   migrations into a scratch file and rehearse the restore.
+
+**Stage 2 — staging application, synthetic guild.**
+6. Start the bot with a **staging** token, a **staging** guild id, a throwaway `CORE_DB_PATH`
+   and a throwaway ticket database. Confirm the startup lines first: `Feature … on` or
+   `Feature … planned` for the intended features only, `Preflight …: ready` where a preflight
+   exists, and no `Feature … stays off:` line.
+7. Enable exactly one low-stakes feature at a time, in the suggested order, with the old bot's
+   writer already disabled for that scope only. `/embed` in shadow first, then one managed post.
+8. Use synthetic members only. For anything that writes, use a throwaway channel or role and
+   record the startup lines, the returned codes and the wall-clock date without private data.
+
+**Stage 3 — the four blockers, when they are wired.**
+9. For each of role memory, XP cleanup, moderation and verification, wait for its wiring card
+   to supply layer 4 evidence, then repeat Stage 2 for that feature alone.
+10. XP cleanup and moderation are the two that destroy or act: rehearse both on a **copy** of a
+    synthetic database first, prove the rollback from that copy, and only then point at a
+    staging copy of the real shape. Never run a purge against the live database.
+
+## Rollback and stop criteria
+
+**Stop immediately, before enabling anything, if any of these is true.**
+- The startup report shows `Feature <name> stays off:` for a feature you meant to enable.
+- A preflight verdict is missing, or is not `ready`, for a feature that requires one.
+- `Config unknown keys:` or `Config env keys to move:` lists a key you did not expect.
+- `permissions_unknown`, `role_facts_unavailable` or `bot_top_position_unknown` appears: the
+  facts the feature needs are unproved, and the feature must not run on a guess.
+- The command you expect is absent from the registered command list, or the registered list
+  differs from the plan.
+- `Job runner could not start`, or a job kind you expect is not registered.
+- The ticket reconciliation reports `opening permitted: true` for any reason: the opening hold
+  is a constant `false` and must stay that way until the owner changes it in code.
+
+**Roll back immediately, in this order, if any of these appears after enabling.**
+- Any unexpected Discord write, role change or member action that the plan did not call for.
+- A refusal code that should not have fired, or a missing refusal code that should have fired.
+- A preflight or startup line that changes between restarts for the same settings.
+- An alert whose code is not in the feature's documented list, or any alert carrying a reason
+  text, a user id or a message id where the policy promises a code only.
+- A growing count of rows in the core database that no feature is supposed to be writing.
+
+**Rollback actions, per feature.** Set the mode to `off` and restart (`TICKETS_ENABLED=false`
+for tickets). Restore the old bot's writer for that scope only. Stop writing first: wait for
+in-flight jobs, closures or swaps. Keep the durable rows — there are no down-migrations, so
+"off" is not "undone". For XP cleanup and moderation, restore from the verified backup taken
+before the run; the bot cannot undo a purge or an unban/kick itself. Ticket opening stays
+refused throughout; the hold is not part of any rollback.
+
+**Never, as a rollback step:** run a repair or purge command against the live database, edit
+the database by hand, or change `OPENING_APPROVED` to make a symptom disappear.
+
 ## Retiring a feature
 Owner requirement: every feature must be removable without orphan keys, tables or commands.
 Mostly MANUAL today; no retire command or migration tool exists, and the key reports only
@@ -219,7 +489,7 @@ name keys; they remove nothing.
    `TICKET_ARCHIVE_RETENTION_DAYS`, dry run only) and the planned data-request tool
    (`src/data_requests/policy.rs` is a pure policy, not a tool). Rows stay; there are no
    down-migrations. Back up first.
-5. Remove its keys by hand from `config.toml` and the environment. Startup prints
+5. Remove its keys by hand from the settings file and the environment. Startup prints
    `Config unknown keys:` (file keys no feature reads) and `Config env keys to move:`
    (environment keys the file should hold), names only. Nothing edits or deletes keys.
 6. Command removal is NOT a startup-log line. With the plan off, `/safeword`, `/embed`, `/bump`
@@ -239,3 +509,12 @@ name keys; they remove nothing.
   retention remains dry-run only.
 - Role memory, join gate, raid detection and starboard are not cutover candidates on this base.
   Keep the old feature wherever a replacement is not ready; save settings and date each switch.
+- Wave 6 changed no wiring. Role memory, XP cleanup, moderation and verification gained policy,
+  storage and tests, not runtime behaviour: all four remain BUILT, NOT WIRED, and each needs
+  its own per-feature owner approval before any staging switch.
+- Per-feature owner approval: each feature below is approved, enabled and rolled back on its
+  own, by the owner, for its own scope. Approval of one feature is never approval of the next,
+  and a rollback of one feature is never a rollback of another.
+- Evidence rule: a passing test is layer 3. A feature is enabled only when layer 4 exists and
+  the owner has seen it. Nothing in this document asserts live evidence; every statement here
+  is about the tracked source at `9cdaf86b406788e91eaa8123bdef046702d5295c`.
