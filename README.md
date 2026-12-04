@@ -25,7 +25,7 @@ Feature status is described honestly, because much of the work is built and test
 | --- | --- |
 | Event logging: message edits and deletions, voice, invites, roles, joins, leaves, bans, AutoMod | Live |
 | Staff-authorized age-role command ([details](docs/age-role-command.md)) | Live |
-| Support tickets with verified, restorable archives | Available, off by default |
+| Close and archive existing support tickets; inspect and restore verified archives | Available, off by default; new tickets cannot be opened |
 | Reaction roles (`/reactionrole` command and reaction bindings) | Live |
 | Welcome messages and join roles, managed rules embeds | Available, off by default |
 | Flash-media expiry timer, bump reminders, member-triggered role snapshot and restore ("safeword") | Available, off by default |
@@ -34,11 +34,19 @@ Feature status is described honestly, because much of the work is built and test
 | Moderation case records and commands, starboard | Built and tested, not yet connected |
 | Raid detection, join screening, role memory (decision logic only) | Built and tested, not yet connected |
 
-"Off by default" means a feature does nothing until it is enabled in configuration. Most optional
-features have three modes: `off`, `shadow` (observe and report without acting) and `live`.
-Support tickets are switched on with a single `TICKETS_ENABLED` setting. Reaction roles are always
-on: `REACTION_ROLES_MODE` only chooses which implementation handles them, `off` (the default) keeps
-the original handlers and `live` replaces them with the newer one; `shadow` is refused.
+Most wired optional features have three modes: `off`, `shadow` (observe and report without acting)
+and `live`. Changing a setting for an unwired feature cannot enable it.
+
+`TICKETS_ENABLED = "true"` turns on ticket privacy protection. With valid ticket settings and a
+working ticket database, authorized staff can close existing tickets with `/ticket-close` and use
+`/ticket-archives` to manage verified archives, including a retention dry run and restore to local
+staging. New ticket opening is disabled by a code-level gate, even if an owner posts a panel and a
+member presses its button. See [ticket creation](docs/verification/TICKET-CREATION.md) and
+[archive commands](docs/verification/ARCHIVE-COMMAND.md).
+
+Reaction roles are always on: `REACTION_ROLES_MODE` only chooses which implementation handles
+them. `off` (the default) keeps the original handlers and `live` can replace them with the newer
+one; `shadow` is refused.
 
 ## How it is built
 
@@ -52,8 +60,8 @@ the original handlers and `live` replaces them with the newer one; `shadow` is r
 - **Tested.** More than 3,100 automated tests (unit and integration). Continuous integration on
   GitHub runs formatting checks, a locked-dependency build and the test suite on Linux with a pinned
   Rust version (1.99.1). Strict Clippy lints are also run locally before changes are merged.
-- **Documented.** `docs/architecture.md` explains the code layout with diagrams, and
-  `docs/verification/` has a design and test note for most features.
+- **Documented.** The [architecture guide](docs/architecture.md) explains the code layout with
+  diagrams, and `docs/verification/` has a design and test note for most features.
 
 ## Tech stack
 
@@ -66,14 +74,23 @@ Requirements: Rust 1.99.1 (the version pinned in the CI workflow) and a Discord 
 ```bash
 git clone https://github.com/Kenoptic-Anosectia/Discord-Moderation-Hub
 cd Discord-Moderation-Hub
-cp .env.example .env     # then set DISCORD_TOKEN
-cargo run --release
+cp config.example.toml config.toml
+cp .env.example .env
 ```
 
-`.env.example` documents every setting. Server-specific values such as role, channel and category
-IDs are read from environment settings, not hardcoded in the source, and the placeholders in that
-file are not usable values. Optional features stay off until you set their mode. Never commit your
-`.env`; it holds the bot token.
+Both local files are gitignored; never commit either one.
+
+- In `config.toml`, use the comments in [config.example.toml](config.example.toml) to choose
+  non-secret settings. Uncomment `LOG_CHANNEL_ID`, `AGE_ROLE_1`, and `AGE_ROLE_2` and replace their
+  placeholders with values for your server. Leave optional settings commented out unless you need
+  them; some document code that is not connected to the bot yet.
+- In `.env`, set only `DISCORD_TOKEN`, replacing the placeholder from [.env.example](.env.example).
+  An already-exported token takes precedence over `.env`; the token does not belong in TOML.
+
+For non-secret settings, `config.toml` wins over the environment for keys it contains, even when a
+value is empty. Absent keys fall back to the environment. Export `CONFIG_PATH` to select a different
+TOML file. See the [startup configuration notes](docs/verification/CONFIG-WIRING.md) for details.
+Once configured, start the bot from that directory with `cargo run --release`.
 
 To run the checks:
 
