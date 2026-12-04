@@ -2687,4 +2687,255 @@ mod tests {
         assert_eq!(adopted.get(903).map(|p| p.joins), Some(1));
         assert_eq!(adopted.newest_day(), Some(903));
     }
+
+    // ST3-Q boundary coverage. Synthetic days only. Each helper call records one join whose
+    // `at` and `now` are the start of the given day.
+    fn join_on_days(start: &History, days: &[i64], s: &HistorySettings) -> History {
+        days.iter().fold(start.clone(), |h, day| {
+            record_join(&h, day * 86_400, day * 86_400, s)
+        })
+    }
+
+    #[test]
+    fn backward_adopt_needs_clocks_within_4096_days_of_each_other() {
+        let s = live("30", "500");
+        let base = record_join(&History::new(&s), 20_000 * 86_400, 20_000 * 86_400, &s);
+        let code = |h: &History| h.clock_fault().map(|fault| fault.code());
+
+        // Ascending, each step exactly 4096 days: three agreeing clocks adopt on the third.
+        let two = join_on_days(&base, &[100, 4_196], &s);
+        assert_eq!(code(&two), Some("clock_backward_jump"));
+        assert_eq!(two.get(20_000).map(|p| p.joins), Some(1));
+        let asc = join_on_days(&base, &[100, 4_196, 8_292], &s);
+        assert_eq!(asc.clock_fault(), None);
+        assert!(asc.get(20_000).is_none());
+        assert_eq!(asc.get(8_292).map(|p| p.joins), Some(1));
+        assert_eq!(asc.newest_day(), Some(8_292));
+        assert_eq!(asc.day_count(), 1);
+
+        // Descending, each step exactly 4096 days: same result.
+        let desc = join_on_days(&base, &[8_292, 4_196, 100], &s);
+        assert_eq!(desc.clock_fault(), None);
+        assert!(desc.get(20_000).is_none());
+        assert_eq!(desc.get(100).map(|p| p.joins), Some(1));
+        assert_eq!(desc.newest_day(), Some(100));
+
+        // Ascending step of 4097 days disagrees and restarts the count at one.
+        let split = join_on_days(&base, &[100, 4_197, 4_197], &s);
+        assert_eq!(code(&split), Some("clock_backward_jump"));
+        assert_eq!(split.get(20_000).map(|p| p.joins), Some(1));
+        assert!(split.get(4_197).is_none());
+        assert_eq!(split.newest_day(), Some(20_000));
+        assert_eq!(split.day_count(), 1);
+        let split_done = join_on_days(&split, &[4_197], &s);
+        assert_eq!(split_done.clock_fault(), None);
+        assert!(split_done.get(20_000).is_none());
+        assert_eq!(split_done.get(4_197).map(|p| p.joins), Some(1));
+        assert_eq!(split_done.newest_day(), Some(4_197));
+
+        // Descending step of 4097 days disagrees too.
+        let split_desc = join_on_days(&base, &[4_197, 100, 100], &s);
+        assert_eq!(code(&split_desc), Some("clock_backward_jump"));
+        assert_eq!(split_desc.get(20_000).map(|p| p.joins), Some(1));
+        assert_eq!(split_desc.newest_day(), Some(20_000));
+        let split_desc_done = join_on_days(&split_desc, &[100], &s);
+        assert_eq!(split_desc_done.clock_fault(), None);
+        assert!(split_desc_done.get(20_000).is_none());
+        assert_eq!(split_desc_done.newest_day(), Some(100));
+    }
+
+    #[test]
+    fn accepted_record_restarts_backward_count() {
+        let s = live("30", "500");
+        let base = record_join(&History::new(&s), 20_000 * 86_400, 20_000 * 86_400, &s);
+
+        let two = join_on_days(&base, &[100, 100], &s);
+        assert_eq!(
+            two.clock_fault().map(|fault| fault.code()),
+            Some("clock_backward_jump")
+        );
+        // A normal record on the anchor clock clears the fault and the count.
+        let healed = join_on_days(&two, &[20_000], &s);
+        assert_eq!(healed.clock_fault(), None);
+        assert_eq!(healed.get(20_000).map(|p| p.joins), Some(2));
+
+        // Two more backward observations are only hits one and two. Nothing is adopted.
+        let again = join_on_days(&healed, &[100, 100], &s);
+        assert_eq!(
+            again.clock_fault().map(|fault| fault.code()),
+            Some("clock_backward_jump")
+        );
+        assert_eq!(again.get(20_000).map(|p| p.joins), Some(2));
+        assert!(again.get(100).is_none());
+        assert_eq!(again.newest_day(), Some(20_000));
+        assert_eq!(again.day_count(), 1);
+
+        // The third in a row adopts, and only that call's join is stored.
+        let adopted = join_on_days(&again, &[100], &s);
+        assert_eq!(adopted.clock_fault(), None);
+        assert!(adopted.get(20_000).is_none());
+        assert_eq!(adopted.get(100).map(|p| p.joins), Some(1));
+        assert_eq!(adopted.newest_day(), Some(100));
+        assert_eq!(adopted.day_count(), 1);
+    }
+
+    #[test]
+    fn adopt_keeps_day_equal_to_new_now_plus_one_and_drops_the_next() {
+        let s = live("30", "500");
+        // Days 100 and 101 are stored under a late clock (day 20000).
+        let mut h = History::new(&s);
+        h = record_join(&h, 100 * 86_400, 20_000 * 86_400, &s);
+        h = record_join(&h, 101 * 86_400, 20_000 * 86_400, &s);
+        assert_eq!(h.get(100).map(|p| p.joins), Some(1));
+        assert_eq!(h.get(101).map(|p| p.joins), Some(1));
+        assert_eq!(h.newest_day(), Some(101));
+
+        // Three agreeing clocks at day 99 adopt it. The limit is 99 + 1 = 100.
+        let adopted = join_on_days(&h, &[99, 99, 99], &s);
+        assert_eq!(adopted.clock_fault(), None);
+        assert_eq!(adopted.get(99).map(|p| p.joins), Some(1));
+        assert_eq!(adopted.get(100).map(|p| p.joins), Some(1));
+        assert!(adopted.get(101).is_none());
+        assert_eq!(adopted.newest_day(), Some(100));
+        assert_eq!(adopted.day_count(), 2);
+    }
+
+    #[test]
+    fn real_clock_reads_as_future_jump_after_adopt_until_stepped_back_in() {
+        let s = live("30", "500");
+        let base = record_join(&History::new(&s), 5_001 * 86_400, 5_001 * 86_400, &s);
+        let adopted = join_on_days(&base, &[50, 50, 50], &s);
+        assert_eq!(adopted.clock_fault(), None);
+        assert_eq!(adopted.newest_day(), Some(50));
+        assert_eq!(adopted.get(50).map(|p| p.joins), Some(1));
+        assert!(adopted.get(5_001).is_none());
+
+        // The real clock is 4951 days past the adopted anchor: refused, nothing lost.
+        let real = join_on_days(&adopted, &[5_001], &s);
+        assert_eq!(
+            real.clock_fault().map(|fault| fault.code()),
+            Some("clock_future_jump")
+        );
+        assert_eq!(real.get(50).map(|p| p.joins), Some(1));
+        assert!(real.get(5_001).is_none());
+        assert_eq!(real.newest_day(), Some(50));
+
+        // 4097 days past the anchor is still a fault. Exactly 4096 is accepted.
+        let over = join_on_days(&adopted, &[4_147], &s);
+        assert_eq!(
+            over.clock_fault().map(|fault| fault.code()),
+            Some("clock_future_jump")
+        );
+        assert_eq!(over.newest_day(), Some(50));
+        let step = join_on_days(&adopted, &[4_146], &s);
+        assert_eq!(step.clock_fault(), None);
+        assert!(step.get(50).is_none());
+        assert_eq!(step.get(4_146).map(|p| p.joins), Some(1));
+        assert_eq!(step.newest_day(), Some(4_146));
+
+        // From there the real clock is 855 days ahead and is accepted.
+        let back = join_on_days(&step, &[5_001], &s);
+        assert_eq!(back.clock_fault(), None);
+        assert_eq!(back.get(5_001).map(|p| p.joins), Some(1));
+        assert!(back.get(4_146).is_none());
+        assert_eq!(back.newest_day(), Some(5_001));
+        assert_eq!(back.day_count(), 1);
+    }
+
+    #[test]
+    fn off_returns_state_before_any_clock_check() {
+        let s = live("30", "500");
+        let off = parsed(&[
+            ("STATSHIST_MODE", "off"),
+            ("STATSHIST_RETENTION_DAYS", "30"),
+        ]);
+        let base = record_join(&History::new(&s), 5_000 * 86_400, 5_000 * 86_400, &s);
+
+        // Forward and backward jumps far beyond 4096 days are not even noticed.
+        let fwd = record_join(&base, i64::MAX, i64::MAX, &off);
+        assert_eq!(fwd, base);
+        assert_eq!(fwd.clock_fault(), None);
+        let bwd = record_leave(&base, i64::MIN, i64::MIN, &off);
+        assert_eq!(bwd, base);
+        assert_eq!(bwd.clock_fault(), None);
+        let total = record_member_total(&base, 0, 0, 7, &off);
+        assert_eq!(total, base);
+        assert_eq!(total.clock_fault(), None);
+
+        // A pending fault and count are carried through an off call unchanged.
+        let hit = join_on_days(&base, &[100], &s);
+        assert_eq!(
+            hit.clock_fault().map(|fault| fault.code()),
+            Some("clock_backward_jump")
+        );
+        let kept = record_join(&hit, 100 * 86_400, 100 * 86_400, &off);
+        assert_eq!(kept, hit);
+        let after = join_on_days(&kept, &[100], &s);
+        assert_eq!(after.get(5_000).map(|p| p.joins), Some(1));
+        assert_eq!(after.newest_day(), Some(5_000));
+        let adopted = join_on_days(&after, &[100], &s);
+        assert!(adopted.get(5_000).is_none());
+        assert_eq!(adopted.newest_day(), Some(100));
+    }
+
+    #[test]
+    fn future_clamp_follows_day_of_now_to_the_second_and_for_negative_now() {
+        let s = live("365", "500");
+        // now is noon on day 10. The last second of day 11 is kept as day 11.
+        let noon = 10 * 86_400 + 43_200;
+        let mut h = History::new(&s);
+        h = record_join(&h, 12 * 86_400 - 1, noon, &s);
+        assert_eq!(h.get(11).map(|p| p.joins), Some(1));
+        // The first second of day 12 is past now + 1 day and lands on day 11.
+        h = record_join(&h, 12 * 86_400, noon, &s);
+        assert_eq!(h.get(11).map(|p| p.joins), Some(2));
+        assert!(h.get(12).is_none());
+        assert_eq!(h.newest_day(), Some(11));
+        assert_eq!(h.day_count(), 1);
+
+        // now = -1 is day -1 (not day 0). Day 0 is the limit, day 1 clamps to it.
+        let mut neg = History::new(&s);
+        neg = record_join(&neg, 86_399, -1, &s);
+        assert_eq!(neg.get(0).map(|p| p.joins), Some(1));
+        neg = record_join(&neg, 86_400, -1, &s);
+        assert_eq!(neg.get(0).map(|p| p.joins), Some(2));
+        assert!(neg.get(1).is_none());
+        assert_eq!(neg.newest_day(), Some(0));
+        assert_eq!(neg.day_count(), 1);
+
+        // now = -86_401 is day -2. The limit is day -1.
+        let mut deep = History::new(&s);
+        deep = record_leave(&deep, -1, -86_401, &s);
+        assert_eq!(deep.get(-1).map(|p| p.leaves), Some(1));
+        deep = record_leave(&deep, 0, -86_401, &s);
+        assert_eq!(deep.get(-1).map(|p| p.leaves), Some(2));
+        assert!(deep.get(0).is_none());
+        assert_eq!(deep.newest_day(), Some(-1));
+    }
+
+    #[test]
+    fn eviction_tie_uses_first_seen_from_the_first_record_not_the_latest() {
+        let s = live("365", "50");
+        let mut u = Usage::new();
+        // Smaller ids are the newer ones: w49 is oldest (first_seen 0), w00 is newest (49).
+        for i in 0..50 {
+            let id = format!("w{:02}", 49 - i);
+            u = record_use(&u, UsageKind::Emoji, &id, i64::from(i), &s);
+        }
+        // Every id is recorded again at the same later time. All counts are now 2.
+        for i in 0..50 {
+            let id = format!("w{:02}", i);
+            u = record_use(&u, UsageKind::Emoji, &id, 1_000, &s);
+        }
+        assert_eq!(u.len(), 50);
+        assert_eq!(u.count(UsageKind::Emoji, "w00"), 2);
+        assert_eq!(u.count(UsageKind::Emoji, "w49"), 2);
+
+        u = record_use(&u, UsageKind::Emoji, "newbie", 2_000, &s);
+        assert_eq!(u.len(), 50);
+        assert_eq!(u.count(UsageKind::Emoji, "w49"), 0);
+        assert_eq!(u.count(UsageKind::Emoji, "w00"), 2);
+        assert_eq!(u.count(UsageKind::Emoji, "w48"), 2);
+        assert_eq!(u.count(UsageKind::Emoji, "newbie"), 1);
+    }
 }

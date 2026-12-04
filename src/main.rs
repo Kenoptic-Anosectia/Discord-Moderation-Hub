@@ -17,6 +17,7 @@ mod lockdown;
 mod log_outbox;
 mod log_routing;
 mod moderation;
+mod permissions;
 mod preflight;
 mod preflight_wiring;
 mod privacy_scope;

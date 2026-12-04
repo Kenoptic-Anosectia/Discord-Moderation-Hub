@@ -1,3 +1,5 @@
+> **Historical audit:** The original A02 report below describes `190b1b0619900052bfd9cdc824f005bebb2ecafe`. See [Baseline status](BASELINE-STATUS.md) for the later evidence at `be17e19`; neither document is rollout approval.
+
 # A02 — Independent offline baseline and test-gap audit
 
 ## Scope and verdict
