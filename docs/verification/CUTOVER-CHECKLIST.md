@@ -333,10 +333,30 @@ must produce before the owner can approve a staged switch.
   passes; and a review-item readback.
 
 ### Blockers shared by all four
-- No job kind for the role-memory sweep, the XP sweep or the moderation expiry exists. The
-  runner only owns the kinds the wired features register (`flash_delete_source`,
-  `flash_delete_notice`, `bump_reminder`, `log_send`), so a "scheduled" cleanup that is not
-  registered is a manual command or nothing at all.
+- No job kind for the role-memory sweep, the XP sweep or the moderation expiry exists, so a
+  "scheduled" cleanup that is not registered is a manual command or nothing at all.
+- **The runner's kinds are exactly the six the wired features register** — not four, and
+  not an open list:
+  - `flash_delete_source` and `flash_delete_notice` — flash (`src/flash/runtime.rs`:
+    `KIND_DELETE_SOURCE`, `KIND_DELETE_NOTICE`).
+  - `welcome_grant_roles` and `welcome_send_message` — welcome (`src/welcome/runtime.rs`:
+    `JOB_KIND_GRANT_ROLES`, `JOB_KIND_SEND_MESSAGE`; registered by
+    `src/welcome/discord.rs`: `register_jobs`). Welcome reaches the registry because
+    `src/welcome/discord.rs`: `needs_core_db` is `true`.
+  - `bump_reminder` — bump (`src/bump/runtime.rs`: `KIND_REMINDER`).
+  - `log_send` — the audit-log retry queue (`src/log_outbox/runtime.rs`: `KIND`), and only
+    in live mode (`src/log_outbox/wiring.rs`: `needs_core_db`).
+- **Registered is not the same as scheduled.** The two welcome kinds are registered but
+  nothing enqueues them: a join is handled inline, so a welcome job that does exist fails
+  terminally with `welcome_job_not_scheduled` (`src/welcome/discord.rs`:
+  `CODE_JOB_NOT_SCHEDULED`) and claims no effect. Treat a registered kind as "the runner can
+  hold this row", not as "this cleanup runs on a schedule".
+- **One kind is deliberately absent.** `vc_cleanup` (`src/voice_rooms/runtime.rs`:
+  `KIND_CLEANUP`) is **not** runner-owned: voice rooms is unwired on this base, its feature
+  never reaches the registry, and the kind is referenced only inside `src/voice_rooms/`. Do
+  not add it to a runner-owned list, and do not expect a cleanup it would drive.
+- A new wiring card that registers a job kind must extend this list in the same change; a
+  kind that is missing here will look like a mis-wiring at cutover.
 - Several of these policies carry an "owner gate" in their own documents (the role-memory
   `migrate` gate is explicit). A gate is not satisfied by a passing test.
 
@@ -456,7 +476,9 @@ reason to try it live.
   facts the feature needs are unproved, and the feature must not run on a guess.
 - The command you expect is absent from the registered command list, or the registered list
   differs from the plan.
-- `Job runner could not start`, or a job kind you expect is not registered.
+- `Job runner could not start`, or a job kind you expect is not registered. The runner's kinds
+  are the six listed under "Blockers shared by all four"; anything else is not runner-owned on
+  this base.
 - The ticket reconciliation reports `opening permitted: true` for any reason: the opening hold
   is a constant `false` and must stay that way until the owner changes it in code.
 
