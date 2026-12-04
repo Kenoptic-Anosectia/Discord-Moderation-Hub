@@ -364,6 +364,10 @@ mod tests {
             1,
             "the simulated rename must spend the hourly budget"
         );
+        // The window is pinned at its edge: one second before it ends the rename
+        // still counts, at the end it does not.
+        assert_eq!(outcome.state.simulated_renames_in_window(NOW + 3_599), 1);
+        assert_eq!(outcome.state.simulated_renames_in_window(NOW + 3_600), 0);
         assert_eq!(
             state.tracked_docks(),
             0,
