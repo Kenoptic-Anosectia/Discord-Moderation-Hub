@@ -542,6 +542,34 @@ mod migration_inventory_tests {
     }
 
     #[test]
+    #[should_panic(expected = "keep storage::migrate calls qualified")]
+    fn migration_inventory_refuses_parent_qualified_storage_call() {
+        let source = r#"
+            mod child {
+                use super::{Connection, Migration};
+                fn open(conn: &mut Connection) {
+                    super::migrate(conn, "missing", &[Migration { version: 1, sql: "" }]);
+                }
+            }
+        "#;
+        let _ = migration_calls(source, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "keep storage::migrate calls qualified")]
+    fn migration_inventory_refuses_local_function_alias() {
+        let source = r#"
+            mod child {
+                use super::{Connection, Migration, migrate as run};
+                fn open(conn: &mut Connection) {
+                    run(conn, "missing", &[Migration { version: 1, sql: "" }]);
+                }
+            }
+        "#;
+        let _ = migration_calls(source, true);
+    }
+
+    #[test]
     fn migration_inventory_ignores_non_code_calls() {
         let source = r##"
             const STEPS: &[Migration] = &[FIRST];
