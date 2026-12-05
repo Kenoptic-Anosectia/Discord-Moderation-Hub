@@ -535,6 +535,67 @@ mod tests {
     }
 
     #[test]
+    fn a_non_ascii_digit_is_refused() {
+        // Only plain ASCII digits are a count. A Unicode digit is not the same
+        // number to whoever reads the config.
+        for bad in [
+            "٣:7=note",
+            "1:٧=note",
+            "3:7=timeout:６００",
+            "3:7=timeout:6٠0",
+            "3:7=timeout:+600",
+            "3:7=timeout: 600",
+        ] {
+            assert!(
+                parse_settings(lookup(&[(KEY_MODE, "live"), (KEY_LADDER, bad)])).is_err(),
+                "ladder {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_warn_count_is_refused() {
+        // A rung that asks for zero warnings would always be reached.
+        for bad in ["0:7=note", "0:1=timeout:600", "1:7=note|0:7=note"] {
+            assert!(
+                parse_settings(lookup(&[(KEY_MODE, "live"), (KEY_LADDER, bad)])).is_err(),
+                "ladder {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_timeout_seconds_bound_is_exactly_at_the_limit() {
+        // The longest timeout Discord accepts is accepted.
+        let s = live("1:7=timeout:2419200");
+        assert_eq!(s.rungs[0].step, Step::Timeout(2_419_200));
+        // One second more and one second less are refused.
+        for bad in ["1:7=timeout:2419201", "1:7=timeout:0"] {
+            assert!(
+                parse_settings(lookup(&[(KEY_MODE, "live"), (KEY_LADDER, bad)])).is_err(),
+                "ladder {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_six_rung_bound_is_exactly_at_the_limit() {
+        // Six rungs are accepted, and the sixth one is the last accepted.
+        let six = "1:1=note|2:1=note|3:1=note|4:1=note|5:1=note|6:1=note";
+        assert_eq!(live(six).rungs.len(), 6);
+        // Seven rungs are refused, and so is a ladder that is only one rung too long.
+        for bad in [
+            "1:1=note|2:1=note|3:1=note|4:1=note|5:1=note|6:1=note|7:1=note",
+            "1:1=note|2:1=note|3:1=note|4:1=note|5:1=note|6:1=note|7:1=note|8:1=note",
+        ] {
+            assert!(
+                parse_settings(lookup(&[(KEY_MODE, "live"), (KEY_LADDER, bad)])).is_err(),
+                "ladder {bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn an_unset_ladder_is_an_empty_ladder() {
         let s = parse_settings(lookup(&[(KEY_MODE, "live")])).expect("settings parse");
         assert!(s.rungs.is_empty());

@@ -65,6 +65,6 @@ step codes: `note`, `timeout`, `kick_review`, `ban_review`. A case expires when
 
 ## Verification
 
-40 unit tests in `src/moderation/escalation.rs`: every bound above, every step code, the
+44 unit tests in `src/moderation/escalation.rs`: every bound above, every step code, the
 off/shadow/live modes, the pardon, expiry, clock and cap rules, a no-leak sentinel, a
 compile-time guard that no step is an executor, and a seeded 5,000-round sweep.
