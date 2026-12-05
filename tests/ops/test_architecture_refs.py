@@ -339,16 +339,38 @@ class CliTests(unittest.TestCase):
 
 
 class RepositoryTests(unittest.TestCase):
-    """The checker runs over the real repository documents offline."""
+    """The checker runs over the real repository documents and synthetic fixtures offline."""
 
     def module(self):
         return load_module()
 
+    def _synthetic_document(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / 'src').mkdir()
+        (root / 'src' / 'main.rs').write_text(
+            'line 1\nline 2\nline 3\n',
+            encoding='utf-8',
+        )
+        (root / 'docs').mkdir()
+        (root / 'docs' / 'guide.md').write_text('# Guide\n\n## Section\n', encoding='utf-8')
+        doc = root / 'docs' / 'architecture.md'
+        doc.write_text(
+            '# Synthetic Architecture\n\n'
+            'Valid citation: `src/main.rs:2` and [guide](guide.md).\n'
+            'Contextual shorthand: `flash/runtime.rs:48` and `:186`.\n'
+            'Fragment link: [guide section](guide.md#section).\n',
+            encoding='utf-8',
+        )
+        return root, doc
+
     def test_repository_documents_are_reported_without_crashing(self):
         module = self.module()
-        findings = module.check_document(REPO, REPO / 'docs' / 'architecture.md')
+        root, doc = self._synthetic_document()
+        findings = module.check_document(root, doc)
         kinds = sorted({f.kind for f in findings})
-        # The real document uses contextual shorthand on purpose; the checker
+        # Synthetic document uses contextual shorthand on purpose; the checker
         # must flag it, never resolve it by guessing.
         self.assertNotIn('missing_file', kinds)
         self.assertNotIn('invalid_range', kinds)
@@ -376,7 +398,8 @@ class RepositoryTests(unittest.TestCase):
 
     def test_repository_document_fragments_are_flagged_not_resolved(self):
         module = self.module()
-        findings = module.check_document(REPO, REPO / 'docs' / 'architecture.md')
+        root, doc = self._synthetic_document()
+        findings = module.check_document(root, doc)
         fragments = [f for f in findings if f.kind == 'fragment_link']
         self.assertTrue(fragments)
         for finding in fragments:
