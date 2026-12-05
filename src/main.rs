@@ -1213,6 +1213,100 @@ mod tests {
         commands.iter().map(|c| c.name.to_string()).collect()
     }
 
+    // ---- CMD-GUILD: every registered slash command and subcommand is guild-only ----
+    //
+    // Private single-guild bot (owner decision Q4): no command may work in a DM. The check
+    // below walks the command tree the bot really registers (`framework_commands`, which
+    // `setup` hands to the framework), so a command added later is covered without editing
+    // a list.
+
+    /// Paths ("bump reset") of every command or subcommand in `commands` that is not guild-only.
+    fn commands_missing_guild_only(_commands: &[poise::Command<Data, Error>]) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Fails with the offending paths when any command or subcommand is not guild-only.
+    fn assert_all_guild_only(commands: &[poise::Command<Data, Error>]) {
+        let missing = commands_missing_guild_only(commands);
+        assert!(
+            missing.is_empty(),
+            "slash commands missing guild_only (they would work in DMs): {missing:?}"
+        );
+    }
+
+    /// The command list as production builds it with every optional command planned and the
+    /// ticket commands enabled: the largest list the bot can register.
+    fn every_registered_command() -> Vec<poise::Command<Data, Error>> {
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        pairs.extend(W2_SAFEWORD);
+        pairs.extend(W3B_EMBED);
+        pairs.extend([
+            ("BUMP_MODE", "live"),
+            ("BUMP_CHANNEL_ID", "910102"),
+            ("BUMP_ROLE_ID", "910103"),
+            ("BUMP_BOT_ID", "910104"),
+        ]);
+        framework_commands(true, &w2_plan(&pairs))
+    }
+
+    /// Every command path (parents and subcommands) in registration order.
+    fn command_paths(commands: &[poise::Command<Data, Error>], prefix: &str) -> Vec<String> {
+        let mut paths = Vec::new();
+        for command in commands {
+            let path = format!("{prefix}{}", command.name);
+            paths.push(path.clone());
+            paths.extend(command_paths(&command.subcommands, &format!("{path} ")));
+        }
+        paths
+    }
+
+    #[test]
+    fn every_registered_slash_command_and_subcommand_is_guild_only() {
+        let commands = every_registered_command();
+        // The walk must really cover the optional commands and the nested ones, or a pass
+        // would prove nothing.
+        let mut top = command_names(&configured_commands(true));
+        top.extend(["safeword", "embed", "bump"].map(String::from));
+        assert_eq!(command_names(&commands), top);
+        let paths = command_paths(&commands, "");
+        for nested in ["reactionrole add", "bump reset", "safeword strike", "embed sync"] {
+            assert!(paths.iter().any(|p| p == nested), "{nested} not walked");
+        }
+        assert_all_guild_only(&commands);
+        // Smaller registered lists are subsets of the one above, but check them as built too.
+        for tickets in [false, true] {
+            assert_all_guild_only(&framework_commands(tickets, &w2_plan(&[])));
+        }
+    }
+
+    #[test]
+    fn the_guild_only_check_reports_a_command_or_subcommand_that_lacks_it() {
+        // Synthetic regressions built from the real commands: a top-level command and a
+        // nested one each lose `guild_only`.
+        let mut commands = every_registered_command();
+        assert!(commands_missing_guild_only(&commands).is_empty());
+        commands[0].guild_only = false;
+        let bump = commands.iter_mut().find(|c| c.name == "bump").unwrap();
+        bump.subcommands[1].guild_only = false;
+        assert_eq!(
+            commands_missing_guild_only(&commands),
+            ["age-verified", "bump reset"]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "slash commands missing guild_only")]
+    fn the_guild_only_assertion_fails_on_a_synthetic_dm_capable_command() {
+        let mut commands = every_registered_command();
+        commands
+            .iter_mut()
+            .find(|c| c.name == "safeword")
+            .unwrap()
+            .subcommands[0]
+            .guild_only = false;
+        assert_all_guild_only(&commands);
+    }
+
     #[test]
     fn with_every_feature_off_the_command_list_is_identical_to_today() {
         for tickets in [false, true] {
