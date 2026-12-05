@@ -66,7 +66,7 @@ Card VP2, `src/alt_signal/{mod,policy}.rs`. Pure: no serenity type, I/O, clock o
   `volume_alert_checked`; the plain `volume_alert` fails loud (SECFIX-AS F9): a bad threshold or window
   raises the alert (`true`) instead of silencing it.
 
-## Tested (133 unit tests)
+## Tested (134 unit tests)
 - RFC 4231 and hash vectors: an independent Python script (`hmac`+`hashlib`+`ipaddress`, standard
   library only) outside the repository computed them; re-run from the formula above, every vector
   still matches.
@@ -83,6 +83,10 @@ Card VP2, `src/alt_signal/{mod,policy}.rs`. Pure: no serenity type, I/O, clock o
 - Mutation: the reviewer's 49-mutant set re-run here, 44 killed by a failing test, 4 by a compile
   error, 1 survives: `auditlog_deletes_via_free_fn`, a free function in the same module can still
   clear the log and no method probe can exclude that. The 10 other round-2 survivors die.
+- SECFIX-AS: RED `d766856` (API stubs, behaviour unchanged) failed 20 tests (exit 101); 39 mutants of the
+  new guards (horizon edge and arithmetic, skew edge and i128, each state timestamp, detail, id, reason
+  and check order, loud volume alert, every new IP range edge, 6to4, `Extension` Debug) were all
+  killed by a failing test; the one first survivor (a wrapping horizon add) got its own test.
 
 ## SECFIX-AS contract changes (findings F4, F5, F9, F10, F12 of SEC-VP-REVIEW)
 - F4: new `ExtensionStatus::BeyondHorizon` (`beyond_horizon`), `MAX_EXTENSION_DAYS`,

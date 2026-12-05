@@ -3352,6 +3352,31 @@ mod tests {
     }
 
     #[test]
+    fn the_horizon_saturates_instead_of_wrapping_near_the_top_of_the_range() {
+        // base + horizon would overflow i64 here. A wrapped horizon is negative and
+        // would refuse every extension; the saturated horizon is i64::MAX, so a later
+        // `until` below it is still inside. (check_state_time keeps such a state out
+        // of the store; this pins the arithmetic only.)
+        let settings = defaults();
+        let state = MemberState::Left {
+            at: i64::MAX - 100_000_000,
+        };
+        let base = expiry(&settings, &state, None).expect("expiry");
+        assert!(base > i64::MAX - 100_000_000);
+        assert!(base < i64::MAX - 1);
+        let inside = Extension::new(base + 1, "owner_review", true);
+        assert_eq!(
+            extension_status(&settings, &state, &inside),
+            ExtensionStatus::Applied
+        );
+        let top = Extension::new(i64::MAX, "owner_review", true);
+        assert_eq!(
+            extension_status(&settings, &state, &top),
+            ExtensionStatus::Applied
+        );
+    }
+
+    #[test]
     fn a_timestamp_in_the_far_future_is_refused_at_the_recording_boundary() {
         let now = 1_700_000_000;
         // Probe p9: a leave stamped at i64::MAX - 10 expires at i64::MAX and is never due.
