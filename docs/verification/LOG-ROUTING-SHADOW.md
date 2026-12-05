@@ -13,7 +13,7 @@ existing `pub mod events;`.
 - The counter runs in `shadow` mode only. In `off` and `live` it observes nothing and emits
   nothing, so it can never stand in for the live path.
 - `Decision::Send` is counted as `would_send`; `Decision::Drop(reason)` is counted under that
-  reason's stable code. The destination of a send is never kept.
+  reason's stable code. The channel id of a send is never kept.
 - The clock is injected: the hour comes in with the call as `now` (unix seconds). The hour
   bucket is `now / 3600`, rounded toward negative infinity.
 - One aggregate per hour: the first call opens the window and reports nothing; the first call in
@@ -27,7 +27,8 @@ An aggregate holds `hour`, `would_send` and one `drop:<reason>` per drop reason 
 counted. A reason that was never counted has no key at all. `keys()` returns them in the
 canonical order (hour, would_send, then the drop reasons in the order of `DropReason::ALL`);
 `value(key)` returns the value under one key; `Display` writes the line as `key=value` pairs in
-that same order.
+that same order. The three key names are `OUTPUT_HOUR`, `OUTPUT_WOULD_SEND` and `OUTPUT_DROP`;
+the `OUTPUT_` prefix is deliberate, because `KEY_` is reserved for environment settings.
 
 The twelve drop reasons keep the policy's stable codes: `mode_off`, `foreign_guild`,
 `private_source`, `event_disabled`, `not_in_preset`, `ignored_channel`, `ignored_category`,

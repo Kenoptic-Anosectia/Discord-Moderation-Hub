@@ -21,13 +21,17 @@ use crate::settings::Mode;
 pub const SECONDS_PER_HOUR: i64 = 3_600;
 
 /// The output key of the count of events the router would have sent.
-pub const KEY_WOULD_SEND: &str = "would_send";
+///
+/// The `OUTPUT_` prefix marks a report key. It is deliberately not `KEY_`: that
+/// prefix is reserved for environment settings, which the config drift guard
+/// discovers by name.
+pub const OUTPUT_WOULD_SEND: &str = "would_send";
 
 /// The output key prefix of the count of events dropped for one reason.
-pub const KEY_DROP: &str = "drop";
+pub const OUTPUT_DROP: &str = "drop";
 
 /// The output key of the hour the aggregate covers.
-pub const KEY_HOUR: &str = "hour";
+pub const OUTPUT_HOUR: &str = "hour";
 
 /// The hour bucket a unix timestamp belongs to.
 ///
@@ -56,7 +60,7 @@ impl Outcome {
     pub fn code(self) -> &'static str {
         match self {
             Self::Drop(reason) => reason.code(),
-            Self::WouldSend => KEY_WOULD_SEND,
+            Self::WouldSend => OUTPUT_WOULD_SEND,
         }
     }
 }
@@ -130,10 +134,10 @@ impl Aggregate {
     /// one `drop:<reason>` per drop reason that was counted. A reason that was never counted
     /// has no key at all.
     pub fn keys(&self) -> Vec<String> {
-        let mut keys = vec![KEY_HOUR.to_string(), KEY_WOULD_SEND.to_string()];
+        let mut keys = vec![OUTPUT_HOUR.to_string(), OUTPUT_WOULD_SEND.to_string()];
         for (outcome, _) in self.counts.outcomes() {
             if let Outcome::Drop(reason) = outcome {
-                keys.push(format!("{KEY_DROP}:{}", reason.code()));
+                keys.push(format!("{OUTPUT_DROP}:{}", reason.code()));
             }
         }
         keys
@@ -141,15 +145,15 @@ impl Aggregate {
 
     /// The value the aggregate holds under one key, or zero for an unknown key.
     pub fn value(&self, key: &str) -> i64 {
-        if key == KEY_HOUR {
+        if key == OUTPUT_HOUR {
             return self.hour;
         }
-        if key == KEY_WOULD_SEND {
+        if key == OUTPUT_WOULD_SEND {
             return i64::try_from(self.counts.would_send()).unwrap_or(i64::MAX);
         }
         for (outcome, count) in self.counts.outcomes() {
             if let Outcome::Drop(reason) = outcome {
-                if key == format!("{KEY_DROP}:{}", reason.code()) {
+                if key == format!("{OUTPUT_DROP}:{}", reason.code()) {
                     return i64::try_from(count).unwrap_or(i64::MAX);
                 }
             }
