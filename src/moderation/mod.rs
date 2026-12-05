@@ -13,5 +13,6 @@
 pub mod command;
 pub mod config;
 pub mod discord;
+pub mod escalation;
 pub mod policy;
 pub mod repository;
