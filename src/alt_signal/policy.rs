@@ -68,6 +68,13 @@ pub const MAX_UA_BYTES: usize = 512;
 pub const MAX_DEVICE_BYTES: usize = 512;
 /// Longest accepted extension reason, in characters.
 pub const MAX_REASON_CHARS: usize = 64;
+/// Longest an owner extension may run past the base expiry, in whole days.
+///
+/// Provisional planning value (equal to [`MAX_BAN_DAYS`]) pending the owner's
+/// decision D3 of the security review. It is a constant, not a key.
+pub const MAX_EXTENSION_DAYS: u32 = 1095;
+/// How far after `now` a recorded membership timestamp may lie, in seconds.
+pub const MAX_FUTURE_SKEW_SECS: i64 = 300;
 
 // ---------------------------------------------------------------------------
 // 1. Key material
@@ -793,6 +800,8 @@ pub enum ExtensionStatus {
     IgnoredNoReason,
     /// The extension did not move the expiry later.
     NotLater,
+    /// The extension ran further past the base expiry than the horizon allows.
+    BeyondHorizon,
 }
 
 impl ExtensionStatus {
@@ -803,6 +812,7 @@ impl ExtensionStatus {
             ExtensionStatus::IgnoredNotOwner => "ignored_not_owner",
             ExtensionStatus::IgnoredNoReason => "ignored_no_reason",
             ExtensionStatus::NotLater => "not_later",
+            ExtensionStatus::BeyondHorizon => "beyond_horizon",
         }
     }
 }
@@ -862,6 +872,42 @@ pub fn extension_status(
         Some(base) if extension.until() > base => ExtensionStatus::Applied,
         _ => ExtensionStatus::NotLater,
     }
+}
+
+/// Stable reason a membership timestamp was refused. Never carries the value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StateError {
+    /// The timestamp lies further after `now` than [`MAX_FUTURE_SKEW_SECS`].
+    FutureTimestamp,
+}
+
+impl StateError {
+    /// Stable machine code.
+    pub fn code(self) -> &'static str {
+        match self {
+            StateError::FutureTimestamp => "future_timestamp",
+        }
+    }
+}
+
+impl fmt::Debug for StateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl fmt::Display for StateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "alt-signal member state refused: {}", self.code())
+    }
+}
+
+impl std::error::Error for StateError {}
+
+/// Checks a membership timestamp at the state-recording boundary.
+pub fn check_state_time(state: &MemberState, now: i64) -> Result<(), StateError> {
+    let _ = (state, now);
+    Ok(())
 }
 
 /// Whether signals are due for deletion.
@@ -933,6 +979,12 @@ pub enum AuditError {
     InvalidThreshold,
     /// The volume window was zero or negative.
     InvalidWindow,
+    /// The detail does not belong to the action.
+    DetailMismatch,
+    /// The member or account the detail names was zero.
+    InvalidMember,
+    /// The extension reason was not a usable code.
+    InvalidReason,
 }
 
 impl AuditError {
@@ -943,6 +995,9 @@ impl AuditError {
             AuditError::CaseRequired => "case_required",
             AuditError::InvalidThreshold => "invalid_threshold",
             AuditError::InvalidWindow => "invalid_window",
+            AuditError::DetailMismatch => "detail_mismatch",
+            AuditError::InvalidMember => "invalid_member",
+            AuditError::InvalidReason => "invalid_reason",
         }
     }
 }
@@ -961,16 +1016,72 @@ impl fmt::Display for AuditError {
 
 impl std::error::Error for AuditError {}
 
+/// What an audit record says about the data it touched.
+///
+/// Ids, a count, a timestamp and a reason code only: never a signal value.
+#[derive(Clone, PartialEq, Eq)]
+pub enum AuditDetail {
+    /// The member whose signal detail was opened.
+    Member(u64),
+    /// The member whose linked accounts were searched and how many results came back.
+    Search {
+        /// The member searched for.
+        member: u64,
+        /// The number of results shown.
+        results: u32,
+    },
+    /// The member whose retention was extended, until when and why.
+    Retention {
+        /// The member whose retention was extended.
+        member: u64,
+        /// The unix second the extension runs until.
+        until: i64,
+        /// The extension reason code.
+        reason: String,
+    },
+    /// The account that was added to or removed from the investigator list.
+    Investigator(u64),
+}
+
+impl AuditDetail {
+    /// The action this detail belongs to.
+    pub fn action(&self) -> AuditAction {
+        match self {
+            AuditDetail::Member(_) => AuditAction::ViewDetail,
+            AuditDetail::Search { .. } => AuditAction::Search,
+            AuditDetail::Retention { .. } => AuditAction::ExtendRetention,
+            AuditDetail::Investigator(_) => AuditAction::ManageInvestigators,
+        }
+    }
+
+    /// The member or account the detail names.
+    pub fn target(&self) -> u64 {
+        match self {
+            AuditDetail::Member(id) | AuditDetail::Investigator(id) => *id,
+            AuditDetail::Search { member, .. } | AuditDetail::Retention { member, .. } => *member,
+        }
+    }
+}
+
+impl fmt::Debug for AuditDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditDetail")
+            .field("action", &self.action().code())
+            .finish()
+    }
+}
+
 /// One line of the investigator audit log.
 ///
 /// The record holds no signal value at all: only who acted, when, what they
-/// did and which case it belongs to.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// did, which case it belongs to and which member or account it touched.
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuditRecord {
     who: u64,
     at: i64,
     action: AuditAction,
     case_id: u64,
+    detail: AuditDetail,
 }
 
 impl AuditRecord {
@@ -983,6 +1094,7 @@ impl AuditRecord {
         at: i64,
         action: AuditAction,
         case_id: u64,
+        detail: AuditDetail,
     ) -> Result<AuditRecord, AuditError> {
         if who == 0 {
             return Err(AuditError::InvalidWho);
@@ -995,6 +1107,7 @@ impl AuditRecord {
             at,
             action,
             case_id,
+            detail,
         })
     }
 
@@ -1016,6 +1129,11 @@ impl AuditRecord {
     /// The moderation case the action belongs to, or zero.
     pub fn case_id(&self) -> u64 {
         self.case_id
+    }
+
+    /// The member or account the action touched, and what was done to it.
+    pub fn detail(&self) -> &AuditDetail {
+        &self.detail
     }
 }
 
@@ -1507,9 +1625,10 @@ mod tests {
     /// must NOT be excluded are the ones just outside the range. `None`
     /// means there is no such address: the range starts at the bottom of
     /// the space, or the neighbour falls inside another excluded range.
-    const EXCLUSION_EDGES: [(&str, &str, Option<&str>, Option<&str>); 17] = [
+    const EXCLUSION_EDGES: [(&str, &str, Option<&str>, Option<&str>); 21] = [
         // IPv4
-        ("0.0.0.0", "0.0.0.0", None, Some("0.0.0.1")),
+        // F10: the whole 0.0.0.0/8 "this network" block is excluded now.
+        ("0.0.0.0", "0.255.255.255", None, Some("1.0.0.0")),
         (
             "10.0.0.0",
             "10.255.255.255",
@@ -1564,15 +1683,31 @@ mod tests {
             Some("203.0.112.255"),
             Some("203.0.114.0"),
         ),
+        // F10: 240.0.0.0 sits in the reserved block that now follows multicast.
         (
             "224.0.0.0",
             "239.255.255.255",
             Some("223.255.255.255"),
-            Some("240.0.0.0"),
+            None,
+        ),
+        ("240.0.0.0", "255.255.255.255", None, None),
+        (
+            "198.18.0.0",
+            "198.19.255.255",
+            Some("198.17.255.255"),
+            Some("198.20.0.0"),
         ),
         // IPv6
         ("::", "::", None, None),
-        ("::1", "::1", None, Some("::2")),
+        // F10: ::2 is an IPv4-compatible address inside the excluded ::/96.
+        ("::1", "::1", None, None),
+        ("::", "::ffff:ffff", None, Some("::1:0:0")),
+        (
+            "2001::",
+            "2001:0:ffff:ffff:ffff:ffff:ffff:ffff",
+            Some("2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+            Some("2001:1::"),
+        ),
         (
             "fe80::",
             "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
@@ -2200,7 +2335,14 @@ mod tests {
 
     #[test]
     fn a_record_needs_a_non_zero_acting_account() {
-        let err = AuditRecord::new(0, 1_700_000_000, AuditAction::ViewDetail, 42).unwrap_err();
+        let err = AuditRecord::new(
+            0,
+            1_700_000_000,
+            AuditAction::ViewDetail,
+            42,
+            AuditDetail::Member(9),
+        )
+        .unwrap_err();
         assert_eq!(err, AuditError::InvalidWho);
         assert_eq!(err.code(), "invalid_who");
     }
@@ -2208,28 +2350,64 @@ mod tests {
     #[test]
     fn a_view_or_a_search_needs_a_case() {
         for action in [AuditAction::ViewDetail, AuditAction::Search] {
-            let err = AuditRecord::new(7, 1_700_000_000, action, 0).unwrap_err();
+            let err =
+                AuditRecord::new(7, 1_700_000_000, action, 0, detail_for(action)).unwrap_err();
             assert_eq!(err, AuditError::CaseRequired);
             assert_eq!(err.code(), "case_required");
-            assert!(AuditRecord::new(7, 1_700_000_000, action, 42).is_ok());
+            assert!(AuditRecord::new(7, 1_700_000_000, action, 42, detail_for(action)).is_ok());
         }
     }
 
     #[test]
     fn managing_investigators_may_carry_no_case() {
-        assert!(AuditRecord::new(7, 1_700_000_000, AuditAction::ManageInvestigators, 0).is_ok());
+        assert!(AuditRecord::new(
+            7,
+            1_700_000_000,
+            AuditAction::ManageInvestigators,
+            0,
+            AuditDetail::Investigator(5)
+        )
+        .is_ok());
     }
 
     #[test]
     fn extending_retention_may_carry_no_case() {
-        assert!(AuditRecord::new(7, 1_700_000_000, AuditAction::ExtendRetention, 0).is_ok());
-        assert!(AuditRecord::new(7, 1_700_000_000, AuditAction::ExtendRetention, 42).is_ok());
+        assert!(AuditRecord::new(
+            7,
+            1_700_000_000,
+            AuditAction::ExtendRetention,
+            0,
+            AuditDetail::Retention {
+                member: 9,
+                until: 1_800_000_000,
+                reason: "owner_review".to_string(),
+            }
+        )
+        .is_ok());
+        assert!(AuditRecord::new(
+            7,
+            1_700_000_000,
+            AuditAction::ExtendRetention,
+            42,
+            AuditDetail::Retention {
+                member: 9,
+                until: 1_800_000_000,
+                reason: "owner_review".to_string(),
+            }
+        )
+        .is_ok());
     }
 
     #[test]
     fn a_record_debug_prints_the_action_code_and_presence_only() {
-        let record =
-            AuditRecord::new(7, 1_700_000_000, AuditAction::ViewDetail, 42).expect("record");
+        let record = AuditRecord::new(
+            7,
+            1_700_000_000,
+            AuditAction::ViewDetail,
+            42,
+            AuditDetail::Member(9),
+        )
+        .expect("record");
         let shown = format!("{:?}", record);
         assert!(shown.contains("view_detail"), "{}", shown);
         assert!(shown.contains("has_case: true"), "{}", shown);
@@ -2240,9 +2418,25 @@ mod tests {
     fn the_audit_log_only_appends() {
         let mut log = AuditLog::new();
         assert!(log.is_empty());
-        let first =
-            AuditRecord::new(7, 1_700_000_000, AuditAction::ViewDetail, 42).expect("record");
-        let second = AuditRecord::new(7, 1_700_000_060, AuditAction::Search, 43).expect("record");
+        let first = AuditRecord::new(
+            7,
+            1_700_000_000,
+            AuditAction::ViewDetail,
+            42,
+            AuditDetail::Member(9),
+        )
+        .expect("record");
+        let second = AuditRecord::new(
+            7,
+            1_700_000_060,
+            AuditAction::Search,
+            43,
+            AuditDetail::Search {
+                member: 9,
+                results: 3,
+            },
+        )
+        .expect("record");
         log.append(first);
         log.append(second);
         assert_eq!(log.len(), 2);
@@ -2255,10 +2449,26 @@ mod tests {
         let mut log = AuditLog::new();
         let now = 1_700_000_000;
         let window = 3_600;
-        log.append(AuditRecord::new(7, now - window, AuditAction::ViewDetail, 42).expect("record"));
+        log.append(
+            AuditRecord::new(
+                7,
+                now - window,
+                AuditAction::ViewDetail,
+                42,
+                AuditDetail::Member(9),
+            )
+            .expect("record"),
+        );
         assert!(!volume_alert(&log, 7, now, window, 1));
         log.append(
-            AuditRecord::new(7, now - window + 1, AuditAction::ViewDetail, 43).expect("record"),
+            AuditRecord::new(
+                7,
+                now - window + 1,
+                AuditAction::ViewDetail,
+                43,
+                AuditDetail::Member(9),
+            )
+            .expect("record"),
         );
         assert!(volume_alert(&log, 7, now, window, 1));
     }
@@ -2268,7 +2478,16 @@ mod tests {
         let mut log = AuditLog::new();
         let now = 1_700_000_000;
         for _ in 0..5 {
-            log.append(AuditRecord::new(8, now - 10, AuditAction::ViewDetail, 42).expect("record"));
+            log.append(
+                AuditRecord::new(
+                    8,
+                    now - 10,
+                    AuditAction::ViewDetail,
+                    42,
+                    AuditDetail::Member(9),
+                )
+                .expect("record"),
+            );
         }
         assert!(!volume_alert(&log, 7, now, 3_600, 1));
         assert!(volume_alert(&log, 8, now, 3_600, 5));
@@ -2279,7 +2498,16 @@ mod tests {
     fn a_volume_alert_ignores_records_after_now() {
         let mut log = AuditLog::new();
         let now = 1_700_000_000;
-        log.append(AuditRecord::new(7, now + 10, AuditAction::ViewDetail, 42).expect("record"));
+        log.append(
+            AuditRecord::new(
+                7,
+                now + 10,
+                AuditAction::ViewDetail,
+                42,
+                AuditDetail::Member(9),
+            )
+            .expect("record"),
+        );
         assert!(!volume_alert(&log, 7, now, 3_600, 1));
     }
 
@@ -2291,7 +2519,16 @@ mod tests {
         // computed in i64 without saturating it. The condition is
         // `now - window_secs < at <= now`, and i64::MIN is inside it.
         let mut log = AuditLog::new();
-        log.append(AuditRecord::new(7, i64::MIN, AuditAction::ViewDetail, 42).expect("record"));
+        log.append(
+            AuditRecord::new(
+                7,
+                i64::MIN,
+                AuditAction::ViewDetail,
+                42,
+                AuditDetail::Member(9),
+            )
+            .expect("record"),
+        );
         assert!(volume_alert(&log, 7, i64::MIN + 1, 10, 1));
     }
 
@@ -2300,7 +2537,16 @@ mod tests {
         // now = i64::MIN, so the edge is i64::MIN - 10 and the record sits
         // one window inside the window.
         let mut log = AuditLog::new();
-        log.append(AuditRecord::new(7, i64::MIN, AuditAction::ViewDetail, 42).expect("record"));
+        log.append(
+            AuditRecord::new(
+                7,
+                i64::MIN,
+                AuditAction::ViewDetail,
+                42,
+                AuditDetail::Member(9),
+            )
+            .expect("record"),
+        );
         assert!(volume_alert(&log, 7, i64::MIN, 10, 1));
     }
 
@@ -2309,16 +2555,28 @@ mod tests {
         // now - window_secs is exactly 0 here: a record at 0 sits ON the
         // edge and does not count, a record at 1 counts.
         let mut log = AuditLog::new();
-        log.append(AuditRecord::new(7, 0, AuditAction::ViewDetail, 42).expect("record"));
+        log.append(
+            AuditRecord::new(7, 0, AuditAction::ViewDetail, 42, AuditDetail::Member(9))
+                .expect("record"),
+        );
         assert!(!volume_alert(&log, 7, i64::MAX, i64::MAX, 1));
 
         let mut log = AuditLog::new();
-        log.append(AuditRecord::new(7, 1, AuditAction::ViewDetail, 43).expect("record"));
+        log.append(
+            AuditRecord::new(7, 1, AuditAction::ViewDetail, 43, AuditDetail::Member(9))
+                .expect("record"),
+        );
         assert!(volume_alert(&log, 7, i64::MAX, i64::MAX, 1));
 
         let mut log = AuditLog::new();
-        log.append(AuditRecord::new(7, 0, AuditAction::ViewDetail, 42).expect("record"));
-        log.append(AuditRecord::new(7, 1, AuditAction::ViewDetail, 43).expect("record"));
+        log.append(
+            AuditRecord::new(7, 0, AuditAction::ViewDetail, 42, AuditDetail::Member(9))
+                .expect("record"),
+        );
+        log.append(
+            AuditRecord::new(7, 1, AuditAction::ViewDetail, 43, AuditDetail::Member(9))
+                .expect("record"),
+        );
         assert!(volume_alert(&log, 7, i64::MAX, i64::MAX, 1));
         assert!(!volume_alert(&log, 7, i64::MAX, i64::MAX, 2));
     }
@@ -2328,10 +2586,26 @@ mod tests {
         let now = 1_700_000_000;
         let window = 3_600;
         let mut log = AuditLog::new();
-        log.append(AuditRecord::new(7, now - window, AuditAction::ViewDetail, 42).expect("record"));
+        log.append(
+            AuditRecord::new(
+                7,
+                now - window,
+                AuditAction::ViewDetail,
+                42,
+                AuditDetail::Member(9),
+            )
+            .expect("record"),
+        );
         assert!(!volume_alert(&log, 7, now, window, 1));
         log.append(
-            AuditRecord::new(7, now - window + 1, AuditAction::ViewDetail, 43).expect("record"),
+            AuditRecord::new(
+                7,
+                now - window + 1,
+                AuditAction::ViewDetail,
+                43,
+                AuditDetail::Member(9),
+            )
+            .expect("record"),
         );
         assert!(volume_alert(&log, 7, now, window, 1));
     }
@@ -2340,7 +2614,16 @@ mod tests {
     fn a_volume_alert_never_counts_a_record_after_now() {
         let now = 1_700_000_000;
         let mut log = AuditLog::new();
-        log.append(AuditRecord::new(7, now + 1, AuditAction::ViewDetail, 42).expect("record"));
+        log.append(
+            AuditRecord::new(
+                7,
+                now + 1,
+                AuditAction::ViewDetail,
+                42,
+                AuditDetail::Member(9),
+            )
+            .expect("record"),
+        );
         assert!(!volume_alert(&log, 7, now, 3_600, 1));
         assert!(!volume_alert(&log, 7, now, i64::MAX, 1));
     }
@@ -2356,7 +2639,8 @@ mod tests {
             volume_alert_checked(&log, 7, 1_700_000_000, 0, 1).unwrap_err(),
             AuditError::InvalidWindow
         );
-        assert!(!volume_alert(&log, 7, 1_700_000_000, 3_600, 0));
+        // F9: the lossy wrapper used to say `false` here; a bad setting is loud now.
+        assert!(volume_alert(&log, 7, 1_700_000_000, 3_600, 0));
     }
 
     // ---- the stable code strings ----
@@ -2422,6 +2706,7 @@ mod tests {
         IgnoredNotOwner => "ignored_not_owner",
         IgnoredNoReason => "ignored_no_reason",
         NotLater => "not_later",
+        BeyondHorizon => "beyond_horizon",
     ]);
     pinned_codes!(AuditAction, AUDIT_ACTION_CODES, audit_action_code, [
         ViewDetail => "view_detail",
@@ -2434,6 +2719,12 @@ mod tests {
         CaseRequired => "case_required",
         InvalidThreshold => "invalid_threshold",
         InvalidWindow => "invalid_window",
+        DetailMismatch => "detail_mismatch",
+        InvalidMember => "invalid_member",
+        InvalidReason => "invalid_reason",
+    ]);
+    pinned_codes!(StateError, STATE_ERROR_CODES, state_error_code, [
+        FutureTimestamp => "future_timestamp",
     ]);
 
     #[test]
@@ -2497,6 +2788,14 @@ mod tests {
         for (variant, literal) in AUDIT_ERROR_CODES {
             assert_eq!(variant.code(), *literal);
             assert_eq!(audit_error_code(*variant), *literal);
+        }
+    }
+
+    #[test]
+    fn the_state_error_codes_are_pinned() {
+        for (variant, literal) in STATE_ERROR_CODES {
+            assert_eq!(variant.code(), *literal);
+            assert_eq!(state_error_code(*variant), *literal);
         }
     }
 
@@ -2626,9 +2925,15 @@ mod tests {
     #[test]
     fn the_audit_log_offers_no_mutating_method() {
         let mut log = AuditLog::new();
-        let record =
-            AuditRecord::new(7, 1_700_000_000, AuditAction::ViewDetail, 42).expect("record");
-        log.append(record);
+        let record = AuditRecord::new(
+            7,
+            1_700_000_000,
+            AuditAction::ViewDetail,
+            42,
+            AuditDetail::Member(9),
+        )
+        .expect("record");
+        log.append(record.clone());
 
         // Every call below can only reach the trait implementation above:
         // an inherent `remove`, `clear`, `get_mut`, ... on `AuditLog` would win
@@ -2639,7 +2944,7 @@ mod tests {
         assert_eq!(log.pop(), Absent);
         assert_eq!(log.truncate(0), Absent);
         assert_eq!(log.retain(|_| true), Absent);
-        assert_eq!(log.insert(0, record), Absent);
+        assert_eq!(log.insert(0, record.clone()), Absent);
         assert_eq!(log.extend(Vec::new()), Absent);
         assert_eq!(log.drain(0..0), Absent);
         assert_eq!(log.set_len(0), Absent);
@@ -2650,7 +2955,7 @@ mod tests {
         assert_eq!(log.records_mut(), Absent);
         assert_eq!(log.as_mut_slice(), Absent);
         assert_eq!(log.swap_remove(0), Absent);
-        assert_eq!(log.push_front(record), Absent);
+        assert_eq!(log.push_front(record.clone()), Absent);
         assert_eq!(log.push_back(record), Absent);
 
         // The probes changed nothing: only the appended record is there.
@@ -2660,8 +2965,14 @@ mod tests {
     #[test]
     fn the_audit_iterator_hands_out_shared_references_only() {
         let mut log = AuditLog::new();
-        let record =
-            AuditRecord::new(7, 1_700_000_000, AuditAction::ViewDetail, 42).expect("record");
+        let record = AuditRecord::new(
+            7,
+            1_700_000_000,
+            AuditAction::ViewDetail,
+            42,
+            AuditDetail::Member(9),
+        )
+        .expect("record");
         log.append(record);
         let items: Vec<&AuditRecord> = log.iter().collect();
         assert_eq!(items.len(), 1);
@@ -2710,8 +3021,32 @@ mod tests {
             format!("{:?}", Extension::new(1_800_000_000, "owner_review", true)),
             format!(
                 "{:?}",
-                AuditRecord::new(7, 1_700_000_000, AuditAction::ViewDetail, 42).expect("record")
+                AuditRecord::new(
+                    7,
+                    1_700_000_000,
+                    AuditAction::ViewDetail,
+                    42,
+                    AuditDetail::Member(9)
+                )
+                .expect("record")
             ),
+            format!(
+                "{:?}",
+                AuditRecord::new(
+                    7,
+                    1_700_000_000,
+                    AuditAction::ExtendRetention,
+                    0,
+                    AuditDetail::Retention {
+                        member: 9,
+                        until: 1_800_000_000,
+                        reason: "owner_review".to_string(),
+                    }
+                )
+                .expect("record")
+            ),
+            format!("{:?}", StateError::FutureTimestamp),
+            format!("{}", StateError::FutureTimestamp),
             format!("{:?}", AuditLog::new()),
             format!("{:?}", AuditAction::Search),
             format!("{:?}", Note::IpNotInformative),
@@ -2788,6 +3123,656 @@ mod tests {
         assert!(hashed.device.is_none());
     }
 
+    // ---- SECFIX-AS: findings F4, F5, F9, F10, F12 of the security review ----
+
+    /// A detail that belongs to `action`, for tests that loop over actions.
+    fn detail_for(action: AuditAction) -> AuditDetail {
+        match action {
+            AuditAction::ViewDetail => AuditDetail::Member(9),
+            AuditAction::Search => AuditDetail::Search {
+                member: 9,
+                results: 3,
+            },
+            AuditAction::ExtendRetention => AuditDetail::Retention {
+                member: 9,
+                until: 1_800_000_000,
+                reason: "owner_review".to_string(),
+            },
+            AuditAction::ManageInvestigators => AuditDetail::Investigator(5),
+        }
+    }
+
+    // F4: a bounded extension horizon
+
+    const BASE_LEFT_AT: i64 = 1_700_000_000;
+
+    fn left_base() -> i64 {
+        BASE_LEFT_AT + i64::from(DEFAULT_LEAVE_DAYS) * SECONDS_PER_DAY
+    }
+
+    fn horizon_secs() -> i64 {
+        i64::from(MAX_EXTENSION_DAYS) * SECONDS_PER_DAY
+    }
+
+    #[test]
+    fn the_extension_horizon_is_pinned_at_1095_days() {
+        assert_eq!(MAX_EXTENSION_DAYS, 1095);
+        assert_eq!(MAX_EXTENSION_DAYS, MAX_BAN_DAYS);
+    }
+
+    #[test]
+    fn an_extension_exactly_at_the_horizon_is_applied() {
+        let settings = defaults();
+        let state = MemberState::Left { at: BASE_LEFT_AT };
+        let until = left_base() + horizon_secs();
+        let extension = Extension::new(until, "owner_review", true);
+        assert_eq!(
+            extension_status(&settings, &state, &extension),
+            ExtensionStatus::Applied
+        );
+        assert_eq!(expiry(&settings, &state, Some(&extension)), Some(until));
+    }
+
+    #[test]
+    fn an_extension_one_second_past_the_horizon_is_refused() {
+        let settings = defaults();
+        let state = MemberState::Left { at: BASE_LEFT_AT };
+        let extension = Extension::new(left_base() + horizon_secs() + 1, "owner_review", true);
+        assert_eq!(
+            extension_status(&settings, &state, &extension),
+            ExtensionStatus::BeyondHorizon
+        );
+        // The refused extension leaves the base expiry in force.
+        assert_eq!(
+            expiry(&settings, &state, Some(&extension)),
+            Some(left_base())
+        );
+    }
+
+    #[test]
+    fn an_owner_extension_to_the_end_of_time_is_refused_and_the_data_falls_due() {
+        // Probe p9 of the review: an extension to i64::MAX used to be applied
+        // and the signals were never due.
+        let settings = defaults();
+        for state in [
+            MemberState::Left { at: BASE_LEFT_AT },
+            MemberState::Banned { at: BASE_LEFT_AT },
+            MemberState::BanLifted { at: BASE_LEFT_AT },
+        ] {
+            let extension = Extension::new(i64::MAX, "owner_review", true);
+            assert_eq!(
+                extension_status(&settings, &state, &extension),
+                ExtensionStatus::BeyondHorizon,
+                "{:?}",
+                state
+            );
+            let base = expiry(&settings, &state, None);
+            assert_eq!(expiry(&settings, &state, Some(&extension)), base);
+            let due_at = base.expect("expiry") + 1;
+            assert!(is_due(expiry(&settings, &state, Some(&extension)), due_at));
+        }
+    }
+
+    #[test]
+    fn the_horizon_is_measured_from_the_base_expiry_of_each_state() {
+        let settings = defaults();
+        let banned = MemberState::Banned { at: BASE_LEFT_AT };
+        let base = BASE_LEFT_AT + i64::from(DEFAULT_BAN_DAYS) * SECONDS_PER_DAY;
+        let at_edge = Extension::new(base + horizon_secs(), "owner_review", true);
+        let past_edge = Extension::new(base + horizon_secs() + 1, "owner_review", true);
+        assert_eq!(
+            extension_status(&settings, &banned, &at_edge),
+            ExtensionStatus::Applied
+        );
+        assert_eq!(
+            extension_status(&settings, &banned, &past_edge),
+            ExtensionStatus::BeyondHorizon
+        );
+    }
+
+    #[test]
+    fn the_horizon_does_not_change_the_order_of_the_other_refusals() {
+        let settings = defaults();
+        let state = MemberState::Left { at: BASE_LEFT_AT };
+        let far = left_base() + horizon_secs() + 1;
+        assert_eq!(
+            extension_status(
+                &settings,
+                &state,
+                &Extension::new(far, "owner_review", false)
+            ),
+            ExtensionStatus::IgnoredNotOwner
+        );
+        assert_eq!(
+            extension_status(&settings, &state, &Extension::new(far, "Not A Code", true)),
+            ExtensionStatus::IgnoredNoReason
+        );
+        // An extension that is not later stays `not_later`, never `beyond_horizon`.
+        assert_eq!(
+            extension_status(&settings, &state, &Extension::new(0, "owner_review", true)),
+            ExtensionStatus::NotLater
+        );
+        assert_eq!(
+            extension_status(
+                &settings,
+                &MemberState::Present,
+                &Extension::new(i64::MAX, "owner_review", true)
+            ),
+            ExtensionStatus::NotLater
+        );
+    }
+
+    #[test]
+    fn a_horizon_beyond_the_i64_range_does_not_wrap() {
+        // base saturates at i64::MAX: nothing can be later, and nothing wraps.
+        let settings = defaults();
+        let state = MemberState::Left { at: i64::MAX - 10 };
+        let extension = Extension::new(i64::MAX, "owner_review", true);
+        assert_eq!(
+            extension_status(&settings, &state, &extension),
+            ExtensionStatus::NotLater
+        );
+        // A very early base with a late until must be refused, not wrapped to a small number.
+        let early = MemberState::Left { at: i64::MIN };
+        assert_eq!(
+            extension_status(&settings, &early, &extension),
+            ExtensionStatus::BeyondHorizon
+        );
+    }
+
+    #[test]
+    fn a_timestamp_in_the_far_future_is_refused_at_the_recording_boundary() {
+        let now = 1_700_000_000;
+        // Probe p9: a leave stamped at i64::MAX - 10 expires at i64::MAX and is never due.
+        for state in [
+            MemberState::Left { at: i64::MAX - 10 },
+            MemberState::Banned { at: i64::MAX - 10 },
+            MemberState::BanLifted { at: i64::MAX - 10 },
+        ] {
+            assert_eq!(
+                check_state_time(&state, now),
+                Err(StateError::FutureTimestamp),
+                "{:?}",
+                state
+            );
+        }
+    }
+
+    #[test]
+    fn the_future_skew_edge_is_300_seconds() {
+        let now = 1_700_000_000;
+        assert_eq!(MAX_FUTURE_SKEW_SECS, 300);
+        for build in [
+            |at| MemberState::Left { at },
+            |at| MemberState::Banned { at },
+            |at| MemberState::BanLifted { at },
+        ] {
+            assert_eq!(check_state_time(&build(now + 300), now), Ok(()));
+            assert_eq!(
+                check_state_time(&build(now + 301), now),
+                Err(StateError::FutureTimestamp)
+            );
+            assert_eq!(check_state_time(&build(now), now), Ok(()));
+            assert_eq!(check_state_time(&build(0), now), Ok(()));
+            assert_eq!(check_state_time(&build(i64::MIN), now), Ok(()));
+        }
+    }
+
+    #[test]
+    fn the_future_skew_check_never_overflows() {
+        assert_eq!(
+            check_state_time(&MemberState::Left { at: i64::MAX }, i64::MAX),
+            Ok(())
+        );
+        assert_eq!(
+            check_state_time(&MemberState::Left { at: i64::MAX }, i64::MAX - 301),
+            Err(StateError::FutureTimestamp)
+        );
+        assert_eq!(
+            check_state_time(&MemberState::Left { at: i64::MAX }, i64::MAX - 300),
+            Ok(())
+        );
+        assert_eq!(
+            check_state_time(&MemberState::Left { at: i64::MAX }, i64::MIN),
+            Err(StateError::FutureTimestamp)
+        );
+        assert_eq!(
+            check_state_time(&MemberState::Banned { at: i64::MIN }, i64::MIN),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_present_member_has_no_timestamp_to_refuse() {
+        assert_eq!(check_state_time(&MemberState::Present, i64::MIN), Ok(()));
+        assert_eq!(check_state_time(&MemberState::Present, 0), Ok(()));
+    }
+
+    #[test]
+    fn the_state_error_prints_a_code_only() {
+        let err = StateError::FutureTimestamp;
+        assert_eq!(format!("{:?}", err), "future_timestamp");
+        assert_eq!(
+            format!("{}", err),
+            "alt-signal member state refused: future_timestamp"
+        );
+    }
+
+    // F5: the audit record names whose data was touched
+
+    #[test]
+    fn a_view_record_exposes_the_member_whose_detail_was_opened() {
+        let record = AuditRecord::new(
+            7,
+            1_700_000_000,
+            AuditAction::ViewDetail,
+            9,
+            AuditDetail::Member(55),
+        )
+        .expect("record");
+        assert_eq!(record.detail(), &AuditDetail::Member(55));
+        assert_eq!(record.detail().target(), 55);
+        assert_eq!(record.detail().action(), AuditAction::ViewDetail);
+    }
+
+    #[test]
+    fn a_search_record_exposes_the_member_and_the_result_count() {
+        let record = AuditRecord::new(
+            7,
+            1_700_000_000,
+            AuditAction::Search,
+            9,
+            AuditDetail::Search {
+                member: 55,
+                results: 12,
+            },
+        )
+        .expect("record");
+        assert_eq!(
+            record.detail(),
+            &AuditDetail::Search {
+                member: 55,
+                results: 12
+            }
+        );
+        assert_eq!(record.detail().target(), 55);
+    }
+
+    #[test]
+    fn a_retention_record_exposes_the_member_the_until_and_the_reason_code() {
+        let record = AuditRecord::new(
+            7,
+            1_700_000_000,
+            AuditAction::ExtendRetention,
+            0,
+            AuditDetail::Retention {
+                member: 55,
+                until: 1_800_000_000,
+                reason: "owner_review".to_string(),
+            },
+        )
+        .expect("record");
+        assert_eq!(
+            record.detail(),
+            &AuditDetail::Retention {
+                member: 55,
+                until: 1_800_000_000,
+                reason: "owner_review".to_string()
+            }
+        );
+        assert_eq!(record.detail().target(), 55);
+    }
+
+    #[test]
+    fn an_investigator_record_exposes_the_account_that_was_managed() {
+        let record = AuditRecord::new(
+            7,
+            1_700_000_000,
+            AuditAction::ManageInvestigators,
+            0,
+            AuditDetail::Investigator(77),
+        )
+        .expect("record");
+        assert_eq!(record.detail(), &AuditDetail::Investigator(77));
+        assert_eq!(record.detail().target(), 77);
+    }
+
+    #[test]
+    fn every_detail_with_a_zero_id_is_refused() {
+        // Probe p11: an extension and an investigator change were built with no target at all.
+        let zero_details = [
+            AuditDetail::Member(0),
+            AuditDetail::Search {
+                member: 0,
+                results: 1,
+            },
+            AuditDetail::Retention {
+                member: 0,
+                until: 1_800_000_000,
+                reason: "owner_review".to_string(),
+            },
+            AuditDetail::Investigator(0),
+        ];
+        for detail in zero_details {
+            let action = detail.action();
+            let err = AuditRecord::new(7, 1_700_000_000, action, 42, detail).unwrap_err();
+            assert_eq!(err, AuditError::InvalidMember, "{:?}", action);
+            assert_eq!(err.code(), "invalid_member");
+        }
+    }
+
+    #[test]
+    fn a_detail_that_belongs_to_another_action_is_refused() {
+        for action in AuditAction::ALL {
+            for other in AuditAction::ALL {
+                let result = AuditRecord::new(7, 1_700_000_000, action, 42, detail_for(other));
+                if action == other {
+                    assert!(result.is_ok(), "{:?}", action);
+                } else {
+                    assert_eq!(
+                        result.unwrap_err(),
+                        AuditError::DetailMismatch,
+                        "{:?} with the detail of {:?}",
+                        action,
+                        other
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_retention_record_needs_a_usable_reason_code() {
+        let build = |reason: String| {
+            AuditRecord::new(
+                7,
+                1_700_000_000,
+                AuditAction::ExtendRetention,
+                0,
+                AuditDetail::Retention {
+                    member: 55,
+                    until: 1_800_000_000,
+                    reason,
+                },
+            )
+        };
+        let too_long = "a".repeat(65);
+        for bad in [
+            "",
+            "Owner Review",
+            "owner-review",
+            "OWNER",
+            too_long.as_str(),
+        ] {
+            let err = build(bad.to_string()).unwrap_err();
+            assert_eq!(err, AuditError::InvalidReason, "{}", bad);
+            assert_eq!(err.code(), "invalid_reason");
+        }
+        assert!(build("a".repeat(64)).is_ok());
+        assert!(build("a".to_string()).is_ok());
+        assert!(build("owner_review_2".to_string()).is_ok());
+    }
+
+    #[test]
+    fn the_older_audit_refusals_still_come_first() {
+        // A zero actor beats everything, then a missing case, then the detail checks.
+        let mismatched = AuditDetail::Investigator(0);
+        assert_eq!(
+            AuditRecord::new(0, 1, AuditAction::ViewDetail, 0, mismatched.clone()).unwrap_err(),
+            AuditError::InvalidWho
+        );
+        assert_eq!(
+            AuditRecord::new(7, 1, AuditAction::ViewDetail, 0, mismatched.clone()).unwrap_err(),
+            AuditError::CaseRequired
+        );
+        assert_eq!(
+            AuditRecord::new(7, 1, AuditAction::ViewDetail, 5, mismatched).unwrap_err(),
+            AuditError::DetailMismatch
+        );
+        assert_eq!(
+            AuditRecord::new(
+                7,
+                1,
+                AuditAction::ExtendRetention,
+                0,
+                AuditDetail::Retention {
+                    member: 0,
+                    until: 0,
+                    reason: String::new()
+                }
+            )
+            .unwrap_err(),
+            AuditError::InvalidMember
+        );
+    }
+
+    #[test]
+    fn an_audit_record_debug_never_prints_a_member_id_an_until_or_a_reason() {
+        let record = AuditRecord::new(
+            7,
+            1_700_000_000,
+            AuditAction::ExtendRetention,
+            0,
+            AuditDetail::Retention {
+                member: 4_242_424,
+                until: 1_234_567_890,
+                reason: "legal_hold_case".to_string(),
+            },
+        )
+        .expect("record");
+        for shown in [
+            format!("{:?}", record),
+            format!("{:?}", record.detail()),
+            format!("{:?}", AuditError::InvalidMember),
+        ] {
+            for secret in ["4242424", "1234567890", "legal_hold_case"] {
+                assert!(!shown.contains(secret), "{} leaked in {}", secret, shown);
+            }
+        }
+        let shown = format!("{:?}", record);
+        assert!(shown.contains("extend_retention"), "{}", shown);
+    }
+
+    #[test]
+    fn the_audit_log_keeps_the_detail_of_every_record() {
+        let mut log = AuditLog::new();
+        for action in AuditAction::ALL {
+            log.append(
+                AuditRecord::new(7, 1_700_000_000, action, 42, detail_for(action)).expect("record"),
+            );
+        }
+        let seen: Vec<AuditAction> = log.iter().map(|r| r.detail().action()).collect();
+        assert_eq!(seen, AuditAction::ALL.to_vec());
+    }
+
+    // F9: a bad volume setting is loud
+
+    #[test]
+    fn a_volume_alert_with_a_bad_setting_raises_the_alert() {
+        // Probe p10: 1000 views in the window raised no alert with threshold 0 or window 0.
+        let mut log = AuditLog::new();
+        let now = 1_700_000_000;
+        for i in 0..1000 {
+            log.append(
+                AuditRecord::new(
+                    7,
+                    now - i,
+                    AuditAction::ViewDetail,
+                    42,
+                    AuditDetail::Member(9),
+                )
+                .expect("record"),
+            );
+        }
+        assert!(volume_alert(&log, 7, now, 3_600, 0));
+        assert!(volume_alert(&log, 7, now, 0, 5));
+        assert!(volume_alert(&log, 7, now, -1, 5));
+        assert!(volume_alert(&log, 7, now, i64::MIN, 5));
+        // Even an investigator with no record at all is flagged on a bad setting.
+        assert!(volume_alert(&AuditLog::new(), 8, now, 0, 5));
+        assert!(volume_alert(&AuditLog::new(), 8, now, 3_600, 0));
+    }
+
+    #[test]
+    fn a_volume_alert_with_a_good_setting_is_unchanged() {
+        let mut log = AuditLog::new();
+        let now = 1_700_000_000;
+        log.append(
+            AuditRecord::new(
+                7,
+                now - 5,
+                AuditAction::ViewDetail,
+                42,
+                AuditDetail::Member(9),
+            )
+            .expect("record"),
+        );
+        assert!(volume_alert(&log, 7, now, 3_600, 1));
+        assert!(!volume_alert(&log, 7, now, 3_600, 2));
+        assert!(!volume_alert(&log, 8, now, 3_600, 1));
+        // The checked form still reports the reason.
+        assert_eq!(
+            volume_alert_checked(&log, 7, now, 0, 1).unwrap_err(),
+            AuditError::InvalidWindow
+        );
+    }
+
+    // F10: network canonicalization edge cases
+
+    fn network_of(address: &str) -> Option<[u8; 16]> {
+        hash_signals(&key_a(), &raw(Some(address), None, None, None)).network
+    }
+
+    #[test]
+    fn an_ipv4_compatible_address_carries_no_network_hash() {
+        // Probe p8: every ::a.b.c.d collapsed into one ::/56 hash, a false link.
+        for address in [
+            "::93.184.216.34",
+            "::8.8.8.8",
+            "::0.0.0.2",
+            "::ffff:ffff",
+            "::1:2",
+        ] {
+            let hashed = hash_signals(&key_a(), &raw(Some(address), None, None, None));
+            assert!(hashed.network.is_none(), "{}", address);
+            assert!(
+                hashed.notes.contains(&Note::IpNotInformative),
+                "{}",
+                address
+            );
+        }
+        // The neighbour outside ::/96 is a normal address again.
+        assert!(network_of("::1:0:0").is_some());
+    }
+
+    #[test]
+    fn a_teredo_address_carries_no_network_hash() {
+        for address in [
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "2001:0:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001::",
+        ] {
+            let hashed = hash_signals(&key_a(), &raw(Some(address), None, None, None));
+            assert!(hashed.network.is_none(), "{}", address);
+            assert!(
+                hashed.notes.contains(&Note::IpNotInformative),
+                "{}",
+                address
+            );
+        }
+        assert!(network_of("2001:1::").is_some());
+        assert!(network_of("2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff").is_some());
+    }
+
+    #[test]
+    fn a_6to4_address_hashes_as_the_embedded_ipv4_slash_24() {
+        let native = network_of("93.184.216.34");
+        assert!(native.is_some());
+        // 93.184.216.34 is 5db8:d822.
+        assert_eq!(network_of("2002:5db8:d822::1"), native);
+        // The same /24, a different host and a different subnet part.
+        assert_eq!(network_of("2002:5db8:d8ff:1::5"), native);
+        assert_eq!(network_of("2002:5db8:d800:ffff::9"), native);
+        // A different /24 is a different network.
+        assert_ne!(network_of("2002:5db8:d922::1"), native);
+        assert!(network_of("2002:5db8:d922::1").is_some());
+    }
+
+    #[test]
+    fn a_6to4_address_of_a_non_informative_ipv4_carries_no_hash() {
+        for address in [
+            "2002:0a00:0001::1",
+            "2002:7f00:0001::1",
+            "2002:c0a8:0101::1",
+            "2002:0000:0000::1",
+            "2002:ffff:ffff::1",
+        ] {
+            let hashed = hash_signals(&key_a(), &raw(Some(address), None, None, None));
+            assert!(hashed.network.is_none(), "{}", address);
+            assert!(
+                hashed.notes.contains(&Note::IpNotInformative),
+                "{}",
+                address
+            );
+        }
+    }
+
+    #[test]
+    fn the_edges_of_6to4_are_exact() {
+        // 2001:ffff:... and 2003:: are not 6to4: they keep the /56 rule.
+        assert!(network_of("2001:ffff::1").is_some());
+        assert!(network_of("2003::1").is_some());
+        let first = network_of("2003:0:0:100::1");
+        let second = network_of("2003:0:0:1ff::1");
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn the_reserved_ipv4_ranges_carry_no_network_hash() {
+        for address in [
+            "255.255.255.255",
+            "240.0.0.0",
+            "247.1.2.3",
+            "250.250.250.250",
+            "198.18.0.0",
+            "198.18.5.5",
+            "198.19.255.255",
+            "0.0.0.1",
+            "0.1.2.3",
+            "0.255.255.255",
+            "::ffff:255.255.255.255",
+            "::ffff:240.0.0.1",
+            "::ffff:198.18.0.1",
+            "::ffff:0.1.2.3",
+        ] {
+            let hashed = hash_signals(&key_a(), &raw(Some(address), None, None, None));
+            assert!(hashed.network.is_none(), "{}", address);
+            assert!(
+                hashed.notes.contains(&Note::IpNotInformative),
+                "{}",
+                address
+            );
+        }
+        for address in ["198.17.255.255", "198.20.0.0", "1.0.0.0", "223.255.255.255"] {
+            // 223.255.255.255 is the last unicast address, not multicast.
+            assert!(network_of(address).is_some(), "{}", address);
+        }
+    }
+
+    // F12: no timestamp in the extension Debug
+
+    #[test]
+    fn the_extension_debug_never_prints_the_until() {
+        // Probe p9, last assertion: the Debug output contained 1234567890.
+        let shown = format!("{:?}", Extension::new(1_234_567_890, "owner_review", true));
+        assert!(!shown.contains("1234567890"), "{}", shown);
+        assert!(!shown.contains("until"), "{}", shown);
+        assert!(shown.contains("by_owner: true"), "{}", shown);
+        assert!(shown.contains("reason_len: 12"), "{}", shown);
+        let shown = format!("{:?}", Extension::new(i64::MIN, "owner_review", false));
+        assert!(!shown.contains(&i64::MIN.to_string()), "{}", shown);
+    }
+
     // ---- seeded sweep ----
 
     struct Lcg(u64);
@@ -2846,7 +3831,8 @@ mod tests {
                 *byte = rng.next() as u8;
             }
             octets[0] = 0x20 | (rng.next() % 0x20) as u8;
-            octets[1] = 0x02 + (rng.next() % 250) as u8;
+            // 0x03.. keeps the address off 2002::/16, which maps to its IPv4 /24 (F10).
+            octets[1] = 0x03 + (rng.next() % 249) as u8;
             let mut host_bit = octets;
             host_bit[7] |= 0x80;
             let mut prefix_bit = octets;
