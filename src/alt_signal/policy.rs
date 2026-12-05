@@ -403,7 +403,8 @@ impl fmt::Debug for Hashed {
 /// The canonical network text of an address, or `None` when it carries no signal.
 ///
 /// An IPv4 address is masked to its /24 and an IPv6 address to its /56. An
-/// IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is treated as IPv4.
+/// IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is treated as IPv4, and so is a
+/// 6to4 address (`2002:aabb:ccdd::/48`) by its embedded IPv4 address.
 fn canonical_network(ip: Option<IpAddr>) -> Option<String> {
     let ip = ip?;
     match ip {
@@ -419,10 +420,15 @@ fn canonical_network(ip: Option<IpAddr>) -> Option<String> {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return canonical_network(Some(IpAddr::V4(v4)));
             }
+            let o = v6.octets();
+            if o[0] == 0x20 && o[1] == 0x02 {
+                let embedded = Ipv4Addr::new(o[2], o[3], o[4], o[5]);
+                return canonical_network(Some(IpAddr::V4(embedded)));
+            }
             if !informative_v6(v6) {
                 return None;
             }
-            let mut o = v6.octets();
+            let mut o = o;
             for b in o[7..16].iter_mut() {
                 *b = 0;
             }
@@ -435,6 +441,14 @@ fn canonical_network(ip: Option<IpAddr>) -> Option<String> {
 fn informative_v4(v4: Ipv4Addr) -> bool {
     let o = v4.octets();
     if v4.is_unspecified() || v4.is_loopback() || v4.is_link_local() {
+        return false;
+    }
+    // 0.0.0.0/8 ("this network") and 240.0.0.0/4 (reserved, incl. broadcast).
+    if o[0] == 0 || o[0] >= 240 {
+        return false;
+    }
+    // 198.18.0.0/15 (benchmarking).
+    if o[0] == 198 && (o[1] & 0xfe) == 18 {
         return false;
     }
     if v4.is_private() {
@@ -462,6 +476,14 @@ fn informative_v4(v4: Ipv4Addr) -> bool {
 fn informative_v6(v6: Ipv6Addr) -> bool {
     let o = v6.octets();
     if v6.is_unspecified() || v6.is_loopback() {
+        return false;
+    }
+    // ::/96 (IPv4-compatible): every such address would share one /56.
+    if o[..12].iter().all(|b| *b == 0) {
+        return false;
+    }
+    // 2001::/32 (Teredo): the first 56 bits hold the Teredo server's IPv4 address, shared by all its clients.
+    if o[0] == 0x20 && o[1] == 0x01 && o[2] == 0 && o[3] == 0 {
         return false;
     }
     if o[0] == 0xfe && (o[1] & 0xc0) == 0x80 {
@@ -770,19 +792,23 @@ impl Extension {
 
     /// Whether the reason is a usable code: 1..=64 characters of `[a-z0-9_]`.
     pub fn reason_is_valid(&self) -> bool {
-        let len = self.reason.chars().count();
-        (1..=MAX_REASON_CHARS).contains(&len)
-            && self
-                .reason
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        reason_code_is_valid(&self.reason)
     }
+}
+
+/// Whether a reason is a usable code: 1..=64 characters of `[a-z0-9_]`.
+fn reason_code_is_valid(reason: &str) -> bool {
+    let len = reason.chars().count();
+    (1..=MAX_REASON_CHARS).contains(&len)
+        && reason
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 impl fmt::Debug for Extension {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The `until` timestamp is a member's case-hold window: never printed.
         f.debug_struct("Extension")
-            .field("until", &self.until)
             .field("by_owner", &self.by_owner)
             .field("reason_len", &self.reason.chars().count())
             .finish()
@@ -828,7 +854,8 @@ impl fmt::Debug for ExtensionStatus {
 /// A present member has no expiry. A member who left expires after the leave
 /// days, a banned member after the ban days and a lifted ban after the leave
 /// days from the lift. An extension applies only when the owner approved it,
-/// its reason is a usable code and it moves the expiry later.
+/// its reason is a usable code, it moves the expiry later and it stays within
+/// the extension horizon.
 pub fn expiry(
     settings: &RetentionSettings,
     state: &MemberState,
@@ -857,6 +884,10 @@ fn base_expiry(settings: &RetentionSettings, state: &MemberState) -> Option<i64>
 }
 
 /// Whether an extension moves the expiry of a member later.
+///
+/// An extension may run at most [`MAX_EXTENSION_DAYS`] past the base expiry:
+/// a later `until` is [`ExtensionStatus::BeyondHorizon`] and the base expiry
+/// stays in force.
 pub fn extension_status(
     settings: &RetentionSettings,
     state: &MemberState,
@@ -869,7 +900,15 @@ pub fn extension_status(
         return ExtensionStatus::IgnoredNoReason;
     }
     match base_expiry(settings, state) {
-        Some(base) if extension.until() > base => ExtensionStatus::Applied,
+        Some(base) if extension.until() > base => {
+            let horizon =
+                base.saturating_add(i64::from(MAX_EXTENSION_DAYS).saturating_mul(SECONDS_PER_DAY));
+            if extension.until() > horizon {
+                ExtensionStatus::BeyondHorizon
+            } else {
+                ExtensionStatus::Applied
+            }
+        }
         _ => ExtensionStatus::NotLater,
     }
 }
@@ -905,9 +944,24 @@ impl fmt::Display for StateError {
 impl std::error::Error for StateError {}
 
 /// Checks a membership timestamp at the state-recording boundary.
+///
+/// A timestamp more than [`MAX_FUTURE_SKEW_SECS`] after `now` is refused:
+/// the expiry of a far-future leave or ban saturates at `i64::MAX` and the
+/// signals would never be due. A past timestamp is fine (it is due sooner).
+/// The comparison is in i128, so no `now` can overflow it. A present member
+/// has no timestamp.
 pub fn check_state_time(state: &MemberState, now: i64) -> Result<(), StateError> {
-    let _ = (state, now);
-    Ok(())
+    let at = match state {
+        MemberState::Present => return Ok(()),
+        MemberState::Left { at } | MemberState::Banned { at } | MemberState::BanLifted { at } => {
+            *at
+        }
+    };
+    if i128::from(at) > i128::from(now) + i128::from(MAX_FUTURE_SKEW_SECS) {
+        Err(StateError::FutureTimestamp)
+    } else {
+        Ok(())
+    }
 }
 
 /// Whether signals are due for deletion.
@@ -1088,7 +1142,9 @@ impl AuditRecord {
     /// Builds a record.
     ///
     /// The acting account id must not be zero, and a view or a search must
-    /// carry a non-zero case id.
+    /// carry a non-zero case id. The detail must belong to the action, name a
+    /// non-zero member or account and, for a retention extension, carry a
+    /// usable reason code (checked in this order after the two rules above).
     pub fn new(
         who: u64,
         at: i64,
@@ -1101,6 +1157,17 @@ impl AuditRecord {
         }
         if action.requires_case() && case_id == 0 {
             return Err(AuditError::CaseRequired);
+        }
+        if detail.action() != action {
+            return Err(AuditError::DetailMismatch);
+        }
+        if detail.target() == 0 {
+            return Err(AuditError::InvalidMember);
+        }
+        if let AuditDetail::Retention { reason, .. } = &detail {
+            if !reason_code_is_valid(reason) {
+                return Err(AuditError::InvalidReason);
+            }
         }
         Ok(AuditRecord {
             who,
@@ -1196,8 +1263,12 @@ impl fmt::Debug for AuditLog {
 /// True when the investigator holds at least `threshold` records in the window
 /// `now - window_secs < at <= now`. A record exactly at the window edge does
 /// not count.
+///
+/// Fails loud: a zero threshold or a window of zero or less raises the alert
+/// (`true`) instead of silencing it, so a misconfiguration is seen at once.
+/// [`volume_alert_checked`] reports the reason.
 pub fn volume_alert(log: &AuditLog, who: u64, now: i64, window_secs: i64, threshold: u32) -> bool {
-    volume_alert_checked(log, who, now, window_secs, threshold).unwrap_or(false)
+    volume_alert_checked(log, who, now, window_secs, threshold).unwrap_or(true)
 }
 
 /// The checked form of [`volume_alert`].
