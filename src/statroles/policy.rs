@@ -1203,9 +1203,9 @@ mod tests {
         let err = refused(&[("STATROLE_RULES", &entries(11))]);
         assert_eq!(err.code(), "too_many");
         // The count is checked before the content.
-        let junk = vec!["junk"; 11].join("|");
+        let junk = ["junk"; 11].join("|");
         assert_eq!(refused(&[("STATROLE_RULES", &junk)]).code(), "too_many");
-        let junk = vec!["junk"; 10].join("|");
+        let junk = ["junk"; 10].join("|");
         assert_eq!(refused(&[("STATROLE_RULES", &junk)]).code(), "malformed");
     }
 
@@ -1783,7 +1783,7 @@ mod tests {
             SkipReason::Protected,
             SkipReason::SafewordRestricted,
         ];
-        for first in 0..7 {
+        for (first, expected) in order.into_iter().enumerate() {
             for second in first + 1..7 {
                 for (a, b) in [(first, second), (second, first)] {
                     let mut r = role(10);
@@ -1796,7 +1796,7 @@ mod tests {
                     let p = one(m, r);
                     assert_eq!(
                         p.skipped,
-                        vec![skip(1, Some(10), order[first])],
+                        vec![skip(1, Some(10), expected)],
                         "{first} {second}"
                     );
                 }
