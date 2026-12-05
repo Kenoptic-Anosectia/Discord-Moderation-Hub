@@ -289,13 +289,13 @@ mod migration_inventory_tests {
                         + top_level(body, &["}"]).expect("unclosed storage test module");
                 }
                 ["fn", name, ..] => function = Some(*name),
-                ["self", "::", "migrate", "(", ..] if is_storage_file && index >= fixture_end => {
-                    panic!("{QUALIFY} (token {index})");
-                }
-                ["migrate", "(", ..]
+                // In storage.rs require the same spelling as at external call sites.
+                // Check the final identifier so local paths and imports cannot bypass it.
+                ["migrate", ..]
                     if is_storage_file
                         && index >= fixture_end
-                        && !matches!(tokens[..index].last(), Some(&("::" | "fn" | "."))) =>
+                        && !tokens[..index].ends_with(&["fn"])
+                        && !tokens[..index].ends_with(&["storage", "::"]) =>
                 {
                     panic!("{QUALIFY} (token {index})");
                 }
