@@ -739,6 +739,25 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // 3a. A delete shape that claims more than one message is a contradiction.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_delete_shape_with_a_count_above_one_is_a_contradiction() {
+        // A single-delete shape that claims several deleted messages cannot agree
+        // with a message_delete proof: the two facts contradict each other, so the
+        // mapper refuses to name a kind rather than inventing one.
+        let facts = EventFacts {
+            message_count: Some(5),
+            ..proven(EventKind::MessageDeleted)
+        };
+        let outcome = super::map(&facts);
+        assert_eq!(outcome.skip_code(), Some(SkipCode::ConflictingEvidence));
+        assert_eq!(outcome.event(), None);
+        assert!(outcome.context().is_none());
+    }
+
+    // -----------------------------------------------------------------------
     // 3b. A proof that does not match the shape is a contradiction.
     // -----------------------------------------------------------------------
 
