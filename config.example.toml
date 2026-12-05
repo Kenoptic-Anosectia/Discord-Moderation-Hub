@@ -434,3 +434,31 @@
 # VERIFY_COOLDOWN_SECS = "120"
 # Minimum linked signals for an alert (1–3); default 2.
 # VERIFY_ALERT_MIN_LINKED_SIGNALS = "2"
+
+# Extended log events (policy only; nothing reads these yet)
+# Extended log events mode: off (default), shadow, live; unknown is off.
+# LOGEXT_MODE = "off"
+# Comma-separated event kind codes to log (thread_create, thread_update, thread_delete, stage_start, stage_end, sticker_change, scheduled_event_create, scheduled_event_update, scheduled_event_delete, soundboard_change, webhook_update); default empty.
+# LOGEXT_ENABLED_KINDS = ""
+
+# Warn escalation advisor (recommends only; never kicks or bans)
+# Advisor mode: off (default), shadow, live; unknown is off.
+# MODESC_MODE = "off"
+# Ladder of ENTRY|ENTRY (up to 6), each WARN_COUNT:WINDOW_DAYS=STEP; STEP is note, timeout:SECS, kick_review or ban_review; counts strictly increasing; default empty.
+# MODESC_LADDER = ""
+
+# Activity roles (statroles)
+# Statroles mode: off (default), shadow, live; unknown is off.
+# STATROLE_MODE = "off"
+# Pipe-separated rules (up to 10), each ROLE_ID=KIND:THRESHOLD:WINDOW_DAYS; KIND is messages, voice_minutes or inactive; default empty.
+# STATROLE_RULES = ""
+# Most role changes planned in one run (1-100); default 20.
+# STATROLE_MAX_CHANGES_PER_RUN = "20"
+
+# Voice room sorting
+# Sorting mode: off (default), shadow, live; unknown is off.
+# VC_SORT_MODE = "off"
+# State codes in priority order, comma separated; default looking,ask_to_join,open,do_not_disturb.
+# VC_SORT_ORDER = "looking,ask_to_join,open,do_not_disturb"
+# Most position moves planned in one run (1-20); default 5.
+# VC_SORT_MAX_MOVES_PER_RUN = "5"
