@@ -29,7 +29,7 @@ baseline exception: it runs with the bot and has no off switch. **BUILT, NOT WIR
 tests exist but startup, commands and the event router do not call it. **NOT BUILT**: no
 implementation on this base.
 
-**Single-writer rule.** Disable the OLD bot's feature first, then enable SKYNET's writer.
+**Single-writer rule.** Disable the OLD bot's feature first, then enable the new bot's writer.
 Real shadow modes do not write to Discord; when none exists, use a separate staging app and
 private guild or skip the switch. Config changes require a restart. Keep the old settings and
 verified offline DB backups; record the date, startup lines and test outcomes without private data.
@@ -223,11 +223,11 @@ describe a unit or integration test as "verified live".
 2. **Shadow:** None; use an isolated staging binding. Off is NOT a dry run: legacy handlers
    still write for existing bindings.
 3. **Handover:** Disable Carl's reaction roles (not its other modules), set
-   `REACTION_ROLES_MODE=live`, restart, configure SKYNET bindings for the migrated messages.
+   `REACTION_ROLES_MODE=live`, restart, configure the new bot's bindings for the migrated messages.
 4. **Verify:** `Feature reaction_roles on: mode=live`; test add/remove on a staging member;
    a protected grant is refused. `safeword_unavailable` leaves the legacy handlers in charge.
 5. **Rollback:** `REACTION_ROLES_MODE=off`, restart. Bindings stay in the table and legacy
-   handlers resume; remove overlapping SKYNET bindings before restoring Carl. Roles are not undone.
+   handlers resume; remove overlapping bindings from the new bot before restoring Carl. Roles are not undone.
 6. **Evidence:** `src/features.rs`: `plan_reaction_roles`, `wire`.
 
 ### Role admin
@@ -478,7 +478,7 @@ The owner alone may change the constant, in code, under the privacy and archive 
   `src/config.rs`: `Config::from_lookup` requires `LOG_CHANNEL_ID`. No shadow: use an isolated
   log channel. Set `LOG_EXCLUDED_CHANNEL_IDS` and `LOG_EXCLUDED_CATEGORY_IDS`; stop an old
   logger first. `GUILD_ID` is not a logger filter. Verify `Feature layer: guild filter=`, a test
-  edit and delete (`Deleted By`), and no DM or ticket content. Rollback: stop SKYNET first.
+  edit and delete (`Deleted By`), and no DM or ticket content. Rollback: stop the new bot first.
 - Audit-log retry queue — **WIRED (default off)**: `LOG_OUTBOX_MODE` off/shadow/live, with
   `LOG_OUTBOX_MAX_ROWS` (500) and `LOG_OUTBOX_MAX_AGE_DAYS` (7). Needs `GUILD_ID`, `LOG_CHANNEL_ID`
   and a readable `TICKET_DB_PATH`; live needs `CORE_DB_PATH`. Shadow creates no table or job.
