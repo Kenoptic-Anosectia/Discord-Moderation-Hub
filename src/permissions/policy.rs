@@ -2463,6 +2463,31 @@ mod boundary {
 
     // ---- homoglyph -------------------------------------------------------
 
+    #[test]
+    fn a_permit_declaration_with_a_non_ascii_name_is_refused() {
+        let s = ok(&[(KEY_COMMAND_PERMITS, "Op-2_Check=user:42,read=user:43")]);
+        assert_eq!(s.permit_command_count(), 2);
+        for probe in ["op-2_check", "OP-2_CHECK"] {
+            assert_eq!(s.permit_grants(probe), [Grant::User(42)]);
+        }
+        assert_eq!(s.permit_grants("read"), [Grant::User(43)]);
+
+        // Reject the setting during parsing, not merely when a caller looks
+        // up a name. An otherwise valid entry must not salvage the setting.
+        for (case, name) in [
+            ("Cyrillic o", "\u{043e}p-2_check"),
+            ("fullwidth digit", "op-\u{ff12}_check"),
+            ("zero-width space", "op-2_\u{200b}check"),
+            ("non-ASCII letter", "op-2_ch\u{00e9}ck"),
+        ] {
+            let value = format!("read=user:43,{name}=user:42");
+            let error = settings(&[(KEY_COMMAND_PERMITS, &value)]).expect_err(case);
+            assert_eq!(error.key(), KEY_COMMAND_PERMITS, "{case}");
+            assert_eq!(error.kind(), SettingsErrorKind::Invalid, "{case}");
+            assert_eq!(error.to_string(), "PERM_COMMAND_PERMITS: invalid", "{case}");
+        }
+    }
+
     /// A request name that carries a homoglyph or an invisible character is
     /// UNDECLARED, and the ASCII permit does NOT reach it.
     ///
