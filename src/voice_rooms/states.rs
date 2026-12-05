@@ -1295,14 +1295,14 @@ mod tests {
     #[test]
     fn settings_boundaries_mode_and_classes() {
         for (key, value, expected) in [
-            ("SETUP_TIMEOUT_SECS", "29", None),
-            ("SETUP_TIMEOUT_SECS", "30", Some(30)),
-            ("SETUP_TIMEOUT_SECS", "900", Some(900)),
-            ("SETUP_TIMEOUT_SECS", "901", None),
-            ("JOIN_REQUEST_COOLDOWN_SECS", "9", None),
-            ("JOIN_REQUEST_COOLDOWN_SECS", "10", Some(10)),
-            ("JOIN_REQUEST_COOLDOWN_SECS", "3600", Some(3600)),
-            ("JOIN_REQUEST_COOLDOWN_SECS", "3601", None),
+            ("VC_SETUP_TIMEOUT_SECS", "29", None),
+            ("VC_SETUP_TIMEOUT_SECS", "30", Some(30)),
+            ("VC_SETUP_TIMEOUT_SECS", "900", Some(900)),
+            ("VC_SETUP_TIMEOUT_SECS", "901", None),
+            ("VC_JOIN_REQUEST_COOLDOWN_SECS", "9", None),
+            ("VC_JOIN_REQUEST_COOLDOWN_SECS", "10", Some(10)),
+            ("VC_JOIN_REQUEST_COOLDOWN_SECS", "3600", Some(3600)),
+            ("VC_JOIN_REQUEST_COOLDOWN_SECS", "3601", None),
         ] {
             match expected {
                 None => assert_eq!(
@@ -1315,7 +1315,7 @@ mod tests {
                 Some(secs) => {
                     let s = settings(key, value).unwrap();
                     assert_eq!(
-                        if key == "SETUP_TIMEOUT_SECS" {
+                        if key == "VC_SETUP_TIMEOUT_SECS" {
                             s.setup_timeout_secs
                         } else {
                             s.join_request_cooldown_secs
@@ -1337,7 +1337,7 @@ mod tests {
             settings("VC_CATEGORY_ID", "0").unwrap_err().key,
             "VC_CATEGORY_ID"
         );
-        let key = "VOICE_OVERRIDE_ROLE_IDS";
+        let key = "VC_OVERRIDE_ROLE_IDS";
         let s = settings(key, "staff:1,2,3,4,5;music_bot:6,7,8,9,10").unwrap();
         for (roles, expected) in [
             (&[5, 10][..], Override::Staff),
@@ -1382,8 +1382,8 @@ mod tests {
         let mut setup = Setup::AwaitingName { since: id as i64 };
         let setup_debug = format!("{setup:?}");
         let rename = setup.submit_name(text, &room, id, &[]);
-        let s = settings("VOICE_OVERRIDE_ROLE_IDS", "staff:987654321012345678").unwrap();
-        let err = settings("VOICE_OVERRIDE_ROLE_IDS", text).unwrap_err();
+        let s = settings("VC_OVERRIDE_ROLE_IDS", "staff:987654321012345678").unwrap();
+        let err = settings("VC_OVERRIDE_ROLE_IDS", text).unwrap_err();
         let mut pending = Pending::new(&s);
         room.owner = 1;
         request_join(&room, id, 0, &mut pending, member());
@@ -1404,8 +1404,8 @@ mod tests {
     fn configured_durations_drive_setup_and_queue() {
         let s = Settings::from_lookup(
             |key| match key {
-                "SETUP_TIMEOUT_SECS" => Some("30".into()),
-                "JOIN_REQUEST_COOLDOWN_SECS" => Some("10".into()),
+                "VC_SETUP_TIMEOUT_SECS" => Some("30".into()),
+                "VC_JOIN_REQUEST_COOLDOWN_SECS" => Some("10".into()),
                 _ => None,
             },
             None,
@@ -1434,6 +1434,36 @@ mod tests {
             request_join(&room, 10, i64::MAX, &mut pending, member()).code(),
             "requested"
         );
+    }
+
+    #[test]
+    fn setting_keys_are_the_registered_vc_names() {
+        use crate::app_config::keys::KNOWN_KEYS;
+        for (key, name) in [
+            (KEY_SETUP_TIMEOUT, "VC_SETUP_TIMEOUT_SECS"),
+            (KEY_JOIN_COOLDOWN, "VC_JOIN_REQUEST_COOLDOWN_SECS"),
+            (KEY_OVERRIDE_ROLES, "VC_OVERRIDE_ROLE_IDS"),
+        ] {
+            assert_eq!(key, name);
+            assert!(KNOWN_KEYS.binary_search(&key).is_ok(), "{key}: not registered");
+        }
+    }
+
+    #[test]
+    fn retired_unprefixed_names_are_not_read() {
+        // Nothing reads the old names: an out-of-range value under a retired name is ignored
+        // and the default stays.
+        for old in [
+            "SETUP_TIMEOUT_SECS",
+            "JOIN_REQUEST_COOLDOWN_SECS",
+            "VOICE_OVERRIDE_ROLE_IDS",
+        ] {
+            let s = settings(old, "999999999").expect("a retired name is ignored, not refused");
+            let d = Settings::default();
+            assert_eq!(s.setup_timeout_secs, d.setup_timeout_secs, "{old}");
+            assert_eq!(s.join_request_cooldown_secs, d.join_request_cooldown_secs, "{old}");
+            assert_eq!(s.overrides.classify(&[999_999_999]), Override::None, "{old}");
+        }
     }
 
     #[test]

@@ -927,6 +927,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn policy_keys_are_the_registered_vc_names() {
+        use crate::app_config::keys::KNOWN_KEYS;
+        // The policy documents the same `VC_*` keys the runtime reads; the global cap is the
+        // runtime's `VC_MAX_ROOMS` (one concept), and the hub is the list `VC_HUB_CHANNEL_IDS`.
+        for (key, name) in [
+            (KEY_MODE, "VC_MODE"),
+            (KEY_HUB_CHANNEL_ID, "VC_HUB_CHANNEL_IDS"),
+            (KEY_CATEGORY_ID, "VC_CATEGORY_ID"),
+            (KEY_PER_USER_CAP, "VC_PER_USER_CAP"),
+            (KEY_GLOBAL_CAP, "VC_MAX_ROOMS"),
+            (KEY_CREATE_COOLDOWN_SECS, "VC_CREATE_COOLDOWN_SECS"),
+            (KEY_EMPTY_GRACE_SECS, "VC_EMPTY_GRACE_SECS"),
+            (KEY_DEFAULT_NAME, "VC_DEFAULT_NAME"),
+            (KEY_RENAME_BUDGET, "VC_RENAME_BUDGET"),
+            (KEY_RENAME_WINDOW_SECS, "VC_RENAME_WINDOW_SECS"),
+        ] {
+            assert_eq!(key, name);
+            assert!(KNOWN_KEYS.binary_search(&key).is_ok(), "{key}: not registered");
+        }
+    }
+
+    #[test]
+    fn policy_and_runtime_agree_on_shared_keys() {
+        use crate::voice_rooms::config;
+        assert_eq!(KEY_MODE, config::KEY_MODE);
+        assert_eq!(KEY_CATEGORY_ID, config::KEY_CATEGORY_ID);
+        assert_eq!(KEY_GLOBAL_CAP, config::KEY_MAX_ROOMS);
+        assert_eq!(KEY_CREATE_COOLDOWN_SECS, config::KEY_CREATE_COOLDOWN_SECS);
+        assert_eq!(KEY_EMPTY_GRACE_SECS, config::KEY_EMPTY_GRACE_SECS);
+        assert_eq!(KEY_HUB_CHANNEL_ID, config::KEY_HUB_CHANNEL_IDS);
+        // Same concept, same default: merging the global cap into `VC_MAX_ROOMS` moves nothing.
+        assert_eq!(DEFAULT_GLOBAL_CAP as u64, config::DEFAULT_MAX_ROOMS);
+        assert_eq!(DEFAULT_CREATE_COOLDOWN_SECS as u64, config::DEFAULT_CREATE_COOLDOWN_SECS);
+    }
+
     fn join(user_id: u64, at: i64) -> JoinEvent {
         JoinEvent {
             guild_id: GUILD,
