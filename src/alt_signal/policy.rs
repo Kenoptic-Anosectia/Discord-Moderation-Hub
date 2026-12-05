@@ -1309,8 +1309,8 @@ pub fn volume_alert_checked(
 mod tests {
     use super::*;
 
-    const KEY_A: &[u8] = b"skynet-alt-test-key-0123456789ab";
-    const KEY_B: &[u8] = b"skynet-alt-test-key-0123456789ac";
+    const KEY_A: &[u8; 32] = b"dmh-alt-test-key-0123456789abcde";
+    const KEY_B: &[u8; 32] = b"dmh-alt-test-key-0123456789abcdf";
 
     const UA_CHROME_WINDOWS: &str =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
@@ -1446,7 +1446,7 @@ mod tests {
     fn key_debug_is_redacted_and_hides_the_bytes() {
         let key = key_a();
         assert_eq!(format!("{:?}", key), "SignalKey(redacted)");
-        assert!(!format!("{:?}", key).contains("skynet-alt-test-key"));
+        assert!(!format!("{:?}", key).contains("dmh-alt-test-key"));
     }
 
     #[test]
@@ -1477,11 +1477,33 @@ mod tests {
     // ---- hashing ----
 
     #[test]
+    fn alt_labels_are_distinct_and_prefix_free() {
+        let labels = [LABEL_KEY, LABEL_NETWORK, LABEL_ASN_UA, LABEL_DEVICE];
+        for (i, label) in labels.iter().enumerate() {
+            for other in &labels[i + 1..] {
+                assert_ne!(label, other);
+                assert!(!label.starts_with(other) && !other.starts_with(label));
+            }
+        }
+    }
+
+    #[test]
+    fn network_hash_uses_the_network_label_not_the_device_label() {
+        let key = key_a();
+        let network = hash_signals(&key, &raw(Some("8.8.8.8"), None, None, None))
+            .network
+            .expect("network");
+        let subkey = derived_key(&key);
+        assert_eq!(network, hash16(&subkey, "dmh-alt/network/v1", "8.8.8.0"));
+        assert_ne!(network, hash16(&subkey, "dmh-alt/device/v1", "8.8.8.0"));
+    }
+
+    #[test]
     fn network_hash_matches_the_independent_vector() {
         let hashed = hash_signals(&key_a(), &raw(Some("93.184.216.34"), None, None, None));
         assert_eq!(
             hex16(hashed.network.as_ref().expect("network")),
-            "ab965a43c8f87b191baef1d26de03f4f"
+            "8d465395c008e62c1d78808d008d3b92"
         );
     }
 
@@ -1490,7 +1512,7 @@ mod tests {
         let hashed = hash_signals(&key_a(), &raw(Some("8.8.8.8"), None, None, None));
         assert_eq!(
             hex16(hashed.network.as_ref().expect("network")),
-            "e8959eb79f828c15e4ea8864822757d0"
+            "fc3e2525f774c9d607fc46af26d527bd"
         );
     }
 
@@ -1502,7 +1524,7 @@ mod tests {
         );
         assert_eq!(
             hex16(hashed.network.as_ref().expect("network")),
-            "47bcaaab19a103221ec01b6e175e03fa"
+            "35961e357f3f011ec69298737ebe73ae"
         );
     }
 
@@ -1514,7 +1536,7 @@ mod tests {
         );
         assert_eq!(
             hex16(hashed.asn_ua.as_ref().expect("asn ua")),
-            "8283dda218aecdfbcc67f1d5959ba045"
+            "96d5e784f8f698bd975f799e138ca3d8"
         );
     }
 
@@ -1523,7 +1545,7 @@ mod tests {
         let hashed = hash_signals(&key_a(), &raw(None, None, None, Some("d1gital-signal-001")));
         assert_eq!(
             hex16(hashed.device.as_ref().expect("device")),
-            "800ce287e1e9a98ac52bc14f850b8a23"
+            "d0dca0db0755641dc689ff25d5dfcc85"
         );
     }
 
@@ -1543,15 +1565,15 @@ mod tests {
         assert_eq!(v7.key_version, 7);
         assert_eq!(
             hex16(v7.network.as_ref().expect("network")),
-            "dd8887b574368461b219967a9ef8c86b"
+            "91193ea02b886dbd9336a3dc226e4602"
         );
         assert_eq!(
             hex16(v7.asn_ua.as_ref().expect("asn ua")),
-            "9201e243dd3889f5dde1413bcad44a95"
+            "888288b29624e92493982e0b42cdcf31"
         );
         assert_eq!(
             hex16(v7.device.as_ref().expect("device")),
-            "cf06e4fb6c6409e8ba7dbc2b8f3f81ae"
+            "18eca80f01ba389b5c0e729e35cfa4a7"
         );
     }
 
@@ -1570,15 +1592,15 @@ mod tests {
         assert_ne!(a.device, b.device);
         assert_eq!(
             hex16(b.network.as_ref().expect("network")),
-            "cc333eb7bf8d5128f5bba927aa45e290"
+            "8802c452fe85186454089223e890f117"
         );
         assert_eq!(
             hex16(b.asn_ua.as_ref().expect("asn ua")),
-            "ff90e2df6245abb7c25b86f682c40010"
+            "6a2b8160150c088569d17c42123b358a"
         );
         assert_eq!(
             hex16(b.device.as_ref().expect("device")),
-            "f00468e004ec7bb0cc382f6b68314838"
+            "e09b4b6b2265ac87728849d91a397257"
         );
     }
 
@@ -1589,11 +1611,11 @@ mod tests {
         assert_ne!(as_network.network, as_device.device);
         assert_eq!(
             hex16(as_network.network.as_ref().expect("network")),
-            "84f1e775f3c8b87496c7d1ccd8682331"
+            "7c867993103602fbf7e843d98edbd6ac"
         );
         assert_eq!(
             hex16(as_device.device.as_ref().expect("device")),
-            "f1679d3513c57f481024a2caee7c8576"
+            "d028fff0d576a1e17afd64d929f03861"
         );
     }
 
