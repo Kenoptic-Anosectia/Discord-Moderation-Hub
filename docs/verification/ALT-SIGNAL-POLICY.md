@@ -8,8 +8,8 @@ Card VP2, `src/alt_signal/{mod,policy}.rs`. Pure: no serenity type, I/O, clock o
   `SignalKey(redacted)`, no `Display`, the bytes never exposed. `mac` is HMAC-SHA256 via
   `ring::hmac` (no new dependency), pinned by RFC 4231 case 1 and 2.
 - `subkey = HMAC(key, LABEL_KEY || 0x00 || ver); hash = HMAC(subkey, label || 0x00 || canon)[0..16]`
-  (HMAC-SHA256, `||` bytes, `ver` the key version byte, `LABEL_KEY` `skynet-alt/key/v1`; the labels
-  `skynet-alt/{network,asn-ua,device}/v1` keep the kinds apart).
+  (HMAC-SHA256, `||` bytes, `ver` the key version byte, `LABEL_KEY` `dmh-alt/key/v1`; the labels
+  `dmh-alt/{network,asn-ua,device}/v1` keep the kinds apart. All four labels carry the project prefix `dmh-`).
 - Signals: the network is the /24 (IPv4) or /56 (IPv6), `::ffff:a.b.c.d` is IPv4, bit 56 in the /56,
   bit 57 out; no hash (`ip_not_informative`) for unspecified, loopback, link-local, private, CGNAT,
   multicast, documentation ranges and (SECFIX-AS F10) `0.0.0.0/8`, `240.0.0.0/4` (incl.

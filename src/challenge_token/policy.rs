@@ -33,7 +33,7 @@ pub const PAYLOAD_LEN: usize = 42;
 /// HMAC-SHA256 tag length in bytes.
 pub const MAC_LEN: usize = 32;
 /// Domain separation prefix hashed immediately before the binary payload.
-pub const DOMAIN_SEPARATOR: &[u8] = b"skynet-challenge-v1\0";
+pub const DOMAIN_SEPARATOR: &[u8] = b"dmh-challenge-v1\0";
 
 /// Stable reason a challenge key was refused.
 #[derive(Clone, Copy, PartialEq, Eq)]

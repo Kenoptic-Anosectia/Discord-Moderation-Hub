@@ -54,13 +54,13 @@ pub const MAX_KEY_BYTES: usize = 128;
 pub const DEFAULT_KEY_VERSION: u8 = 1;
 
 /// Domain-separation label of the version-scoped subkey.
-pub const LABEL_KEY: &str = "skynet-alt/key/v1";
+pub const LABEL_KEY: &str = "dmh-alt/key/v1";
 /// Domain-separation label of the network signal.
-pub const LABEL_NETWORK: &str = "skynet-alt/network/v1";
+pub const LABEL_NETWORK: &str = "dmh-alt/network/v1";
 /// Domain-separation label of the ASN + user-agent family signal.
-pub const LABEL_ASN_UA: &str = "skynet-alt/asn-ua/v1";
+pub const LABEL_ASN_UA: &str = "dmh-alt/asn-ua/v1";
 /// Domain-separation label of the device signal.
-pub const LABEL_DEVICE: &str = "skynet-alt/device/v1";
+pub const LABEL_DEVICE: &str = "dmh-alt/device/v1";
 
 /// Longest accepted user agent, in bytes.
 pub const MAX_UA_BYTES: usize = 512;
