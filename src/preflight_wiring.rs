@@ -665,7 +665,10 @@ mod tests {
     }
 
     /// The reasons the report holds for one feature.
-    fn reasons_of(report: &crate::preflight::Report, feature: Feature) -> Vec<crate::preflight::Reason> {
+    fn reasons_of(
+        report: &crate::preflight::Report,
+        feature: Feature,
+    ) -> Vec<crate::preflight::Reason> {
         report
             .feature(feature)
             .map(|entry| entry.reasons.clone())
@@ -767,7 +770,10 @@ mod tests {
             .await;
             assert_eq!(
                 input.category_permissions,
-                vec![PermissionLookup::known(VC_CATEGORY, category_rights() & !missing)],
+                vec![PermissionLookup::known(
+                    VC_CATEGORY,
+                    category_rights() & !missing
+                )],
                 "the known bits are the ones the bot holds"
             );
             let report = crate::preflight::evaluate(&input);
@@ -787,7 +793,9 @@ mod tests {
     async fn a_bot_without_manage_roles_at_guild_level_is_disabled() {
         let facts = FakeFacts {
             guild: Some(category_rights()),
-            categories: [(VC_CATEGORY, Some(category_rights()))].into_iter().collect(),
+            categories: [(VC_CATEGORY, Some(category_rights()))]
+                .into_iter()
+                .collect(),
             ..FakeFacts::default()
         };
         let input = gather(
@@ -892,7 +900,13 @@ mod tests {
             guild_id: 0,
             bot_user_id: BOT,
         };
-        let input = gather(zero, vec![voice_room_request(VC_CATEGORY)], &facts, &roles()).await;
+        let input = gather(
+            zero,
+            vec![voice_room_request(VC_CATEGORY)],
+            &facts,
+            &roles(),
+        )
+        .await;
         assert!(
             facts.category_lookups().is_empty(),
             "a zero guild asks nobody"
