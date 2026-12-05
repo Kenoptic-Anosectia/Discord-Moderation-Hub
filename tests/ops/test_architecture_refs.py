@@ -357,9 +357,10 @@ class RepositoryTests(unittest.TestCase):
         (root / 'docs' / 'guide.md').write_text('# Guide\n\n## Section\n', encoding='utf-8')
         doc = root / 'docs' / 'architecture.md'
         doc.write_text(
-            '# Synthetic Architecture\n\n'
+            '# Synthetic Architecture\n'
             'Valid citation: `src/main.rs:2` and [guide](guide.md).\n'
-            'Contextual shorthand: `flash/runtime.rs:48` and `:186`.\n'
+            'Contextual shorthand: `flash/runtime.rs:48`.\n'
+            'Bare line shorthand: `:186`.\n'
             'Fragment link: [guide section](guide.md#section).\n',
             encoding='utf-8',
         )
@@ -375,6 +376,9 @@ class RepositoryTests(unittest.TestCase):
         self.assertNotIn('missing_file', kinds)
         self.assertNotIn('invalid_range', kinds)
         self.assertIn('unresolved_context', kinds)
+        unresolved = [(f.line, f.text) for f in findings if f.kind == 'unresolved_context']
+        self.assertIn((3, 'flash/runtime.rs:48'), unresolved)
+        self.assertIn((4, ':186'), unresolved)
         for finding in findings:
             self.assertGreater(finding.line, 0)
             self.assertTrue(finding.text)
