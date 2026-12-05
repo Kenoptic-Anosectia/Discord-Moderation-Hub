@@ -51,6 +51,14 @@ pub struct SerenityFacts {
     pub http: Arc<s::Http>,
 }
 
+/// Whether a lookup may be made at all.
+///
+/// An id of 0 is not an id: serenity would panic on it, so such a lookup is refused
+/// before any call is made.
+fn may_lookup(guild_id: u64, bot_user_id: u64, target_id: u64) -> bool {
+    guild_id != 0 && bot_user_id != 0 && target_id != 0
+}
+
 impl SerenityFacts {
     async fn guild_and_member(
         &self,
@@ -117,7 +125,7 @@ impl FactSource for SerenityFacts {
         bot_user_id: u64,
         category_id: u64,
     ) -> Option<u64> {
-        if category_id == 0 {
+        if !may_lookup(guild_id, bot_user_id, category_id) {
             return None;
         }
         let (guild, member) = self.guild_and_member(guild_id, bot_user_id).await?;
@@ -988,5 +996,22 @@ mod tests {
                 kind
             );
         }
+    }
+
+    // ---- A lookup that may not be made (W8-VR-PRE) ----
+
+    #[test]
+    fn a_lookup_of_a_real_id_may_be_made() {
+        assert!(may_lookup(GUILD, BOT, VC_CATEGORY));
+    }
+
+    #[test]
+    fn a_lookup_of_a_zero_id_is_refused() {
+        // An id of 0 is not an id: serenity would panic on it, so the lookup is
+        // refused before any call is made.
+        assert!(!may_lookup(GUILD, BOT, 0), "a zero target id");
+        assert!(!may_lookup(0, BOT, VC_CATEGORY), "a zero guild id");
+        assert!(!may_lookup(GUILD, 0, VC_CATEGORY), "a zero bot id");
+        assert!(!may_lookup(0, 0, 0), "every id zero");
     }
 }
