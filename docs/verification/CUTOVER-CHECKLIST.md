@@ -1,5 +1,13 @@
 # Cutover Checklist — per-feature, per-bot
 
+> **Inspected base:** `2b33e469570156b9f2254e4a1357705d8c4aed4d`. Everything in this document
+> was read out of the tracked tree at that commit.
+> **Historical base:** `9cdaf86b406788e91eaa8123bdef046702d5295c` (the Wave 6 clean landing). It
+> is quoted where the prose describes what that landing added; it stays in the text as history.
+> Between the two bases the **wiring did not change** — `src/features.rs`, `src/main.rs` and
+> `src/app_config/` are byte-identical — so every "WIRED" label below still holds, and the four
+> adapters listed under "Wave 6 and after — built, not wired" are still **built, not wired**.
+>
 > Wiring on `main` at `9cdaf86b406788e91eaa8123bdef046702d5295c` (Wave 6 clean landing), not
 > live approval. Key names are literal; supply your own IDs, paths and templates privately.
 > Config file: WIRED. The settings file is read from the path in the `CONFIG_PATH` environment
@@ -28,7 +36,7 @@ verified offline DB backups; record the date, startup lines and test outcomes wi
 Set `GUILD_ID` to the home guild. `CORE_DB_PATH` is shared storage and must not alias the
 tickets or reaction-role DB. `STAFF_ALERT_CHANNEL_ID` is optional.
 
-## Wave 6 — what this refresh covers
+## Wave 6 and after — what this refresh covers
 
 Wave 6 is the integration batch that landed on `main` as
 `integration/skynet-wave6-clean-landing` == `9cdaf86b406788e91eaa8123bdef046702d5295c`.
@@ -57,6 +65,77 @@ plans only flash, safeword, reaction roles, welcome, embeds, bump and the log ou
 `src/main.rs`: `framework_commands` registers only `/age-verified`, `/reactionrole`, the ticket
 commands (when `TICKETS_ENABLED`), `/safeword`, `/embed` and `/bump`. A declared module is not
 a wired feature: the label follows the caller, not the `mod` line.
+
+### The four built-but-unwired adapters
+
+After Wave 6, four **adapters** were added, up to the inspected base
+`2b33e469570156b9f2254e4a1357705d8c4aed4d`. Each adapter is a thin, pure shell around a
+policy that already existed: it answers "what would happen?" and returns counts, without
+touching Discord, the clock or a database. **All four are BUILT, NOT WIRED.** None of them is
+planned by `plan_features`, none of them has a registered command, none of them has a job kind
+in the runner, and **none of them may be enabled on this base.** There is no enablement and no
+live evidence for any of them — the evidence is the offline test suite and each adapter's own
+verification document.
+
+| Adapter | Source | Status on this base | Own document |
+| --- | --- | --- | --- |
+| `statdocks/shadow` | `src/statdocks/shadow.rs` | BUILT, NOT WIRED — no caller outside the module | `docs/verification/STATDOCKS-SHADOW.md` |
+| `data_requests/preview` | `src/data_requests/preview.rs` | BUILT, NOT WIRED — no caller outside the module | `docs/verification/DSR-PREVIEW.md` |
+| `role_memory/preview` | `src/role_memory/preview.rs` | BUILT, NOT WIRED — no caller outside the module | `docs/verification/ROLE-MEMORY-PREVIEW.md` |
+| `mod_tools/scoped_summary` | `src/mod_tools/scoped_summary.rs` | BUILT, NOT WIRED — no caller at all outside its own `pub mod` line | `docs/verification/MOD-TOOLS-POLICY.md` |
+
+**How the "not wired" label was checked.** For each adapter the tracked tree at the inspected
+base was searched for a caller. The only references outside the four modules are the `mod`
+declarations in `src/main.rs` (`src/main.rs`: 8 `data_requests`, `src/main.rs`: 19 `mod_tools`,
+`src/main.rs`: 27 `role_memory`, `src/main.rs`: 33 `statdocks`) and the `pub mod` lines inside
+the modules themselves (`src/statdocks/mod.rs`: 17, `src/data_requests/mod.rs`: 4,
+`src/role_memory/mod.rs`: 5, `src/mod_tools/mod.rs`: 11). Every `crate::` reference is an
+import **inside the module's own files**, and the two `role_memory` strings in
+`src/data_requests/policy.rs`: 58 and `src/data_requests/policy.rs`: 868 are a store **name**,
+not a code reference. `src/features.rs`, `src/main.rs` and `src/app_config/` are byte-identical
+between the two bases, so no planner, command or startup path changed.
+
+**What each adapter is, and what it is not.**
+
+- **`statdocks/shadow`** (`simulate`, `src/statdocks/shadow.rs`: 186) simulates the channel
+  renames the statdocks policy would make and returns redacted counts only. No Discord client,
+  no HTTP port, no endpoint. The report carries counts such as `renames_simulated` and
+  `budget_remaining`; no channel id, channel name, member count or template can be read out of
+  it. Its memory is deliberately not the live memory, so a simulated run can never be handed to
+  a live path. **Not wired:** nothing calls it, so no simulated rename reaches any channel.
+- **`data_requests/preview`** (`preview`, `src/data_requests/preview.rs`: 75) turns the
+  data-request policy's decision into counts. `off` returns no counts; `shadow` and `live`
+  produce the same projection and neither can apply it. It takes synthetic relationship facts
+  and store counts, never identifiers or timestamps. **Not wired:** no command and no handler
+  calls it, so no export, erasure or opt-out is affected.
+- **`role_memory/preview`** (`preview_restore`, `src/role_memory/preview.rs`: 69) is the
+  boundary in front of the role-memory policy. It checks that the home guild matches the saved
+  record and the current facts, that the facts name that member, and that the role facts are
+  complete and consistent; a missing or contradictory fact blocks the whole preview rather than
+  being filled in with a default. It returns a hypothetical eligible count and counts by
+  skip-reason code, or a single block reason — no grant list, no identifiers, no timestamps.
+  **Not wired:** nothing calls it, so no member's roles are saved or restored by it.
+- **`mod_tools/scoped_summary`** (`scoped_moderator_summary`, `src/mod_tools/scoped_summary.rs`:
+  9) narrows the moderation activity summary to one guild. A missing or zero guild is refused
+  before the window or the `top` limit are looked at; for a valid guild the existing
+  `moderator_summary` rules apply unchanged. **Not wired:** it is the one adapter of the four
+  with no caller at all beyond its own `pub mod` line, so no summary is produced anywhere.
+
+**Historical test SHAs (preserved).** The adapters landed on these commits; the RED/GREEN pairs
+below are quoted exactly as their own verification documents record them.
+
+| Adapter | Landing commit | Historical test SHAs |
+| --- | --- | --- |
+| `statdocks/shadow` | `e1c238e` | RED `80d9b55` → GREEN `e544686`; strengthened by `0d33654` and `fb7b3c9` |
+| `role_memory/preview` | `e6409b0` | recorded in `docs/verification/ROLE-MEMORY-PREVIEW.md` |
+| `mod_tools/scoped_summary` | `f32424e` | recorded in the module's own tests |
+| `data_requests/preview` | `49dabbb` | RED → GREEN recorded in `docs/verification/DSR-PREVIEW.md` |
+| Statdocks staging guide | `510be8c` | the hourly-window row at the edge |
+| Role-memory retention drill | `0351972` | the synthetic retention rollback drill |
+| Architecture alignment | `6d397bd` | the Wave 6 tree alignment |
+
+The historical base `9cdaf86b406788e91eaa8123bdef046702d5295c` and the historical test SHAs
+above stay in this document as history. They are **not** a claim that the wiring moved.
 
 ## The four evidence layers
 
@@ -194,13 +273,20 @@ describe a unit or integration test as "verified live".
 - Lockdown (locks, expiry, exact restore; applies nothing): `src/lockdown/policy.rs`; no caller.
 - Voice room states and setup decisions: `src/voice_rooms/states.rs`; no caller.
 - Log routing (destinations, presets, ignore lists): `src/log_routing/policy.rs`; no caller.
-- Statdocks (voice-channel-name counters): `src/statdocks/policy.rs`; no caller.
+- Statdocks (voice-channel-name counters): `src/statdocks/policy.rs`; no caller. The shadow
+  adapter `src/statdocks/shadow.rs` is built too: BUILT, NOT WIRED, like the policy.
 - Data requests (export, erasure, opt-out, deadline): `src/data_requests/policy.rs`; no caller.
+  The preview adapter `src/data_requests/preview.rs` is built too: BUILT, NOT WIRED, like the
+  policy.
 - Permission model (PM1): `src/permissions/policy.rs`; no caller.
 - Alt-signal policy (VP2): `src/alt_signal/policy.rs`; no caller.
 - Stats history (ST3): `src/stats_history/policy.rs`; no caller.
 - Challenge token (VP3): `src/challenge_token/policy.rs`; no caller.
-- Moderation tools policy (MO3a): `src/mod_tools/policy.rs`; no caller.
+- Moderation tools policy (MO3a): `src/mod_tools/policy.rs`; no caller. The guild-scoped
+  adapter `src/mod_tools/scoped_summary.rs` is built too: BUILT, NOT WIRED, like the policy.
+
+A policy with no caller and an adapter with no caller are the same label: **BUILT, NOT WIRED**.
+The four adapters are listed together under "Wave 6 and after — what this refresh covers".
 
 ## Wick — keep until last
 - Moderation cases and commands — **BUILT, NOT WIRED** (`src/moderation/command.rs`: `warn`,
@@ -434,10 +520,10 @@ reason to try it live.
 1. Build and test the exact SHA on an isolated target directory: `cargo fmt --all -- --check`,
    `cargo check --locked --offline`, `cargo test --locked --offline`, and a strict
    `cargo clippy --locked --offline --all-targets -- -D warnings`.
-2. Run the offline reference checker over this document:
-   `python tools/check_architecture_refs.py --root . --doc docs/verification/CUTOVER-CHECKLIST.md`.
-   Every reported path must resolve; an `unresolved_context` finding must be resolved by
-   writing the full path, not silenced.
+2. Run the offline reference checker over this document and over the architecture guide:
+   `python tools/check_architecture_refs.py --root . --doc docs/verification/CUTOVER-CHECKLIST.md
+   --doc docs/architecture.md`. It must exit 0. Every reported path must resolve; an
+   `unresolved_context` finding must be resolved by writing the full path, not silenced.
 3. Confirm by existence check only that no `.env` is present in the working directory, and that
    `CORE_DB_PATH`, `TICKET_DB_PATH` and `REACTION_ROLE_DB_PATH` point at throwaway files.
 
@@ -534,9 +620,17 @@ name keys; they remove nothing.
 - Wave 6 changed no wiring. Role memory, XP cleanup, moderation and verification gained policy,
   storage and tests, not runtime behaviour: all four remain BUILT, NOT WIRED, and each needs
   its own per-feature owner approval before any staging switch.
+- The four adapters — `statdocks/shadow`, `data_requests/preview`, `role_memory/preview` and
+  `mod_tools/scoped_summary` — are BUILT, NOT WIRED as well. Between the historical base
+  `9cdaf86b406788e91eaa8123bdef046702d5295c` and the inspected base
+  `2b33e469570156b9f2254e4a1357705d8c4aed4d` the wiring did not change; what changed is
+  unwired code. They have no startup line, no registered command and no job kind, so there is
+  nothing to enable and no enablement to undo. They are not cutover candidates.
 - Per-feature owner approval: each feature below is approved, enabled and rolled back on its
   own, by the owner, for its own scope. Approval of one feature is never approval of the next,
   and a rollback of one feature is never a rollback of another.
 - Evidence rule: a passing test is layer 3. A feature is enabled only when layer 4 exists and
   the owner has seen it. Nothing in this document asserts live evidence; every statement here
-  is about the tracked source at `9cdaf86b406788e91eaa8123bdef046702d5295c`.
+  is about the tracked source at the inspected base
+  `2b33e469570156b9f2254e4a1357705d8c4aed4d`, and the historical base
+  `9cdaf86b406788e91eaa8123bdef046702d5295c` is quoted only as history.

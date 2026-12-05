@@ -1,9 +1,23 @@
 # Architecture map of SKYNET // NETWORK_CORE
 
-This page maps the Rust code in `src/` at commit `9cdaf86b406788e91eaa8123bdef046702d5295c`,
-for a reader who knows some Rust and wants to learn how the bot is put together. Most sections
-give the plain-English story first, then a Mermaid diagram. References point to the code at that
-base; if lines drift, search for the named function or type.
+This page maps the Rust code in `src/` at commit `2b33e469570156b9f2254e4a1357705d8c4aed4d`
+(the inspected base), for a reader who knows some Rust and wants to learn how the bot is put
+together. Most sections give the plain-English story first, then a Mermaid diagram. References
+point to the code at that base; if lines drift, search for the named function or type.
+
+Two bases are named in this document, and they mean different things:
+
+- **`2b33e469570156b9f2254e4a1357705d8c4aed4d`** is the **inspected base**. Every statement
+  below was read out of the tracked tree at that commit.
+- **`9cdaf86b406788e91eaa8123bdef046702d5295c`** is the **historical base** (the Wave 6 clean
+  landing). It is quoted where the prose describes what that landing added, and it stays in the
+  text as history.
+
+Between the two bases the **wiring did not change**: `src/features.rs`, `src/main.rs` and
+`src/app_config/` are byte-identical. What was added is **unwired** code — pure adapters with
+no caller. The four added adapters are listed in section 1, under the heading
+"The four built-but-unwired adapters". Nothing here claims that any of them is enabled,
+activated, staged or proven live.
 
 Two conventions explain most of the shape of the codebase:
 
@@ -44,8 +58,8 @@ Three kinds of module appear in the table below, and the difference matters:
 | `stats`, `activity`, `levels`, `moderation`, `starboard`, `voice_rooms`, `role_admin`, `role_menus` menus | mixed | no startup, command or event wiring for these features; `stats` has chart, query and command code |
 | `challenge_token`, `stats_history`, `ticket_retention` | policy only | no; declared at `src/main.rs:6`, `src/main.rs:35` and `src/main.rs:39`, respectively |
 | `alt_signal`, `mod_tools`, `permissions` | pure policy only (Wave 6) | no; declared at `src/main.rs:2`, `src/main.rs:19` and `src/main.rs:21`, respectively |
-| `role_memory` | pure policy + SQLite repository (Wave 6) | no; declared at `src/main.rs:27`. The repository declares the `role_memory` table but the bot never migrates it |
-| `data_requests`, `join_gate`, `lockdown`, `log_routing`, `raid`, `statdocks`, `suggestions`, `verification` | policy only | no production entry point |
+| `role_memory` | pure policy + SQLite repository + restore preview (Wave 6) | no; declared at `src/main.rs:27`. The repository declares the `role_memory` table but the bot never migrates it |
+| `data_requests`, `join_gate`, `lockdown`, `log_routing`, `raid`, `statdocks`, `suggestions`, `verification` | policy only (plus the unwired adapters listed below) | no production entry point |
 
 Every row in the last four lines is a **pure** or **repository** module with no startup,
 command or event wiring. `grep` over `src/` finds no `crate::alt_signal`, `crate::mod_tools`,
@@ -58,13 +72,13 @@ inside the unwired `stats` module, and `src/mod_tools/policy.rs:16` uses
 
 The three standalone policies are not alternate implementations selected by a runtime flag:
 
-- [`challenge_token`](../src/challenge_token/policy.rs#L472) signs and checks one-time challenges;
+- `challenge_token` (`src/challenge_token/policy.rs:472`) signs and checks one-time challenges;
   neither the verification policy nor a Discord handler calls this module.
-- [`stats_history`](../src/stats_history/policy.rs#L435) computes membership history and usage
+- `stats_history` (`src/stats_history/policy.rs:435`) computes membership history and usage
   aggregates; neither the gateway nor the `stats` query and command code calls it.
-- [`ticket_retention`](../src/ticket_retention/policy.rs#L577) computes retention verdicts; it
+- `ticket_retention` (`src/ticket_retention/policy.rs:577`) computes retention verdicts; it
   does not drive `/ticket-archives retention`. That action uses the older dry-run planner in
-  [`tickets::retention`](../src/tickets/archive_manage.rs#L293) and deletes nothing.
+  `tickets::retention` (`src/tickets/archive_manage.rs:293`) and deletes nothing.
 
 The Wave 6 pure policies follow the same pattern and are documented in their own files:
 
@@ -99,6 +113,78 @@ The Wave 6 pure policies follow the same pattern and are documented in their own
   neither the `xp_left` nor the `xp_left_sequence` table
   (`docs/verification/LEVELS-RETENTION.md`).
 
+### The four built-but-unwired adapters
+
+Between the historical base `9cdaf86b406788e91eaa8123bdef046702d5295c` and the inspected base
+`2b33e469570156b9f2254e4a1357705d8c4aed4d`, four **adapters** were added. Each one sits on top
+of an existing pure policy, so each one can answer "what would happen?" without touching
+Discord, the clock or the database. **All four are built and NOT wired.** None of them has a
+production caller, none of them is reachable from startup, from the slash-command list or from
+the event router, and none of them is enabled, activated, staged or proven live. They are
+building blocks for a later wiring card, and each one's own module carries a
+`#![allow(dead_code)]` marker with the note "wired by a later card".
+
+| Adapter | Source | Status | What it answers | Its own doc |
+| --- | --- | --- | --- | --- |
+| `statdocks/shadow` | `src/statdocks/shadow.rs` | BUILT, NOT WIRED | which channel names **would** change, as counts only | `docs/verification/STATDOCKS-SHADOW.md` |
+| `data_requests/preview` | `src/data_requests/preview.rs` | BUILT, NOT WIRED | how many rows an export or a retention sweep **would** cover | `docs/verification/DSR-PREVIEW.md` |
+| `role_memory/preview` | `src/role_memory/preview.rs` | BUILT, NOT WIRED | whether a saved role record **would** be restorable, as counts only | `docs/verification/ROLE-MEMORY-PREVIEW.md` |
+| `mod_tools/scoped_summary` | `src/mod_tools/scoped_summary.rs` | BUILT, NOT WIRED | the moderation activity summary for **one** guild | `docs/verification/MOD-TOOLS-POLICY.md` |
+
+What each one does, in plain English. Each bullet ends with what is **not** there:
+
+- **`statdocks/shadow`** — the statdocks policy decides which voice-channel names should change.
+  The shadow adapter simulates that decision in its own memory and returns redacted counts
+  (`simulate`, `src/statdocks/shadow.rs:186`). It has no Discord client, no HTTP port and no
+  endpoint. The report carries only counts — `docks_configured`, `docks_not_simulated`,
+  `renames_simulated`, `renames_not_shadow`, `renames_in_window`, `budget_remaining` — and no
+  channel id, channel name, member count or template can be read out of it. The simulated
+  memory is deliberately **not** the live memory: `ShadowState` (`src/statdocks/shadow.rs:83`)
+  keeps the policy's state private, so a simulated run can never be handed to the live path.
+  **Not wired:** nothing calls it, so no simulated rename reaches any channel.
+- **`data_requests/preview`** — the data-request policy decides whether an export, an erasure
+  or an opt-out may proceed. The preview adapter turns that decision into counts
+  (`preview`, `src/data_requests/preview.rs:75`). `off` returns no counts at all; `shadow` and
+  `live` produce the same projection and neither of them can apply it. The adapter takes
+  synthetic relationship facts and store counts, never identifiers or timestamps.
+  **Not wired:** no command and no handler calls it, so no export, erasure or opt-out is
+  affected by it.
+- **`role_memory/preview`** — the role-memory policy decides whether a member's saved roles may
+  be restored. The preview adapter is the boundary in front of it
+  (`preview_restore`, `src/role_memory/preview.rs:69`). It checks that the home guild matches
+  the saved record and the current facts, that the facts name that member, and that the role
+  facts are complete and consistent; a missing or contradictory fact blocks the whole preview
+  instead of being filled in with a default. It returns a hypothetical eligible count and counts
+  by skip-reason code, or a single block reason — no grant list, no identifiers, no settings
+  values, no timestamps. **Not wired:** nothing calls it, so no member's roles are saved or
+  restored by it.
+- **`mod_tools/scoped_summary`** — the moderation tools policy summarises what moderators did in
+  a window. The scoped adapter narrows that to one guild
+  (`scoped_moderator_summary`, `src/mod_tools/scoped_summary.rs:9`). A missing or zero guild is
+  refused before the window or the `top` limit are even looked at; for a valid guild the
+  existing `moderator_summary` rules apply unchanged. **Not wired:** it is the one adapter of
+  the four with **no caller at all** outside its own `pub mod` line, so no summary is produced
+  anywhere.
+
+**How the "not wired" claim was checked.** For each adapter, the tracked tree at the inspected
+base was searched for a caller. The only references outside the four modules are the `mod`
+declarations in `src/main.rs` (`src/main.rs:8` for `data_requests`, `src/main.rs:19` for
+`mod_tools`, `src/main.rs:27` for `role_memory`, `src/main.rs:33` for `statdocks`) and the
+`pub mod` lines inside the modules themselves (`src/statdocks/mod.rs:17`,
+`src/data_requests/mod.rs:4`, `src/role_memory/mod.rs:5`, `src/mod_tools/mod.rs:11`). Every
+`crate::` reference is an import **inside the module's own files**
+(`src/statdocks/shadow.rs:34` and `src/role_memory/preview.rs:151`), and the two
+`role_memory` strings in `src/data_requests/policy.rs:58` and `src/data_requests/policy.rs:868`
+are a store **name**, not a code reference. `src/features.rs`, `src/main.rs` and
+`src/app_config/` are byte-identical between the two bases, so no planner, command or startup
+path changed. That is why the label is **built, not wired** and not something weaker.
+
+**What this section does not claim.** No adapter is enabled. No adapter has been run against
+Discord, against a production database or against a staging guild. No adapter has a startup
+line, a registered command or a registered job kind. The evidence for each adapter is the
+offline test suite and its own verification document; there is no live evidence, and no claim
+here should be read as one.
+
 ```mermaid
 flowchart TB
   subgraph WIRED["Wired into main.rs / features.rs"]
@@ -119,6 +205,7 @@ flowchart TB
     history["stats_history::policy"]
     retention["ticket_retention::policy"]
     wave6["Wave 6 pure cores:<br/>alt_signal, permissions, mod_tools,<br/>role_memory (policy + repository),<br/>levels::retention"]
+    adapters["Four adapters, built not wired:<br/>statdocks::shadow,<br/>data_requests::preview,<br/>role_memory::preview,<br/>mod_tools::scoped_summary"]
     rest["Other unwired features and policies<br/>see table"]
   end
   main -->|"startup::load"| app
@@ -139,9 +226,41 @@ flowchart TB
   main -.->|"unwired: no history collection or command"| history
   tick -.->|"unwired: archive commands do not call this policy"| retention
   main -.->|"unwired: Wave 6 pure cores, no caller"| wave6
+  main -.->|"unwired: no production caller"| adapters
   main -.->|"unwired: no startup, command or event entry"| rest
   classDef unwired stroke-dasharray: 5 5,stroke:#888888,color:#555555
-  class challenge,history,retention,wave6,rest unwired
+  class challenge,history,retention,wave6,adapters,rest unwired
+```
+
+### The four adapters at a glance
+
+Each adapter is a thin, pure shell around an existing policy. The dashed arrows are the
+**missing** connections — the reason the label is "not wired". The diagram uses neutral example
+names only; no real id, channel name or template appears in it.
+
+```mermaid
+flowchart TB
+  main["main.rs<br/>startup, commands, event router"]
+  subgraph UNWIRED["Built, NOT wired - no production caller"]
+    sdpol["statdocks::policy<br/>decides a rename"]
+    sd["statdocks::shadow<br/>simulate - counts only"]
+    drpol["data_requests::policy<br/>decides export or erasure"]
+    dr["data_requests::preview<br/>preview - counts only"]
+    rmpol["role_memory::policy<br/>decides a restore"]
+    rm["role_memory::preview<br/>preview_restore - counts only"]
+    mtp["mod_tools::policy<br/>moderator_summary"]
+    mt["mod_tools::scoped_summary<br/>one guild only"]
+  end
+  sd -->|"delegates to"| sdpol
+  dr -->|"delegates to"| drpol
+  rm -->|"delegates to"| rmpol
+  mt -->|"delegates to"| mtp
+  main -.->|"unwired: nothing calls the adapter"| sd
+  main -.->|"unwired: nothing calls the adapter"| dr
+  main -.->|"unwired: nothing calls the adapter"| rm
+  main -.->|"unwired: nothing calls the adapter"| mt
+  classDef unwired stroke-dasharray: 5 5,stroke:#888888,color:#555555
+  class sd,dr,rm,mt unwired
 ```
 
 ## 2. Startup flow
@@ -150,7 +269,9 @@ Startup loads settings, plans optional features without Discord calls, then buil
 runtime. With all optional features off, the baseline still starts but no optional feature does.
 
 1. `main` (`src/main.rs:4340`) calls `app_config::startup::load` (`src/app_config/startup.rs:115`).
-   It loads only `./.env`, then reads `config.toml` or the file selected by `CONFIG_PATH`.
+   It loads only the `.env` file in the working directory, then reads the settings file named
+   by the `CONFIG_PATH` environment variable (a config.toml file in the working directory by
+   default, `src/app_config/startup.rs:122`).
    Missing TOML permits environment fallback; an unreadable or invalid file refuses startup
    before Discord setup. `Layered::get` (`src/app_config/loader.rs:309`) prefers a present file
    value, including an empty string. `Config::from_lookup` (`src/config.rs:171`) reads the bot
@@ -553,6 +674,12 @@ flowchart LR
   (`alt_signal`, `permissions`, `mod_tools`, `role_memory`, `levels::retention`) each satisfy
   the pure-or-repository shape in section 1 and none of them has a caller, so none of them can
   affect a message, a command or a table today.
+- **A built adapter is still unwired.** The four adapters of section 1 — `statdocks::shadow`,
+  `data_requests::preview`, `role_memory::preview` and `mod_tools::scoped_summary` — compute
+  answers, but an answer nobody asks for changes nothing. Their absence from the plan, from the
+  command list and from the job registry is what makes them "built, not wired", and that is the
+  state they are in at the inspected base
+  `2b33e469570156b9f2254e4a1357705d8c4aed4d`.
 
 ## 8. Glossary
 
