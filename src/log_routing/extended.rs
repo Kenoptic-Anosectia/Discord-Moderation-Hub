@@ -420,10 +420,12 @@ fn resolved_id(r: &ParentResolution) -> Option<u64> {
 /// Decides whether and where to log one extended event. Total and deterministic.
 ///
 /// Checks run top to bottom and the first that fires wins:
-/// 1. `LOGEXT_MODE` off, 2. kind not enabled, 3. malformed facts, 4. stale event,
-/// 5. update with nothing changed, 6. unresolved lookup, 7. privacy exclusion
-/// ([`privacy_scope::may_log`]), 8. the LG2 router ([`decide`]) for the mapped event and,
-/// for a threaded channel, again for its parent channel.
+///
+/// - `LOGEXT_MODE` off, then kind not enabled, then malformed facts, then stale event;
+/// - update with nothing changed, then unresolved lookup;
+/// - privacy exclusion ([`privacy_scope::may_log`]);
+/// - the LG2 router ([`decide`]) for the mapped event and, for a threaded channel, again for
+///   its parent channel.
 ///
 /// A plan is `apply = false` unless BOTH this module and the router are live.
 pub fn classify(
@@ -479,12 +481,9 @@ pub fn classify(
         {
             return skip(SkipReason::UnknownLookup);
         }
-        match privacy_scope::may_log(scope, c) {
-            LogDecision::Allow => {}
-            LogDecision::Skip(privacy_scope::SkipReason::UnknownLookup) => {
-                return skip(SkipReason::UnknownLookup)
-            }
-            LogDecision::Skip(_) => return skip(SkipReason::PrivacyExcluded),
+        // Every unresolved lookup was refused above, so any skip here is an exclusion.
+        if let LogDecision::Skip(_) = privacy_scope::may_log(scope, c) {
+            return skip(SkipReason::PrivacyExcluded);
         }
     }
 
