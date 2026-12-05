@@ -129,19 +129,22 @@ impl FactSource for SerenityFacts {
         let s::Channel::Guild(channel) = channel else {
             return None;
         };
-        // A category of another guild is not a fact about this one.
-        if channel.guild_id.get() != guild_id {
-            return None;
-        }
-        // Only a category carries the category rights. A plain channel is not one, and
-        // its bits would be the wrong fact.
-        if channel.kind != s::ChannelType::Category {
+        if !is_category_of(&channel, guild_id) {
             return None;
         }
         // The category's own permission overwrites apply to the category itself, so the
         // effective bits of the category are the ones the voice-room feature needs.
         Some(guild.user_permissions_in(&channel, &member).bits())
     }
+}
+
+/// Whether a channel is a category of the given guild.
+///
+/// A channel of another guild is not a fact about this one, and only a category
+/// carries the category rights: a plain channel is not one, and its bits would be
+/// the wrong fact.
+fn is_category_of(channel: &s::GuildChannel, guild_id: u64) -> bool {
+    channel.guild_id.get() == guild_id && channel.kind == s::ChannelType::Category
 }
 
 /// Who is asked about: the home guild and the bot's own user.
@@ -920,5 +923,70 @@ mod tests {
         );
         assert!(reasons_of(&report, Feature::VoiceRooms)
             .contains(&crate::preflight::Reason::PermissionsUnknown));
+    }
+
+    #[tokio::test]
+    async fn the_startup_path_asks_for_no_category() {
+        // Nothing calls the category gathering from startup: the requests the plan
+        // produces name no category, so no category is ever looked up.
+        let plan = FeaturePlan::default();
+        let requests = preflight_requests(&plan);
+        assert!(
+            requests.iter().all(|request| request.category.is_none()),
+            "the planned requests name no category"
+        );
+        let facts = voice_room_facts(VC_CATEGORY);
+        let input = gather(target(), requests, &facts, &roles()).await;
+        assert!(
+            input.category_permissions.is_empty(),
+            "no category is gathered from startup"
+        );
+        assert!(
+            facts.category_lookups().is_empty(),
+            "startup asks for no category at all"
+        );
+    }
+
+    // ---- The category of a channel (W8-VR-PRE) ----
+
+    /// A guild channel of the given guild and kind.
+    fn guild_channel(guild_id: u64, kind: s::ChannelType) -> s::GuildChannel {
+        let mut channel = s::GuildChannel::default();
+        channel.guild_id = s::GuildId::new(guild_id);
+        channel.kind = kind;
+        channel
+    }
+
+    #[test]
+    fn a_category_of_the_guild_is_a_category_of_it() {
+        let channel = guild_channel(GUILD, s::ChannelType::Category);
+        assert!(is_category_of(&channel, GUILD));
+    }
+
+    #[test]
+    fn a_category_of_another_guild_is_not_a_category_of_this_one() {
+        let channel = guild_channel(GUILD + 1, s::ChannelType::Category);
+        assert!(
+            !is_category_of(&channel, GUILD),
+            "a category of another guild is not a fact about this one"
+        );
+    }
+
+    #[test]
+    fn a_plain_channel_is_not_a_category() {
+        for kind in [
+            s::ChannelType::Text,
+            s::ChannelType::Voice,
+            s::ChannelType::Stage,
+            s::ChannelType::Forum,
+            s::ChannelType::News,
+        ] {
+            let channel = guild_channel(GUILD, kind);
+            assert!(
+                !is_category_of(&channel, GUILD),
+                "a channel of kind {:?} is not a category",
+                kind
+            );
+        }
     }
 }
