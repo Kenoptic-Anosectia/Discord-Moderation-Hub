@@ -610,6 +610,48 @@ mod tests {
     }
 
     #[test]
+    fn record_refuses_orphan_history_without_resetting_hold() {
+        let mut conn = db();
+        assert_eq!(record(&mut conn, 1, 21, AgeVerification, 0), Ok(true));
+        let original = get(&conn, 1, 21);
+        assert_eq!(set_hold(&mut conn, &original, true, 1), Ok(true));
+        let held = get(&conn, 1, 21);
+        let before = history(&conn, 1, 21);
+        assert_eq!(held.held_at, Some(1));
+        assert_eq!(before.len(), 2);
+
+        // An intact retry must preserve the hold and its history.
+        assert_eq!(record(&mut conn, 1, 21, AgeVerification, 0), Ok(false));
+        assert_eq!(get(&conn, 1, 21), held);
+        assert_eq!(history(&conn, 1, 21), before);
+
+        // Simulate a partial restore that lost only the facts row.
+        assert_eq!(
+            conn.execute(
+                "DELETE FROM ticket_retention_facts WHERE guild='1' AND ticket='21'",
+                [],
+            )
+            .unwrap(),
+            1
+        );
+        let replay = record(&mut conn, 1, 21, AgeVerification, 0);
+        let batch = scan(&conn, 1, 2_592_001, 500);
+        let after = history(&conn, 1, 21);
+        assert_eq!(
+            (replay, batch.candidates.len(), after.len()),
+            (Err(RepoError::CorruptRow), 0, 2)
+        );
+        assert_eq!(after, before);
+        assert_eq!(load(&conn, 1, 21), Ok(None));
+
+        // Orphan history must not block an unrelated key in either dimension.
+        assert_eq!(record(&mut conn, 1, 22, AgeVerification, 0), Ok(true));
+        assert_eq!(record(&mut conn, 2, 21, AgeVerification, 0), Ok(true));
+        assert_eq!(history(&conn, 1, 22).len(), 1);
+        assert_eq!(history(&conn, 2, 21).len(), 1);
+    }
+
+    #[test]
     fn constraint_failures_and_ignored_writes_leave_both_tables_unchanged() {
         let mut conn = db();
         record(&mut conn, 1, 2, General, 0).unwrap();
