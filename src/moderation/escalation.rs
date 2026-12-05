@@ -26,6 +26,8 @@ pub const MIN_WINDOW_DAYS: u32 = 1;
 pub const MAX_WINDOW_DAYS: u32 = 365;
 /// Seconds in one day.
 pub const SECONDS_PER_DAY: i64 = 86_400;
+/// The longest timeout Discord accepts, in seconds (28 days).
+pub const MAX_TIMEOUT_SECS: u32 = 2_419_200;
 
 /// Why a ladder was refused. The KEY only, never the value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +49,7 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 /// What one rung recommends. There is deliberately no `Kick` and no `Ban` variant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     /// Record a note for the staff log.
     Note,
@@ -68,6 +70,14 @@ impl Step {
             Step::KickReview => "kick_review",
             Step::BanReview => "ban_review",
         }
+    }
+}
+
+impl fmt::Debug for Step {
+    // The stable code, not the variant name: a log line carries the code that the
+    // case record would carry.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
     }
 }
 
@@ -148,10 +158,13 @@ pub struct AdviceReport {
 pub fn parse_settings(
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<EscalationSettings, ConfigError> {
-    let mode = parse_mode(KEY_MODE, lookup(KEY_MODE).as_deref()).map_err(|_| ConfigError(KEY_MODE))?;
+    let mode =
+        parse_mode(KEY_MODE, lookup(KEY_MODE).as_deref()).map_err(|_| ConfigError(KEY_MODE))?;
     let rungs = match lookup(KEY_LADDER) {
-        None => Vec::new(),
-        Some(raw) => parse_ladder(&raw)?,
+        // An empty or blank ladder is an empty ladder, the same as an unset key: the
+        // advisor then recommends nothing. A blank value is a mistake, not a rung.
+        Some(raw) if !raw.trim().is_empty() => parse_ladder(raw.trim())?,
+        _ => Vec::new(),
     };
     Ok(EscalationSettings { mode, rungs })
 }
@@ -169,17 +182,69 @@ pub fn parse_settings(
 ///
 /// One malformed entry refuses the whole key.
 fn parse_ladder(raw: &str) -> Result<Vec<Rung>, ConfigError> {
-    todo!()
+    let mut rungs: Vec<Rung> = Vec::new();
+    for entry in raw.split('|') {
+        if rungs.len() >= MAX_RUNGS {
+            return Err(ConfigError(KEY_LADDER));
+        }
+        // The step may hold a colon (`timeout:600`), so the `=` is read first: everything
+        // behind it is the step, everything before it is the two counts.
+        let (counts_text, step_text) = entry.split_once('=').ok_or(ConfigError(KEY_LADDER))?;
+        let (count_text, window_text) =
+            counts_text.split_once(':').ok_or(ConfigError(KEY_LADDER))?;
+        let warn_count = parse_u32_canonical(count_text).ok_or(ConfigError(KEY_LADDER))?;
+        let window_days = parse_u32_canonical(window_text).ok_or(ConfigError(KEY_LADDER))?;
+        let step = parse_step(step_text).ok_or(ConfigError(KEY_LADDER))?;
+        if warn_count == 0 || !(MIN_WINDOW_DAYS..=MAX_WINDOW_DAYS).contains(&window_days) {
+            return Err(ConfigError(KEY_LADDER));
+        }
+        // The counts must strictly increase: a ladder with two rungs at the same count
+        // has no order, and one that falls back would pick the wrong rung.
+        if rungs
+            .last()
+            .is_some_and(|last| last.warn_count >= warn_count)
+        {
+            return Err(ConfigError(KEY_LADDER));
+        }
+        rungs.push(Rung {
+            warn_count,
+            window_days,
+            step,
+        });
+    }
+    Ok(rungs)
 }
 
 /// Parses one step.
 fn parse_step(text: &str) -> Option<Step> {
-    todo!()
+    match text {
+        "note" => Some(Step::Note),
+        "kick_review" => Some(Step::KickReview),
+        "ban_review" => Some(Step::BanReview),
+        other => {
+            // A timeout carries its length; the longest timeout Discord accepts is
+            // 28 days, and a timeout of zero is no timeout at all.
+            let secs_text = other.strip_prefix("timeout:")?;
+            let secs = parse_u32_canonical(secs_text)?;
+            if secs == 0 || secs > MAX_TIMEOUT_SECS {
+                return None;
+            }
+            Some(Step::Timeout(u64::from(secs)))
+        }
+    }
 }
 
 /// Parses a plain decimal number written without padding.
 fn parse_u32_canonical(text: &str) -> Option<u32> {
-    todo!()
+    // Plain ASCII digits only: no sign, no Unicode digit, no padding. A number that is
+    // written two ways (`7` and `07`) is two numbers to whoever reads the config.
+    if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if text.len() > 1 && text.starts_with('0') {
+        return None;
+    }
+    text.parse().ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -188,12 +253,84 @@ fn parse_u32_canonical(text: &str) -> Option<u32> {
 
 /// Counts the warnings that count and returns the highest rung reached.
 pub fn advise(settings: &EscalationSettings, facts: &[CaseFact], now: i64) -> AdviceReport {
-    todo!()
+    // Off (and an empty ladder) recommends nothing at all: the advisor ships off.
+    if settings.mode == Mode::Off || settings.rungs.is_empty() {
+        return AdviceReport {
+            advice: Advice::None,
+            ignored_cases: 0,
+        };
+    }
+    // The case history is bounded: the first MAX_CASES facts are read, the rest are
+    // counted and never looked at.
+    let used = facts.len().min(MAX_CASES);
+    let ignored_cases = facts.len() - used;
+    let read = &facts[..used];
+
+    // A case that claims to be from the future is a clock anomaly, not a fact. The
+    // advice is blocked rather than guessed at: a wrong clock must not punish anyone.
+    if read.iter().any(|c| c.created_at > now) {
+        return AdviceReport {
+            advice: Advice::None,
+            ignored_cases,
+        };
+    }
+
+    // The highest rung that is reached wins. The ladder's counts strictly increase,
+    // so the highest count reached is the last rung that was earned.
+    let mut best: Option<(Rung, u32)> = None;
+    for rung in &settings.rungs {
+        let window_secs = i64::from(rung.window_days).saturating_mul(SECONDS_PER_DAY);
+        let count = read
+            .iter()
+            .filter(|case| counts_for(case, now, window_secs))
+            .count() as u32;
+        // Exactly at the threshold counts; one below does not.
+        if count < rung.warn_count {
+            continue;
+        }
+        if best.is_none_or(|(prev, _)| rung.warn_count > prev.warn_count) {
+            best = Some((*rung, count));
+        }
+    }
+
+    let advice = match best {
+        None => Advice::None,
+        Some((rung, count)) => Advice::Recommend {
+            step: rung.step,
+            warn_count: count,
+            threshold: rung.warn_count,
+            window_days: rung.window_days,
+            // Shadow is a dry run: the advice is marked so the runtime does not apply it.
+            shadow: settings.mode == Mode::Shadow,
+        },
+    };
+    AdviceReport {
+        advice,
+        ignored_cases,
+    }
 }
 
 /// True when this case counts toward a window.
 fn counts_for(case: &CaseFact, now: i64, window_secs: i64) -> bool {
-    todo!()
+    // A pardoned case never counts, however recent it is.
+    if case.pardoned {
+        return false;
+    }
+    // Only warnings count: the ladder counts warnings, so a timeout or a note is not
+    // a warning and must not be counted as one.
+    if case.kind != Action::Warn {
+        return false;
+    }
+    // An expired case never counts. The expiry is exclusive: a case that expires
+    // exactly now is over.
+    if let Some(expires_at) = case.expires_at {
+        if expires_at <= now {
+            return false;
+        }
+    }
+    // The window edge is inclusive: a warning exactly window_secs old still counts.
+    let age = now.saturating_sub(case.created_at);
+    age <= window_secs
 }
 
 #[cfg(test)]
@@ -209,27 +346,20 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        move |key: &str| {
-            owned
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone())
-        }
+        move |key: &str| owned.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
     }
 
     fn live(ladder: &str) -> EscalationSettings {
-        parse_settings(&lookup(&[(KEY_MODE, "live"), (KEY_LADDER, ladder)]))
-            .expect("ladder parses")
+        parse_settings(lookup(&[(KEY_MODE, "live"), (KEY_LADDER, ladder)])).expect("ladder parses")
     }
 
     fn shadow(ladder: &str) -> EscalationSettings {
-        parse_settings(&lookup(&[(KEY_MODE, "shadow"), (KEY_LADDER, ladder)]))
+        parse_settings(lookup(&[(KEY_MODE, "shadow"), (KEY_LADDER, ladder)]))
             .expect("ladder parses")
     }
 
     fn off(ladder: &str) -> EscalationSettings {
-        parse_settings(&lookup(&[(KEY_MODE, "off"), (KEY_LADDER, ladder)]))
-            .expect("ladder parses")
+        parse_settings(lookup(&[(KEY_MODE, "off"), (KEY_LADDER, ladder)])).expect("ladder parses")
     }
 
     /// A warning created `age` seconds before `now`, never expiring.
@@ -260,7 +390,7 @@ mod tests {
 
     #[test]
     fn mode_defaults_to_off_when_unset() {
-        let s = parse_settings(&lookup(&[])).expect("empty settings parse");
+        let s = parse_settings(lookup(&[])).expect("empty settings parse");
         assert_eq!(s.mode, Mode::Off);
         assert!(s.rungs.is_empty());
     }
@@ -268,16 +398,16 @@ mod tests {
     #[test]
     fn an_unknown_mode_reads_as_off() {
         for raw in ["livee", "true", "1", "on", "enabled", "", "  "] {
-            let s = parse_settings(&lookup(&[(KEY_MODE, raw)])).expect("mode parses");
+            let s = parse_settings(lookup(&[(KEY_MODE, raw)])).expect("mode parses");
             assert_eq!(s.mode, Mode::Off, "mode {raw:?} must read as off");
         }
     }
 
     #[test]
     fn mode_is_case_insensitive_and_trimmed() {
-        let s = parse_settings(&lookup(&[(KEY_MODE, "  LIVE  ")])).expect("mode parses");
+        let s = parse_settings(lookup(&[(KEY_MODE, "  LIVE  ")])).expect("mode parses");
         assert_eq!(s.mode, Mode::Live);
-        let s = parse_settings(&lookup(&[(KEY_MODE, "Shadow")])).expect("mode parses");
+        let s = parse_settings(lookup(&[(KEY_MODE, "Shadow")])).expect("mode parses");
         assert_eq!(s.mode, Mode::Shadow);
     }
 
@@ -312,7 +442,7 @@ mod tests {
         assert_eq!(s.rungs.len(), 6);
         let seven = "1:1=note|2:1=note|3:1=note|4:1=note|5:1=note|6:1=note|7:1=note";
         assert_eq!(
-            parse_settings(&lookup(&[(KEY_MODE, "live"), (KEY_LADDER, seven)]))
+            parse_settings(lookup(&[(KEY_MODE, "live"), (KEY_LADDER, seven)]))
                 .unwrap_err()
                 .key(),
             KEY_LADDER
@@ -324,7 +454,7 @@ mod tests {
         // Equal counts are refused.
         let equal = "3:7=note|3:7=note";
         assert_eq!(
-            parse_settings(&lookup(&[(KEY_MODE, "live"), (KEY_LADDER, equal)]))
+            parse_settings(lookup(&[(KEY_MODE, "live"), (KEY_LADDER, equal)]))
                 .unwrap_err()
                 .key(),
             KEY_LADDER
@@ -332,7 +462,7 @@ mod tests {
         // Decreasing counts are refused.
         let decreasing = "5:7=note|4:7=note";
         assert_eq!(
-            parse_settings(&lookup(&[(KEY_MODE, "live"), (KEY_LADDER, decreasing)]))
+            parse_settings(lookup(&[(KEY_MODE, "live"), (KEY_LADDER, decreasing)]))
                 .unwrap_err()
                 .key(),
             KEY_LADDER
@@ -358,7 +488,7 @@ mod tests {
             "=note",
             "3:7=note|4:7=note|5:7=note|6:7=note|7:7=note|8:7=note|9:7=note",
         ] {
-            let err = parse_settings(&lookup(&[(KEY_MODE, "live"), (KEY_LADDER, bad)]))
+            let err = parse_settings(lookup(&[(KEY_MODE, "live"), (KEY_LADDER, bad)]))
                 .expect_err("malformed ladder must be refused");
             assert_eq!(err.key(), KEY_LADDER, "ladder {bad:?}");
         }
@@ -367,7 +497,7 @@ mod tests {
     #[test]
     fn a_malformed_ladder_refuses_the_whole_key_not_just_the_entry() {
         // The good first entry must not survive.
-        let err = parse_settings(&lookup(&[
+        let err = parse_settings(lookup(&[
             (KEY_MODE, "live"),
             (KEY_LADDER, "3:7=note|4:7=bogus"),
         ]))
@@ -381,15 +511,15 @@ mod tests {
         assert_eq!(live("1:1=note").rungs[0].window_days, 1);
         assert_eq!(live("1:365=note").rungs[0].window_days, 365);
         // 0 days and 366 days are refused.
-        assert!(parse_settings(&lookup(&[(KEY_MODE, "live"), (KEY_LADDER, "1:0=note")])).is_err());
-        assert!(parse_settings(&lookup(&[(KEY_MODE, "live"), (KEY_LADDER, "1:366=note")])).is_err());
+        assert!(parse_settings(lookup(&[(KEY_MODE, "live"), (KEY_LADDER, "1:0=note")])).is_err());
+        assert!(parse_settings(lookup(&[(KEY_MODE, "live"), (KEY_LADDER, "1:366=note")])).is_err());
     }
 
     #[test]
     fn a_padded_count_is_refused() {
         for bad in ["01:7=note", "1:07=note", "3:7=timeout:0600"] {
             assert!(
-                parse_settings(&lookup(&[(KEY_MODE, "live"), (KEY_LADDER, bad)])).is_err(),
+                parse_settings(lookup(&[(KEY_MODE, "live"), (KEY_LADDER, bad)])).is_err(),
                 "ladder {bad:?}"
             );
         }
@@ -397,7 +527,7 @@ mod tests {
 
     #[test]
     fn an_unset_ladder_is_an_empty_ladder() {
-        let s = parse_settings(&lookup(&[(KEY_MODE, "live")])).expect("settings parse");
+        let s = parse_settings(lookup(&[(KEY_MODE, "live")])).expect("settings parse");
         assert!(s.rungs.is_empty());
     }
 
@@ -405,7 +535,7 @@ mod tests {
     fn a_bad_value_names_the_key_only_and_never_echoes_the_value() {
         let secret = "S3CR3T";
         let ladder = format!("3:7=note|4:7={secret}");
-        let s = parse_settings(&lookup(&[(KEY_MODE, "live"), (KEY_LADDER, &ladder)]))
+        let s = parse_settings(lookup(&[(KEY_MODE, "live"), (KEY_LADDER, &ladder)]))
             .expect_err("malformed ladder must be refused");
         assert_eq!(s.key(), KEY_LADDER);
         let shown = format!("{s:?} {s}");
@@ -677,7 +807,7 @@ mod tests {
     fn a_huge_or_empty_setting_value_does_not_panic() {
         let long = "x".repeat(10_000);
         for value in [long, String::new(), "||".repeat(500)] {
-            let _ = parse_settings(&lookup(&[(KEY_MODE, &value), (KEY_LADDER, &value)]));
+            let _ = parse_settings(lookup(&[(KEY_MODE, &value), (KEY_LADDER, &value)]));
         }
     }
 
@@ -711,14 +841,17 @@ mod tests {
     fn no_id_name_or_text_reaches_a_debug_or_display_output() {
         let secret = "S3CR3T";
         let ladder = format!("3:7=note|4:7={secret}");
-        let s = parse_settings(&lookup(&[(KEY_MODE, "live"), (KEY_LADDER, &ladder)]))
+        let s = parse_settings(lookup(&[(KEY_MODE, "live"), (KEY_LADDER, &ladder)]))
             .expect_err("malformed ladder must be refused");
-        let facts = vec![CaseFact {
-            kind: Action::Warn,
-            created_at: NOW,
-            expires_at: Some(NOW + 1),
-            pardoned: false,
-        }];
+        let facts = vec![
+            CaseFact {
+                kind: Action::Warn,
+                created_at: NOW,
+                expires_at: Some(NOW + 1),
+                pardoned: false,
+            };
+            3
+        ];
         let report = advise(&live("3:7=note"), &facts, NOW);
         let shown = format!("{s:?} {s} {report:?} {facts:?} {:?}", facts[0]);
         assert!(!shown.contains(secret), "leaked the value: {shown}");
@@ -786,7 +919,10 @@ mod tests {
                     shadow,
                     ..
                 } => {
-                    assert!(warn_count >= threshold, "count {warn_count} < threshold {threshold}");
+                    assert!(
+                        warn_count >= threshold,
+                        "count {warn_count} < threshold {threshold}"
+                    );
                     assert!((MIN_WINDOW_DAYS..=MAX_WINDOW_DAYS).contains(&window_days));
                     assert!(!shadow, "a live ladder must not shadow");
                     // The counted warnings really are inside the window.
