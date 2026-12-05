@@ -17,7 +17,7 @@ text wrote 49 by arithmetic slip, with no padding field):
 | 9      | 1   | purpose    | `1` = `verify`, `2` = `appeal`           |
 | 10..26 | 16  | nonce      | 16-byte nonce (all-zero refused)         |
 | 26..34 | 8   | issued_at  | Unix seconds (`i64` BE)                  |
-| 34..42 | 8   | expires_at | Unix seconds (`i64` BE, `> issued_at`)   |
+| 34..42 | 8   | expires_at | Unix seconds (`i64` BE, 30–900 s after issue) |
 
 MAC: HMAC-SHA256 (`ring::hmac`, constant-time `ring::hmac::verify`) over
 `b"skynet-challenge-v1\0" || payload`. Key length: `32..=128` bytes (`too_short` /
@@ -38,7 +38,9 @@ this repo).
    `malformed` (uppercase hex refused).
 3. Constant-time MAC verification -> `bad_signature`.
 4. Payload version byte `== 1` and structural claims (`subject != 0`, known
-   purpose byte, non-zero nonce, `expires_at > issued_at`) -> `malformed`.
+   purpose byte, non-zero nonce, checked `expires_at - issued_at` in `30..=900`)
+   -> `malformed`. This rejects out-of-range signed lifetimes without changing
+   the wire format or the lifetimes produced by `issue`.
 5. Expected purpose -> `wrong_purpose`.
 6. Expected subject (when `Some`) -> `wrong_subject`.
 7. Future skew: `issued_at > now + 5` -> `not_yet_valid` (5 s ahead accepted).
@@ -46,12 +48,27 @@ this repo).
 
 ## Single-use replay protection
 
-`UsedNonces` remembers consumed `(subject, nonce)` pairs until `expires_at` and
-sweeps expired entries on every `consume` call. Hard capacity is `10_000`
-unexpired entries (`UsedNonces::CAPACITY`). When full of unexpired entries,
-`consume` fails closed with `used_set_full` and never accepts what it cannot
-record. Callers MUST use `verify_and_consume` for real actions (failed verifies
-never burn a nonce); `verify` alone is for display or inspection only.
+`UsedNonces` remembers consumed `(subject, nonce)` pairs until `expires_at`.
+It keeps a high-water timestamp across explicit sweeps and consumes that reach
+the sweep step, even when empty. A `consume` below that timestamp fails closed
+with `replayed` without modifying the table; equal timestamps are allowed. A
+sweep with an earlier timestamp cannot lower the high-water mark. Runtime
+callers must cross-check clock readings before passing them in: a forward jump
+can block consumption until the trusted clock catches up.
+
+At a nondecreasing `now`, `consume` first sweeps expired entries. It refuses
+claims with `expires_at <= now` as `expired`, including claims obtained from an
+earlier `verify`. It refuses duplicate live `(subject, nonce)` pairs as
+`replayed`. A new pair fails closed with `used_set_full` if there are already
+`10_000` unexpired entries globally (`UsedNonces::CAPACITY`) or `100` for that
+subject across both purposes (`UsedNonces::PER_SUBJECT_CAPACITY`). Expiry frees
+both kinds of capacity. A valid token can therefore be refused at the subject
+quota without blocking other subjects that still have global room. The table
+never accepts a claim it cannot record.
+
+Callers MUST use `verify_and_consume` for real actions (failed verifies never
+burn a nonce); `verify` alone is for display or inspection only. Per-subject
+issuance rate limits belong in the web service, not in this policy.
 
 ## Privacy and non-goals
 
