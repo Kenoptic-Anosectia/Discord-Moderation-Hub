@@ -7,13 +7,13 @@ Files: `src/log_routing/shadow.rs` — `Outcome`, `Counts`, `Aggregate`, `Shadow
 `hour_bucket`, and the unit tests. `src/log_routing/mod.rs` — adds `pub mod shadow;` beside the
 existing `pub mod events;`.
 
-`ShadowCounter::observe(Decision)` counts what the pure policy
-(`policy::decide`) decided; `ShadowCounter::aggregate(now)` hands out one aggregate per hour.
+`ShadowCounter::observe(Decision)` counts what the pure policy (`policy::decide`) decided;
+`ShadowCounter::aggregate(now)` hands out one aggregate per hour.
 
 - The counter runs in `shadow` mode only. In `off` and `live` it observes nothing and emits
   nothing, so it can never stand in for the live path.
 - `Decision::Send` is counted as `would_send`; `Decision::Drop(reason)` is counted under that
-  reason's stable code. The channel id of a send is never kept.
+  reason's stable code. The destination of a send is never kept.
 - The clock is injected: the hour comes in with the call as `now` (unix seconds). The hour
   bucket is `now / 3600`, rounded toward negative infinity.
 - One aggregate per hour: the first call opens the window and reports nothing; the first call in
@@ -24,9 +24,10 @@ existing `pub mod events;`.
 ## The exact output keys
 
 An aggregate holds `hour`, `would_send` and one `drop:<reason>` per drop reason that was
-counted. A reason that was never counted has no key at all. `keys()` returns them in a stable
-order (hour, would_send, then the drop reasons in the order of `DropReason::ALL`); `as_map()`
-returns the same set as a map; `Display` writes them as `key=value` pairs.
+counted. A reason that was never counted has no key at all. `keys()` returns them in the
+canonical order (hour, would_send, then the drop reasons in the order of `DropReason::ALL`);
+`value(key)` returns the value under one key; `Display` writes the line as `key=value` pairs in
+that same order.
 
 The twelve drop reasons keep the policy's stable codes: `mode_off`, `foreign_guild`,
 `private_source`, `event_disabled`, `not_in_preset`, `ignored_channel`, `ignored_category`,
@@ -35,13 +36,15 @@ The twelve drop reasons keep the policy's stable codes: `mode_off`, `foreign_gui
 ## Verification
 
 - Counts are taken from `policy::decide`: a sent event counts as `would_send`, a foreign guild
-  and a private source count under their own reasons.
-- A mapped fixture (`events::map` -> `policy::decide`) is driven into the counter and counted.
-- `off` and `live` are driven through `observe` and `aggregate`: no count and no aggregate,
-  at any hour.
+  and a private source count under their own reasons. A mapped fixture (`events::map` ->
+  `policy::decide`) drives the same path.
+- `off` and `live` are driven through `observe` and `aggregate`: no count and no aggregate, at
+  any hour.
 - The hourly emission is asserted: one aggregate at the hour boundary, none before it, none
   again in the same hour, and the counts of an emitted hour are reset.
-- The exact key set is asserted, both for a mixed hour and for an empty hour.
+- Every drop reason is counted under its own key, and the exact key set is asserted for both a
+  mixed hour and an empty hour. The emitted line is asserted key by key.
 - A sentinel test asserts that `Debug`, `Display` and the emitted line contain no channel id,
-  actor id, role id, name or message text.
-- Determinism, totality and the uniqueness of the drop-reason codes are checked.
+  actor id, role id, name or message text, and that two sends to different channels are
+  counted identically, so no destination survives.
+- Determinism, totality and the width of the hour bucket are checked.

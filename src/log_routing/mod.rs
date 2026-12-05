@@ -12,4 +12,3 @@
 pub mod events;
 pub mod extended;
 pub mod policy;
-pub mod shadow;
