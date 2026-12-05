@@ -9,4 +9,5 @@
 //! allow below.
 #![allow(dead_code)] // wired by a later card
 
+pub mod events;
 pub mod policy;
