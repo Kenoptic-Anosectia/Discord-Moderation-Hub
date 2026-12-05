@@ -158,10 +158,17 @@ pub const KNOWN_KEYS: &[&str] = &[
     "TICKET_RET_TIER_DAYS",
     "VC_CATEGORY_ID",
     "VC_CREATE_COOLDOWN_SECS",
+    "VC_DEFAULT_NAME",
     "VC_EMPTY_GRACE_SECS",
     "VC_HUB_CHANNEL_IDS",
+    "VC_JOIN_REQUEST_COOLDOWN_SECS",
     "VC_MAX_ROOMS",
     "VC_MODE",
+    "VC_OVERRIDE_ROLE_IDS",
+    "VC_PER_USER_CAP",
+    "VC_RENAME_BUDGET",
+    "VC_RENAME_WINDOW_SECS",
+    "VC_SETUP_TIMEOUT_SECS",
     "VC_SORT_MAX_MOVES_PER_RUN",
     "VC_SORT_MODE",
     "VC_SORT_ORDER",
@@ -173,16 +180,6 @@ pub const KNOWN_KEYS: &[&str] = &[
     "VERIFY_MODE",
     "VERIFY_PENDING_TIMEOUT_HOURS",
     "VERIFY_YOUNG_ACCOUNT_DAYS",
-    "VOICE_ROOMS_MODE",
-    "VOICE_ROOM_CATEGORY_ID",
-    "VOICE_ROOM_CREATE_COOLDOWN_SECS",
-    "VOICE_ROOM_DEFAULT_NAME",
-    "VOICE_ROOM_EMPTY_GRACE_SECS",
-    "VOICE_ROOM_GLOBAL_CAP",
-    "VOICE_ROOM_HUB_CHANNEL_ID",
-    "VOICE_ROOM_PER_USER_CAP",
-    "VOICE_ROOM_RENAME_BUDGET",
-    "VOICE_ROOM_RENAME_WINDOW_SECS",
     "WELCOME_CHANNEL_ID",
     "WELCOME_CHANNEL_LINKS",
     "WELCOME_MODE",
@@ -228,12 +225,16 @@ mod tests {
         ("VOICE_ROOM_RENAME_BUDGET", "VC_RENAME_BUDGET"),
         ("VOICE_ROOM_RENAME_WINDOW_SECS", "VC_RENAME_WINDOW_SECS"),
         ("SETUP_TIMEOUT_SECS", "VC_SETUP_TIMEOUT_SECS"),
-        ("JOIN_REQUEST_COOLDOWN_SECS", "VC_JOIN_REQUEST_COOLDOWN_SECS"),
+        (
+            "JOIN_REQUEST_COOLDOWN_SECS",
+            "VC_JOIN_REQUEST_COOLDOWN_SECS",
+        ),
         ("VOICE_OVERRIDE_ROLE_IDS", "VC_OVERRIDE_ROLE_IDS"),
     ];
 
     /// The voice-room keys that were already `VC_*` and are not renamed.
-    const VC_KEYS_ALREADY_PREFIXED: &[&str] = &["VC_SORT_MAX_MOVES_PER_RUN", "VC_SORT_MODE", "VC_SORT_ORDER"];
+    const VC_KEYS_ALREADY_PREFIXED: &[&str] =
+        &["VC_SORT_MAX_MOVES_PER_RUN", "VC_SORT_MODE", "VC_SORT_ORDER"];
 
     /// Every `VC_*` key there must be, sorted.
     const EXPECTED_VC_KEYS: &[&str] = &[
@@ -259,7 +260,12 @@ mod tests {
     fn example_assignment_keys() -> Vec<&'static str> {
         EXAMPLE
             .lines()
-            .filter_map(|line| line.trim_start().trim_start_matches('#').trim_start().split_once('='))
+            .filter_map(|line| {
+                line.trim_start()
+                    .trim_start_matches('#')
+                    .trim_start()
+                    .split_once('=')
+            })
             .map(|(key, _)| key.trim())
             .collect()
     }
@@ -318,17 +324,27 @@ mod tests {
                         .is_some_and(|(key, _)| key.trim() == *new)
                 })
                 .expect("example line");
-            assert!(line.starts_with("# "), "{new}: example line is not commented");
+            assert!(
+                line.starts_with("# "),
+                "{new}: example line is not commented"
+            );
         }
         for key in VC_KEYS_ALREADY_PREFIXED {
-            assert!(KNOWN_KEYS.binary_search(key).is_ok(), "{key}: not registered");
+            assert!(
+                KNOWN_KEYS.binary_search(key).is_ok(),
+                "{key}: not registered"
+            );
             assert!(
                 doc_has_table_row(DOC_SORTING, key),
                 "{key}: missing from VOICE-ROOM-SORTING.md"
             );
             assert_eq!(example.iter().filter(|k| *k == key).count(), 1, "{key}");
         }
-        for key in ["VC_SETUP_TIMEOUT_SECS", "VC_JOIN_REQUEST_COOLDOWN_SECS", "VC_OVERRIDE_ROLE_IDS"] {
+        for key in [
+            "VC_SETUP_TIMEOUT_SECS",
+            "VC_JOIN_REQUEST_COOLDOWN_SECS",
+            "VC_OVERRIDE_ROLE_IDS",
+        ] {
             assert!(
                 doc_has_table_row(DOC_STATES, key),
                 "{key}: missing from VOICE-ROOM-STATES.md"
@@ -344,15 +360,22 @@ mod tests {
             .filter(|key| key.starts_with("VC_"))
             .collect();
         assert_eq!(registered, EXPECTED_VC_KEYS);
-        // The mapping covers every non-sort key exactly once, and no replacement is a retired name.
+        // Every replacement is a different key (the global cap merges into the existing
+        // `VC_MAX_ROOMS`, not into another retired name), so the table has no duplicate target.
         let mut targets: Vec<&str> = VOICE_KEY_MAP.iter().map(|(_, new)| *new).collect();
         targets.sort_unstable();
         targets.dedup();
-        assert_eq!(targets.len(), VOICE_KEY_MAP.len() - 1, "only the global cap merges");
+        assert_eq!(targets.len(), VOICE_KEY_MAP.len(), "duplicate target");
         for new in targets.iter().chain(VC_KEYS_ALREADY_PREFIXED) {
-            assert!(EXPECTED_VC_KEYS.contains(new), "{new} is not an expected VC_ key");
+            assert!(
+                EXPECTED_VC_KEYS.contains(new),
+                "{new} is not an expected VC_ key"
+            );
         }
-        assert_eq!(targets.len() + VC_KEYS_ALREADY_PREFIXED.len(), EXPECTED_VC_KEYS.len());
+        assert_eq!(
+            targets.len() + VC_KEYS_ALREADY_PREFIXED.len(),
+            EXPECTED_VC_KEYS.len()
+        );
         assert!(VOICE_KEY_MAP.iter().all(|(old, new)| old != new));
     }
 
@@ -367,10 +390,10 @@ mod tests {
             config::KEY_MAX_ROOMS,
             config::KEY_EMPTY_GRACE_SECS,
             policy::KEY_MODE,
-            policy::KEY_HUB_CHANNEL_ID,
+            policy::KEY_HUB_CHANNEL_IDS,
             policy::KEY_CATEGORY_ID,
             policy::KEY_PER_USER_CAP,
-            policy::KEY_GLOBAL_CAP,
+            policy::KEY_MAX_ROOMS,
             policy::KEY_CREATE_COOLDOWN_SECS,
             policy::KEY_EMPTY_GRACE_SECS,
             policy::KEY_DEFAULT_NAME,
@@ -380,7 +403,10 @@ mod tests {
             sorting::KEY_ORDER,
             sorting::KEY_MAX_MOVES_PER_RUN,
         ] {
-            assert!(KNOWN_KEYS.binary_search(&key).is_ok(), "{key}: not registered");
+            assert!(
+                KNOWN_KEYS.binary_search(&key).is_ok(),
+                "{key}: not registered"
+            );
             assert!(EXPECTED_VC_KEYS.contains(&key), "{key}: not a VC_ key");
         }
     }

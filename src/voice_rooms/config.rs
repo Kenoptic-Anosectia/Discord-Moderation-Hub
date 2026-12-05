@@ -17,6 +17,9 @@ pub const KEY_CATEGORY_ID: &str = "VC_CATEGORY_ID";
 /// Environment key holding the per-member create cooldown in seconds.
 pub const KEY_CREATE_COOLDOWN_SECS: &str = "VC_CREATE_COOLDOWN_SECS";
 /// Environment key holding the maximum number of tracked rooms.
+///
+/// Also the policy's global cap: the retired `VOICE_ROOM_GLOBAL_CAP` merged into this key
+/// (`policy::KEY_MAX_ROOMS`).
 pub const KEY_MAX_ROOMS: &str = "VC_MAX_ROOMS";
 /// Environment key holding the empty-room grace period in seconds.
 pub const KEY_EMPTY_GRACE_SECS: &str = "VC_EMPTY_GRACE_SECS";

@@ -32,9 +32,13 @@ key and a stable kind; VC2b must disable this flow on error and honor inherited 
 
 | Key | Default | Accepted |
 | --- | --- | --- |
-| `SETUP_TIMEOUT_SECS` | 120 | 30..=900 seconds |
-| `JOIN_REQUEST_COOLDOWN_SECS` | 60 | 10..=3600 seconds |
-| `VOICE_OVERRIDE_ROLE_IDS` | empty | At most 10 role entries across the two parsed lists |
+| `VC_SETUP_TIMEOUT_SECS` | 120 | 30..=900 seconds |
+| `VC_JOIN_REQUEST_COOLDOWN_SECS` | 60 | 10..=3600 seconds |
+| `VC_OVERRIDE_ROLE_IDS` | empty | At most 10 role entries across the two parsed lists |
+
+All three keys are registered in `KNOWN_KEYS` and carry the `VC_` prefix (owner decision Q5). They
+were `SETUP_TIMEOUT_SECS`, `JOIN_REQUEST_COOLDOWN_SECS` and `VOICE_OVERRIDE_ROLE_IDS`; the old
+names are not read and have no alias (see `VOICE-ROOMS.md`, "Before and after").
 
 Role syntax: `staff:101,102;music_bot:103` (either group may be omitted). An untagged CSV
 uses the non-staff class. IDs are deduplicated within each group; staff wins if both match.

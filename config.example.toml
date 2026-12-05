@@ -234,7 +234,7 @@
 # Exclude channels/categories by comma-separated IDs; default empty; bad list refuses settings.
 # STARBOARD_EXCLUDED_CHANNEL_IDS = "123456789012345678"
 
-# Voice rooms: runtime configuration parser
+# Voice rooms: every voice-room setting uses the VC_ prefix (the older VOICE_ROOM names are retired, no aliases)
 # Room runtime mode: off (default), shadow, live; unknown or incomplete setup stays inactive.
 # VC_MODE = "off"
 # Comma-separated hubs a member can join to request a room; default empty; bad list refuses settings.
@@ -243,32 +243,28 @@
 # VC_CATEGORY_ID = "123456789012345678"
 # Seconds between room creations (0–86400); default 30; invalid refuses settings.
 # VC_CREATE_COOLDOWN_SECS = "30"
-# Maximum open rooms (1–500); default 25; invalid refuses settings.
+# Maximum open rooms, also the policy's guild-wide cap (1–500); default 25; invalid refuses settings.
 # VC_MAX_ROOMS = "25"
-# Seconds before cleaning up an empty room (0–3600); default 10; invalid refuses settings.
+# Seconds before cleaning up an empty room (0–3600); default 10 in the runtime, 60 in the claim policy; invalid refuses settings.
 # VC_EMPTY_GRACE_SECS = "10"
 
-# Voice rooms: policy-only names (not read by the VC parser)
-# Policy mode is documented as off by default; no lookup reads this name, so it cannot enable rooms.
-# VOICE_ROOMS_MODE = "off"
-# Hub to join to ask for a room; default unset; without a hub the policy creates nothing.
-# VOICE_ROOM_HUB_CHANNEL_ID = "123456789012345678"
-# Destination category; default unset; without a category the policy creates nothing.
-# VOICE_ROOM_CATEGORY_ID = "123456789012345678"
+# Voice rooms: policy settings (documented defaults; the runtime parser does not read these yet)
 # Rooms allowed per owner; policy default 1; at the cap, creation is refused.
-# VOICE_ROOM_PER_USER_CAP = "1"
-# Rooms allowed across the guild; policy default 25; at the cap, creation is refused.
-# VOICE_ROOM_GLOBAL_CAP = "25"
-# Wait between creations in seconds; policy default 30; creation during the wait is refused.
-# VOICE_ROOM_CREATE_COOLDOWN_SECS = "30"
-# Empty-room cleanup grace in seconds; policy default 60; negative grace prevents cleanup.
-# VOICE_ROOM_EMPTY_GRACE_SECS = "60"
+# VC_PER_USER_CAP = "1"
 # Fallback after sanitizing a name; policy default Voice Room; an empty sanitized fallback uses that default.
-# VOICE_ROOM_DEFAULT_NAME = "Voice Room"
+# VC_DEFAULT_NAME = "Voice Room"
 # Renames permitted per room per window; policy default 2; exhausted budget refuses renames.
-# VOICE_ROOM_RENAME_BUDGET = "2"
+# VC_RENAME_BUDGET = "2"
 # Rename window in seconds; policy default 600; negative window refuses renames.
-# VOICE_ROOM_RENAME_WINDOW_SECS = "600"
+# VC_RENAME_WINDOW_SECS = "600"
+
+# Voice rooms: setup and join requests
+# Seconds to name a new room before the default name is kept (30–900); default 120; invalid refuses settings.
+# VC_SETUP_TIMEOUT_SECS = "120"
+# Seconds a denied member waits before asking again (10–3600); default 60; invalid refuses settings.
+# VC_JOIN_REQUEST_COOLDOWN_SECS = "60"
+# Roles that bypass room closures: staff:ID,ID;music_bot:ID,ID (at most 10 in total); default empty; bad list refuses settings.
+# VC_OVERRIDE_ROLE_IDS = "staff:123456789012345678;music_bot:123456789012345678"
 
 # Alt signals
 # Alt-signal policy mode: off (default), shadow, live; unknown is off.

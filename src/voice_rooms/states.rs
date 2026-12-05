@@ -9,9 +9,12 @@ use crate::settings::{parse_duration_secs, parse_id_list, Mode, SettingError};
 const MAX_PENDING: usize = 10;
 const MAX_OVERRIDE_ROLES: usize = 10;
 const REQUEST_LIFETIME_SECS: i64 = 120;
-const KEY_SETUP_TIMEOUT: &str = "SETUP_TIMEOUT_SECS";
-const KEY_JOIN_COOLDOWN: &str = "JOIN_REQUEST_COOLDOWN_SECS";
-const KEY_OVERRIDE_ROLES: &str = "VOICE_OVERRIDE_ROLE_IDS";
+// Owner decision Q5: `VC_*` is the only voice-room key family; the unprefixed names these
+// replaced (`SETUP_TIMEOUT_SECS`, `JOIN_REQUEST_COOLDOWN_SECS`, `VOICE_OVERRIDE_ROLE_IDS`) are
+// not read and have no alias. All three are registered in `KNOWN_KEYS`.
+const KEY_SETUP_TIMEOUT: &str = "VC_SETUP_TIMEOUT_SECS";
+const KEY_JOIN_COOLDOWN: &str = "VC_JOIN_REQUEST_COOLDOWN_SECS";
+const KEY_OVERRIDE_ROLES: &str = "VC_OVERRIDE_ROLE_IDS";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RoomFlags {
@@ -1445,7 +1448,10 @@ mod tests {
             (KEY_OVERRIDE_ROLES, "VC_OVERRIDE_ROLE_IDS"),
         ] {
             assert_eq!(key, name);
-            assert!(KNOWN_KEYS.binary_search(&key).is_ok(), "{key}: not registered");
+            assert!(
+                KNOWN_KEYS.binary_search(&key).is_ok(),
+                "{key}: not registered"
+            );
         }
     }
 
@@ -1461,8 +1467,15 @@ mod tests {
             let s = settings(old, "999999999").expect("a retired name is ignored, not refused");
             let d = Settings::default();
             assert_eq!(s.setup_timeout_secs, d.setup_timeout_secs, "{old}");
-            assert_eq!(s.join_request_cooldown_secs, d.join_request_cooldown_secs, "{old}");
-            assert_eq!(s.overrides.classify(&[999_999_999]), Override::None, "{old}");
+            assert_eq!(
+                s.join_request_cooldown_secs, d.join_request_cooldown_secs,
+                "{old}"
+            );
+            assert_eq!(
+                s.overrides.classify(&[999_999_999]),
+                Override::None,
+                "{old}"
+            );
         }
     }
 

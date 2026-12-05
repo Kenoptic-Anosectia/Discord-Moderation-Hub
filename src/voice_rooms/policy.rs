@@ -33,46 +33,59 @@
 use std::collections::HashMap;
 use std::fmt;
 
+// Key names (owner decision Q5): `VC_*` is the only voice-room key family. The retired
+// `VOICE_ROOMS_MODE` / `VOICE_ROOM_*` names have no alias. Keys that the runtime in
+// `super::config` also reads share its name and its parser limits; where the two disagreed,
+// the stricter documented limit applies (see `docs/verification/VOICE-ROOMS.md`).
+
 /// Environment key that switches the feature on.
 ///
-/// Default: `off`. Read by the wiring card, not by this module.
-pub const KEY_MODE: &str = "VOICE_ROOMS_MODE";
-/// Environment key holding the hub channel id a member joins to ask for a room.
+/// Default: `off`. Read by the wiring card, not by this module. Same key as
+/// [`super::config::KEY_MODE`].
+pub const KEY_MODE: &str = "VC_MODE";
+/// Environment key holding the hub channel ids a member joins to ask for a room.
 ///
-/// Default: unset (the feature then has no hub and creates nothing).
-pub const KEY_HUB_CHANNEL_ID: &str = "VOICE_ROOM_HUB_CHANNEL_ID";
+/// Default: unset (the feature then has no hub and creates nothing). The value is a list
+/// (see [`super::config::KEY_HUB_CHANNEL_IDS`]); this policy takes one hub id, so the wiring
+/// card passes the id of the hub the join happened in.
+pub const KEY_HUB_CHANNEL_IDS: &str = "VC_HUB_CHANNEL_IDS";
 /// Environment key holding the category id the rooms are created in.
 ///
 /// Default: unset (the feature then has no category and creates nothing).
-pub const KEY_CATEGORY_ID: &str = "VOICE_ROOM_CATEGORY_ID";
+pub const KEY_CATEGORY_ID: &str = "VC_CATEGORY_ID";
 /// Environment key holding how many rooms one member may own at the same time.
 ///
 /// Default: [`DEFAULT_PER_USER_CAP`].
-pub const KEY_PER_USER_CAP: &str = "VOICE_ROOM_PER_USER_CAP";
+pub const KEY_PER_USER_CAP: &str = "VC_PER_USER_CAP";
 /// Environment key holding how many rooms may exist at the same time.
 ///
-/// Default: [`DEFAULT_GLOBAL_CAP`].
-pub const KEY_GLOBAL_CAP: &str = "VOICE_ROOM_GLOBAL_CAP";
+/// Default: [`DEFAULT_GLOBAL_CAP`]. This is the same concept as the runtime's room cap, so the
+/// retired `VOICE_ROOM_GLOBAL_CAP` merged into [`super::config::KEY_MAX_ROOMS`]; accepted
+/// values are the runtime's `1..=500`.
+pub const KEY_MAX_ROOMS: &str = "VC_MAX_ROOMS";
 /// Environment key holding the create cooldown in seconds.
 ///
 /// Default: [`DEFAULT_CREATE_COOLDOWN_SECS`].
-pub const KEY_CREATE_COOLDOWN_SECS: &str = "VOICE_ROOM_CREATE_COOLDOWN_SECS";
+pub const KEY_CREATE_COOLDOWN_SECS: &str = "VC_CREATE_COOLDOWN_SECS";
 /// Environment key holding the empty-room grace period in seconds.
 ///
-/// Default: [`DEFAULT_EMPTY_GRACE_SECS`].
-pub const KEY_EMPTY_GRACE_SECS: &str = "VOICE_ROOM_EMPTY_GRACE_SECS";
+/// Default: [`DEFAULT_EMPTY_GRACE_SECS`] (60) for the claim/cleanup policy here; the runtime's
+/// own cleanup default is [`super::config::DEFAULT_EMPTY_GRACE_SECS`] (10). One key, two
+/// documented defaults (Directorate ruling in `VOICE-ROOMS-COMMANDS.md`); accepted values are
+/// the runtime's `0..=3600`.
+pub const KEY_EMPTY_GRACE_SECS: &str = "VC_EMPTY_GRACE_SECS";
 /// Environment key holding the name used when the cleaned name is empty.
 ///
 /// Default: [`DEFAULT_ROOM_NAME`].
-pub const KEY_DEFAULT_NAME: &str = "VOICE_ROOM_DEFAULT_NAME";
+pub const KEY_DEFAULT_NAME: &str = "VC_DEFAULT_NAME";
 /// Environment key holding how many renames one room may be given inside the window.
 ///
 /// Default: [`DEFAULT_RENAME_BUDGET`].
-pub const KEY_RENAME_BUDGET: &str = "VOICE_ROOM_RENAME_BUDGET";
+pub const KEY_RENAME_BUDGET: &str = "VC_RENAME_BUDGET";
 /// Environment key holding the width of the rename window in seconds.
 ///
 /// Default: [`DEFAULT_RENAME_WINDOW_SECS`].
-pub const KEY_RENAME_WINDOW_SECS: &str = "VOICE_ROOM_RENAME_WINDOW_SECS";
+pub const KEY_RENAME_WINDOW_SECS: &str = "VC_RENAME_WINDOW_SECS";
 
 /// Default number of rooms one member may own at the same time.
 pub const DEFAULT_PER_USER_CAP: usize = 1;
@@ -934,10 +947,10 @@ mod tests {
         // runtime's `VC_MAX_ROOMS` (one concept), and the hub is the list `VC_HUB_CHANNEL_IDS`.
         for (key, name) in [
             (KEY_MODE, "VC_MODE"),
-            (KEY_HUB_CHANNEL_ID, "VC_HUB_CHANNEL_IDS"),
+            (KEY_HUB_CHANNEL_IDS, "VC_HUB_CHANNEL_IDS"),
             (KEY_CATEGORY_ID, "VC_CATEGORY_ID"),
             (KEY_PER_USER_CAP, "VC_PER_USER_CAP"),
-            (KEY_GLOBAL_CAP, "VC_MAX_ROOMS"),
+            (KEY_MAX_ROOMS, "VC_MAX_ROOMS"),
             (KEY_CREATE_COOLDOWN_SECS, "VC_CREATE_COOLDOWN_SECS"),
             (KEY_EMPTY_GRACE_SECS, "VC_EMPTY_GRACE_SECS"),
             (KEY_DEFAULT_NAME, "VC_DEFAULT_NAME"),
@@ -945,7 +958,10 @@ mod tests {
             (KEY_RENAME_WINDOW_SECS, "VC_RENAME_WINDOW_SECS"),
         ] {
             assert_eq!(key, name);
-            assert!(KNOWN_KEYS.binary_search(&key).is_ok(), "{key}: not registered");
+            assert!(
+                KNOWN_KEYS.binary_search(&key).is_ok(),
+                "{key}: not registered"
+            );
         }
     }
 
@@ -954,13 +970,16 @@ mod tests {
         use crate::voice_rooms::config;
         assert_eq!(KEY_MODE, config::KEY_MODE);
         assert_eq!(KEY_CATEGORY_ID, config::KEY_CATEGORY_ID);
-        assert_eq!(KEY_GLOBAL_CAP, config::KEY_MAX_ROOMS);
+        assert_eq!(KEY_MAX_ROOMS, config::KEY_MAX_ROOMS);
         assert_eq!(KEY_CREATE_COOLDOWN_SECS, config::KEY_CREATE_COOLDOWN_SECS);
         assert_eq!(KEY_EMPTY_GRACE_SECS, config::KEY_EMPTY_GRACE_SECS);
-        assert_eq!(KEY_HUB_CHANNEL_ID, config::KEY_HUB_CHANNEL_IDS);
+        assert_eq!(KEY_HUB_CHANNEL_IDS, config::KEY_HUB_CHANNEL_IDS);
         // Same concept, same default: merging the global cap into `VC_MAX_ROOMS` moves nothing.
         assert_eq!(DEFAULT_GLOBAL_CAP as u64, config::DEFAULT_MAX_ROOMS);
-        assert_eq!(DEFAULT_CREATE_COOLDOWN_SECS as u64, config::DEFAULT_CREATE_COOLDOWN_SECS);
+        assert_eq!(
+            DEFAULT_CREATE_COOLDOWN_SECS as u64,
+            config::DEFAULT_CREATE_COOLDOWN_SECS
+        );
     }
 
     fn join(user_id: u64, at: i64) -> JoinEvent {
