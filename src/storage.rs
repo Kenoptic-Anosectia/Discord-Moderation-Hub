@@ -368,6 +368,69 @@ mod migration_inventory_tests {
     }
 
     #[test]
+    fn migration_inventory_ignores_commented_const_before_real_array() {
+        let source = r#"
+            // Previous const STEPS: &[Migration] = &[FIRST];
+            const STEPS: &[Migration] = &[FIRST, SECOND];
+            storage::migrate(conn, "known", STEPS);
+        "#;
+        assert_eq!(
+            check_calls(source, &BTreeMap::from([("known", Some(1))])),
+            Err(("known", Some(2)))
+        );
+    }
+
+    #[test]
+    fn migration_inventory_checks_call_with_interleaved_comments() {
+        let source = r#"
+            const STEPS: &[Migration] = &[FIRST];
+            storage /* explanation /* nested */ */ ::migrate(conn, "missing", STEPS);
+        "#;
+        assert_eq!(
+            check_calls(source, &BTreeMap::new()),
+            Err(("missing", Some(1)))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "keep storage::migrate calls qualified")]
+    fn migration_inventory_refuses_direct_function_import() {
+        let source = r#"
+            use crate::storage::migrate;
+            const STEPS: &[Migration] = &[FIRST];
+            migrate(conn, "missing", STEPS);
+        "#;
+        let _ = check_calls(source, &BTreeMap::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "keep storage::migrate calls qualified")]
+    fn migration_inventory_refuses_grouped_function_alias() {
+        let source = r#"
+            use crate::{storage::{Migration, migrate as run}};
+            const STEPS: &[Migration] = &[FIRST];
+            run(conn, "missing", STEPS);
+        "#;
+        let _ = check_calls(source, &BTreeMap::new());
+    }
+
+    #[test]
+    fn migration_inventory_ignores_non_code_calls() {
+        let source = r##"
+            const STEPS: &[Migration] = &[FIRST];
+            // See storage::migrate(conn, "missing", STEPS)
+            /* See storage::migrate(conn, "missing", STEPS) */
+            let _ = r#"See storage::migrate(conn, "missing", STEPS)"#;
+            let _ = "See storage::migrate(conn, \"missing\", STEPS)";
+            storage::migrate(conn, "known", STEPS);
+        "##;
+        assert_eq!(
+            check_calls(source, &BTreeMap::from([("known", Some(1))])),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn migration_inventory_distinguishes_legacy_file_families() {
         assert!(MIGRATION_INVENTORY.contains(&MigrationInventoryEntry {
             family: MigrationFamily::Ticket,
