@@ -1,69 +1,160 @@
 //! Cache-only facts adapter and one pure shadow tick for statdocks
 //! (`docs/verification/STATDOCKS-RUNTIME.md`).
 //!
-//! RED skeleton: the types exist, the behaviour does not.
+//! The adapter turns a plain snapshot of what a cache holds about its guilds into the
+//! [`policy::Facts`] of ONE home guild, and one pure tick threads the shadow memory
+//! through [`shadow::simulate`] with those facts. It is the data half of a later
+//! runtime: it reads nothing, calls nothing and nothing calls it yet.
+//!
+//! The rules:
+//! * Cache only. The input is a plain value the caller built from a cache it already
+//!   holds. There is no serenity type, no HTTP call, no port, no clock read and no
+//!   file or environment read here; `now` comes in with the call.
+//! * A count that is unknown or incomplete is `None`, never zero. A known zero stays
+//!   `Some(0)`.
+//! * Only the home guild is read. Another guild in the snapshot never reaches the facts.
+//!   A missing, zero, unavailable or doubly listed home guild yields no count at all.
+//! * The member split needs a complete member cache: the humans, the bots and the role
+//!   counts are known only when the cache holds exactly as many members as the guild
+//!   reports. A partial cache keeps the reported total and drops the rest.
+//! * The tick leaves the cache alone unless the mode is `shadow`; in `off` and `live` the
+//!   memory is handed back unchanged and the cache is not read.
+//! * `Debug` and `Display` print stable codes, flags and item counts only: never an id, a
+//!   count value, a name or a template.
+//!
+//! The module-level `allow(dead_code)` in `super::mod` is removed by the wiring card.
 
-use crate::statdocks::policy::{Facts, StatdockSettings};
-use crate::statdocks::shadow::{ShadowOutcome, ShadowState};
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
+use std::fmt;
 
-/// Largest number of role entries the adapter hands to the policy.
-pub const MAX_ROLE_FACTS: usize = 64;
+use crate::settings::Mode;
+use crate::statdocks::policy::{Facts, RoleCounts, StatdockSettings};
+use crate::statdocks::shadow::{simulate, ShadowOutcome, ShadowState};
 
 /// One role of a cached guild.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct CachedRole {
+    /// The role id.
     pub id: u64,
+    /// How many cached members hold the role, if the cache can say.
     pub holders: Option<u64>,
 }
 
+impl fmt::Debug for CachedRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedRole")
+            .field("id", &"<redacted>")
+            .field("has_holders", &self.holders.is_some())
+            .finish()
+    }
+}
+
 /// What the cache holds about one guild.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// Every count is optional: a value the cache does not hold is `None`. The default is
+/// an unavailable guild without any count, so a half-built entry never claims a fact.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct CachedGuild {
+    /// The guild id.
     pub id: u64,
+    /// False while the guild is unavailable (an outage or not yet received): no count
+    /// of it is trusted.
     pub available: bool,
+    /// The number of members the guild reports, bots included.
     pub member_count: Option<u64>,
+    /// How many member objects the cache holds.
     pub cached_members: Option<u64>,
+    /// How many of the cached members are bots.
     pub cached_bots: Option<u64>,
+    /// The roles the cache holds a holder count for.
     pub roles: Vec<CachedRole>,
+    /// The boost count of the guild.
     pub boost_count: Option<u64>,
+    /// The channel count of the guild.
     pub channel_count: Option<u64>,
 }
 
-/// A plain snapshot of the cache.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+impl fmt::Debug for CachedGuild {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedGuild")
+            .field("id", &"<redacted>")
+            .field("available", &self.available)
+            .field("has_member_count", &self.member_count.is_some())
+            .field("has_cached_members", &self.cached_members.is_some())
+            .field("has_cached_bots", &self.cached_bots.is_some())
+            .field("roles", &self.roles.len())
+            .field("has_boost_count", &self.boost_count.is_some())
+            .field("has_channel_count", &self.channel_count.is_some())
+            .finish()
+    }
+}
+
+/// A plain snapshot of the cache: the guilds it holds.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct CacheSnapshot {
     guilds: Vec<CachedGuild>,
 }
 
 impl CacheSnapshot {
+    /// A snapshot of the given guilds.
     pub fn from_guilds(guilds: Vec<CachedGuild>) -> Self {
         Self { guilds }
     }
 
+    /// How many guilds the snapshot holds.
     pub fn guild_count(&self) -> usize {
         self.guilds.len()
     }
 }
 
-/// How far the home guild could be read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl fmt::Debug for CacheSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CacheSnapshot")
+            .field("guilds", &self.guilds.len())
+            .finish()
+    }
+}
+
+/// How far the home guild could be read from the cache.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HomeStatus {
+    /// The home guild is available and every guild-wide count is known.
     Complete,
+    /// The home guild is available and at least one guild-wide count is unknown.
     Partial,
+    /// The home guild is in the cache but marked unavailable: no count is trusted.
     Unavailable,
+    /// The cache holds no entry for the home guild, or no home guild is named.
     Missing,
+    /// The cache holds more than one entry for the home guild: none is trusted.
     Ambiguous,
+    /// The cache was not read, because the mode is not `shadow`.
     NotRead,
 }
 
 impl HomeStatus {
+    /// A stable machine code.
     pub fn code(self) -> &'static str {
-        unimplemented!()
+        match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Unavailable => "unavailable",
+            Self::Missing => "missing",
+            Self::Ambiguous => "ambiguous",
+            Self::NotRead => "not_read",
+        }
     }
 }
 
-impl std::fmt::Display for HomeStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for HomeStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl fmt::Display for HomeStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.code())
     }
 }
@@ -71,31 +162,134 @@ impl std::fmt::Display for HomeStatus {
 /// The facts of the home guild and how far they could be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeFacts {
+    /// The facts for the policy. Every count the cache cannot vouch for is `None`.
     pub facts: Facts,
+    /// How far the home guild could be read.
     pub status: HomeStatus,
 }
 
-/// Turns the cache into policy facts for the home guild.
-pub fn home_facts(_snapshot: &CacheSnapshot, _home: u64, _now: i64) -> HomeFacts {
-    unimplemented!()
+/// Turns the cache into the policy facts of the home guild.
+///
+/// Pure: the snapshot is not changed and `now` is carried into the facts as it is.
+pub fn home_facts(snapshot: &CacheSnapshot, home: u64, now: i64) -> HomeFacts {
+    let none = |status| HomeFacts {
+        facts: Facts {
+            now,
+            ..Facts::default()
+        },
+        status,
+    };
+    if home == 0 {
+        return none(HomeStatus::Missing);
+    }
+    let mut matches = snapshot.guilds.iter().filter(|guild| guild.id == home);
+    let Some(guild) = matches.next() else {
+        return none(HomeStatus::Missing);
+    };
+    if matches.next().is_some() {
+        return none(HomeStatus::Ambiguous);
+    }
+    if !guild.available {
+        return none(HomeStatus::Unavailable);
+    }
+    let facts = guild_facts(guild, now);
+    let known = [
+        facts.member_total,
+        facts.human_total,
+        facts.bot_total,
+        facts.boost_count,
+        facts.channel_count,
+    ]
+    .iter()
+    .all(Option::is_some);
+    let status = if known {
+        HomeStatus::Complete
+    } else {
+        HomeStatus::Partial
+    };
+    HomeFacts { facts, status }
+}
+
+/// The facts of one available guild.
+fn guild_facts(guild: &CachedGuild, now: i64) -> Facts {
+    // The cache vouches for the split and the roles only when it holds exactly as many
+    // members as the guild reports.
+    let complete = matches!(
+        (guild.member_count, guild.cached_members),
+        (Some(total), Some(cached)) if total == cached
+    );
+    // `checked_sub` is the guard: more bots than members is a stale cache, not a number.
+    let split = if complete {
+        guild
+            .member_count
+            .zip(guild.cached_bots)
+            .and_then(|(total, bots)| total.checked_sub(bots).map(|humans| (humans, bots)))
+    } else {
+        None
+    };
+    let mut roles: BTreeMap<u64, Option<u64>> = BTreeMap::new();
+    for role in &guild.roles {
+        let holders = if complete { role.holders } else { None };
+        match roles.entry(role.id) {
+            Entry::Vacant(slot) => {
+                slot.insert(holders);
+            }
+            // A role listed twice cannot be trusted, even when both entries agree.
+            Entry::Occupied(mut slot) => {
+                slot.insert(None);
+            }
+        }
+    }
+    Facts {
+        member_total: guild.member_count,
+        human_total: split.map(|(humans, _)| humans),
+        bot_total: split.map(|(_, bots)| bots),
+        // The map is iterated in id order and `RoleCounts` caps it, so the roles that
+        // survive the cap do not depend on the order of the input.
+        role_counts: RoleCounts::from_pairs(roles),
+        boost_count: guild.boost_count,
+        channel_count: guild.channel_count,
+        now,
+    }
 }
 
 /// The result of one tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TickOutcome {
+    /// The next shadow state and the redacted counts of the tick.
     pub shadow: ShadowOutcome,
+    /// How far the home guild could be read.
     pub home: HomeStatus,
 }
 
 /// One pure shadow tick over the cache.
+///
+/// In `shadow` mode the cache is read for the home guild and the facts go through
+/// [`simulate`]. In `off` and `live` the cache is not read, the shadow memory is handed
+/// back unchanged and the home status is [`HomeStatus::NotRead`]. The memory that was
+/// passed in is never changed.
 pub fn tick(
-    _state: &ShadowState,
-    _snapshot: &CacheSnapshot,
-    _home: u64,
-    _now: i64,
-    _settings: &StatdockSettings,
+    state: &ShadowState,
+    snapshot: &CacheSnapshot,
+    home: u64,
+    now: i64,
+    settings: &StatdockSettings,
 ) -> TickOutcome {
-    unimplemented!()
+    if settings.mode != Mode::Shadow {
+        let facts = Facts {
+            now,
+            ..Facts::default()
+        };
+        return TickOutcome {
+            shadow: simulate(state, &facts, settings),
+            home: HomeStatus::NotRead,
+        };
+    }
+    let read = home_facts(snapshot, home, now);
+    TickOutcome {
+        shadow: simulate(state, &read.facts, settings),
+        home: read.status,
+    }
 }
 
 #[cfg(test)]
@@ -400,7 +594,6 @@ mod tests {
         reversed.reverse();
         g.roles = reversed;
         assert_eq!(facts_of(g), f, "the input order must not change the facts");
-        assert_eq!(MAX_ROLE_FACTS, 64);
     }
 
     #[test]
