@@ -1,5 +1,14 @@
-// RED scaffold: the interface exists, but does not yet read anything.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+//! Read-only, counts-only inventory of known SQLite subject rows.
+
+use std::fmt;
+
+use rusqlite::Connection;
+
+// Independent of the policy's export threshold. One extra matching row is enough
+// to distinguish a count at the cap from a store we cannot report exactly.
+const ROW_CAP: u32 = 100_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Store {
     ActivityDaily,
     VoiceSessions,
@@ -19,11 +28,32 @@ pub enum Store {
 
 impl Store {
     pub fn code(self) -> &'static str {
-        "not_implemented"
+        match self {
+            Self::ActivityDaily => "activity_daily",
+            Self::VoiceSessions => "voice_sessions",
+            Self::Levels => "levels",
+            Self::XpRetention => "xp_retention",
+            Self::RoleMemory => "role_memory",
+            Self::ModerationCases => "moderation_cases",
+            Self::Tickets => "tickets",
+            Self::TicketArchives => "ticket_archives",
+            Self::Safeword => "safeword",
+            Self::Starboard => "starboard",
+            Self::VoiceRooms => "voice_rooms",
+            Self::VoiceRoomDeputies => "voice_room_deputies",
+            Self::Verification => "verification",
+            Self::AuditLogQueue => "audit_log_queue",
+        }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Count(u64),
     NotStored,
@@ -34,23 +64,41 @@ pub enum Status {
 
 impl Status {
     pub fn code(self) -> &'static str {
-        "not_implemented"
+        match self {
+            Self::Count(_) => "count",
+            Self::NotStored => "not_stored",
+            Self::StoreAbsent => "store_absent",
+            Self::Unreadable => "unreadable",
+            Self::TooLarge => "too_large",
+        }
     }
 }
 
-#[derive(Debug)]
+impl fmt::Debug for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Count(rows) => f.debug_tuple(self.code()).field(rows).finish(),
+            _ => f.write_str(self.code()),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct Entry {
     pub store: Store,
     pub status: Status,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Inventory {
     pub entries: Vec<Entry>,
 }
 
-pub fn inventory(_: &rusqlite::Connection, _: u64, _: u64) -> Inventory {
+/// Reads only the caller's `main` database. The caller supplies a read snapshot
+/// (or a quiescent connection) if the counts must describe one consistent state.
+pub fn inventory(conn: &Connection, guild: u64, subject: u64) -> Inventory {
     use Store::*;
+    let ids = (guild.to_string(), subject.to_string());
     Inventory {
         entries: [
             ActivityDaily,
@@ -70,9 +118,97 @@ pub fn inventory(_: &rusqlite::Connection, _: u64, _: u64) -> Inventory {
         ]
         .map(|store| Entry {
             store,
-            status: Status::NotStored,
+            status: match store.source() {
+                Some(source) => count(conn, &source, (&ids.0, &ids.1)),
+                None => Status::NotStored,
+            },
         })
         .into(),
+    }
+}
+
+struct Source {
+    table: &'static str,
+    parent: Option<&'static str>,
+    sql: &'static str,
+}
+
+// Identifiers are compile-time literals. Only the two decimal IDs and the limit
+// are bound. Qualified column references cannot turn into SQLite string literals.
+macro_rules! direct {
+    ($table:literal, $subject_column:literal) => {
+        Some(Source {
+            table: $table,
+            parent: None,
+            sql: concat!(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM main.",
+                $table,
+                " AS s WHERE s.guild = ?1 AND s.",
+                $subject_column,
+                " = ?2 LIMIT ?3)"
+            ),
+        })
+    };
+}
+
+impl Store {
+    fn source(self) -> Option<Source> {
+        match self {
+            Self::ActivityDaily => direct!("activity_daily", "user"),
+            Self::VoiceSessions => direct!("voice_sessions", "user"),
+            Self::Levels => direct!("xp_members", "user"),
+            Self::XpRetention => direct!("xp_left", "user"),
+            Self::RoleMemory => direct!("role_memory", "user"),
+            Self::ModerationCases => direct!("mod_cases", "target"),
+            Self::Tickets => direct!("tickets", "opener"),
+            Self::Safeword => direct!("safeword_state", "user"),
+            Self::VoiceRooms => direct!("voice_rooms", "owner"),
+            Self::VoiceRoomDeputies => Some(Source {
+                table: "voice_room_deputies",
+                parent: Some("voice_rooms"),
+                sql: "SELECT COUNT(*) FROM (SELECT 1 FROM main.voice_room_deputies AS d
+                    JOIN main.voice_rooms AS r ON r.channel = d.channel
+                    WHERE r.guild = ?1 AND d.user = ?2 LIMIT ?3)",
+            }),
+            Self::TicketArchives | Self::Starboard | Self::Verification | Self::AuditLogQueue => {
+                None
+            }
+        }
+    }
+}
+
+/// `Ok(false)` means no such object; a namesake view is not a readable table.
+fn main_table(conn: &Connection, name: &str) -> Result<bool, ()> {
+    let counts = conn.query_row(
+        "SELECT COUNT(*), COUNT(CASE WHEN type = 'table' THEN 1 END)
+         FROM main.sqlite_schema WHERE name = ?1 COLLATE NOCASE AND type IN ('table', 'view')",
+        [name],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    );
+    match counts {
+        Ok((0, 0)) => Ok(false),
+        Ok((1, 1)) => Ok(true),
+        _ => Err(()),
+    }
+}
+
+fn count(conn: &Connection, source: &Source, (guild, subject): (&str, &str)) -> Status {
+    match main_table(conn, source.table) {
+        Ok(true) => {}
+        Ok(false) => return Status::StoreAbsent,
+        Err(()) => return Status::Unreadable,
+    }
+    if let Some(parent) = source.parent {
+        if main_table(conn, parent) != Ok(true) {
+            return Status::Unreadable;
+        }
+    }
+    match conn.query_row(source.sql, (guild, subject, ROW_CAP + 1), |row| {
+        row.get::<_, u32>(0)
+    }) {
+        Ok(rows) if rows <= ROW_CAP => Status::Count(u64::from(rows)),
+        Ok(_) => Status::TooLarge,
+        Err(_) => Status::Unreadable,
     }
 }
 
@@ -340,16 +476,21 @@ mod tests {
     #[test]
     fn present_main_tables_take_precedence_over_temp_decoys() {
         let conn = db();
-        conn.execute_batch("CREATE TEMP TABLE xp_members (guild TEXT, user TEXT);
+        conn.execute_batch("ALTER TABLE main.xp_members RENAME TO xp_members_old;
+            ALTER TABLE main.xp_members_old RENAME TO XP_Members;
+            CREATE TEMP TABLE xp_members (guild TEXT, user TEXT);
             INSERT INTO temp.xp_members VALUES ('11', '22');
             CREATE TEMP TABLE voice_rooms (channel TEXT, guild TEXT, owner TEXT);
             INSERT INTO temp.voice_rooms VALUES ('1', '11', '22');
             INSERT INTO main.voice_rooms (channel, guild, owner, created_at) VALUES ('1', '12', '22', 0);
-            INSERT INTO main.voice_room_deputies VALUES ('1', '22', 0);").unwrap();
+            INSERT INTO main.voice_room_deputies VALUES ('1', '22', 0);
+            CREATE TEMP TABLE voice_room_deputies (channel TEXT, user TEXT);
+            INSERT INTO main.voice_rooms (channel, guild, owner, created_at) VALUES ('2', '11', '3', 0);
+            INSERT INTO main.voice_room_deputies VALUES ('2', '22', 0);").unwrap();
         let result = inventory(&conn, 11, 22);
         assert_eq!(status(&result, Store::Levels), Status::Count(0));
         assert_eq!(status(&result, Store::VoiceRooms), Status::Count(0));
-        assert_eq!(status(&result, Store::VoiceRoomDeputies), Status::Count(0));
+        assert_eq!(status(&result, Store::VoiceRoomDeputies), Status::Count(1));
     }
 
     fn status(result: &Inventory, store: Store) -> Status {
