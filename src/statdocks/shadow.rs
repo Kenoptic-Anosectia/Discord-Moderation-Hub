@@ -619,6 +619,32 @@ mod tests {
         }
     }
 
+    /// The debug output of the shadow memory and of the report is pinned word
+    /// for word: it shows the two counts of the memory and nothing else. A
+    /// dropped or an added field must fail here.
+    #[test]
+    fn the_debug_output_of_the_memory_and_the_report_is_pinned() {
+        let s = shadow(&[(KEY_DOCKS, "111=members:A {n}")]);
+        let empty = ShadowState::new();
+        assert_eq!(
+            format!("{empty:?}"),
+            "ShadowState { tracked_docks: 0, simulated_renames: 0 }"
+        );
+        let mut f = facts_at(NOW);
+        f.member_total = Some(1_000);
+        let outcome = simulate(&empty, &f, &s);
+        assert_eq!(
+            format!("{:?}", outcome.state),
+            "ShadowState { tracked_docks: 1, simulated_renames: 1 }"
+        );
+        assert_eq!(
+            format!("{:?}", outcome.report),
+            "ShadowReport { disposition: Simulated, docks_configured: 1, \
+             docks_not_simulated: 0, renames_simulated: 1, renames_not_shadow: 0, \
+             renames_in_window: 1, budget_remaining: 5 }"
+        );
+    }
+
     #[test]
     fn the_compact_rounding_is_simulated_like_the_exact_one() {
         let s = shadow(&[(KEY_DOCKS, "111=members:{n}"), (KEY_ROUNDING, "compact")]);
@@ -667,5 +693,86 @@ mod tests {
         }
         assert_eq!(state.tracked_docks(), 1);
         assert!(state.simulated_renames() <= 512);
+    }
+
+    /// Every field of the report of a shadow tick is pinned with a literal: the
+    /// disposition, the three dock counts, the two rename counts, the window and
+    /// the remaining budget. A count that drifts by one or a counter that is
+    /// moved to another field must fail here.
+    #[test]
+    fn every_field_of_the_shadow_report_is_pinned() {
+        let s = shadow(&[
+            (
+                KEY_DOCKS,
+                "111=members:A {n}|222=humans:B {n}|333=members:C {n}",
+            ),
+            (KEY_MAX_RENAMES_PER_HOUR, "5"),
+        ]);
+        let outcome = simulate(&ShadowState::new(), &facts_at(NOW), &s);
+        assert_eq!(
+            outcome.report,
+            ShadowReport {
+                disposition: ShadowDisposition::Simulated,
+                docks_configured: 3,
+                docks_not_simulated: 0,
+                renames_simulated: 3,
+                renames_not_shadow: 0,
+                renames_in_window: 3,
+                budget_remaining: 2,
+            }
+        );
+        // The same report with the count of one dock unreadable: that dock waits
+        // for its turn, the other two are simulated.
+        let mut f = facts_at(NOW);
+        f.human_total = None;
+        let outcome = simulate(&ShadowState::new(), &f, &s);
+        assert_eq!(
+            outcome.report,
+            ShadowReport {
+                disposition: ShadowDisposition::Simulated,
+                docks_configured: 3,
+                docks_not_simulated: 1,
+                renames_simulated: 2,
+                renames_not_shadow: 0,
+                renames_in_window: 2,
+                budget_remaining: 3,
+            }
+        );
+        // The report of a tick that did not run carries no count at all.
+        for (mode, disposition) in [
+            ("off", ShadowDisposition::Off),
+            ("live", ShadowDisposition::Live),
+        ] {
+            let s = settings(mode, &[(KEY_DOCKS, "111=members:A {n}")]);
+            let outcome = simulate(&ShadowState::new(), &facts_at(NOW), &s);
+            assert_eq!(
+                outcome.report,
+                ShadowReport {
+                    disposition,
+                    docks_configured: 0,
+                    docks_not_simulated: 0,
+                    renames_simulated: 0,
+                    renames_not_shadow: 0,
+                    renames_in_window: 0,
+                    budget_remaining: 0,
+                }
+            );
+        }
+    }
+
+    /// The adapter never records a live update: the marker of the policy decides
+    /// whether an update is simulated, and the counter of the refused updates is
+    /// counted apart. The marker is always set in the shadow mode, so the counter
+    /// stays at zero - and it must stay a separate field.
+    #[test]
+    fn an_update_that_is_not_marked_as_shadow_is_never_recorded() {
+        let s = shadow(&[(KEY_DOCKS, "111=members:A {n}")]);
+        let outcome = simulate(&ShadowState::new(), &facts_at(NOW), &s);
+        assert_eq!(outcome.report.renames_not_shadow, 0);
+        assert_eq!(outcome.report.renames_simulated, 1);
+        assert_eq!(outcome.state.simulated_renames(), 1);
+        // The policy marks every update of a shadow tick as a shadow update, so
+        // the two counts can never both be non-zero.
+        assert!(!(outcome.report.renames_not_shadow > 0 && outcome.report.renames_simulated > 0));
     }
 }
