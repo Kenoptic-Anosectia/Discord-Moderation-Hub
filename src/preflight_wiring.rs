@@ -25,6 +25,19 @@ pub trait FactSource: Send + Sync {
         bot_user_id: u64,
         channel_id: u64,
     ) -> Option<u64>;
+    /// The bot's effective bits in one category of that guild, or `None` when they cannot be
+    /// looked up (including a channel that is not in the guild or is not a category).
+    ///
+    /// The default answer is `None`: a source that cannot answer about categories grants
+    /// no bit, so a category that is never looked up stays unknown and is never a pass.
+    async fn category_permissions(
+        &self,
+        _guild_id: u64,
+        _bot_user_id: u64,
+        _category_id: u64,
+    ) -> Option<u64> {
+        None
+    }
 
     async fn role_mentionable(&self, _guild_id: u64, _role_id: u64) -> Option<bool> {
         None
@@ -97,6 +110,38 @@ impl FactSource for SerenityFacts {
         }
         Some(guild.user_permissions_in(&channel, &member).bits())
     }
+
+    async fn category_permissions(
+        &self,
+        guild_id: u64,
+        bot_user_id: u64,
+        category_id: u64,
+    ) -> Option<u64> {
+        if category_id == 0 {
+            return None;
+        }
+        let (guild, member) = self.guild_and_member(guild_id, bot_user_id).await?;
+        let channel = self
+            .http
+            .get_channel(s::ChannelId::new(category_id))
+            .await
+            .ok()?;
+        let s::Channel::Guild(channel) = channel else {
+            return None;
+        };
+        // A category of another guild is not a fact about this one.
+        if channel.guild_id.get() != guild_id {
+            return None;
+        }
+        // Only a category carries the category rights. A plain channel is not one, and
+        // its bits would be the wrong fact.
+        if channel.kind != s::ChannelType::Category {
+            return None;
+        }
+        // The category's own permission overwrites apply to the category itself, so the
+        // effective bits of the category are the ones the voice-room feature needs.
+        Some(guild.user_permissions_in(&channel, &member).bits())
+    }
 }
 
 /// Who is asked about: the home guild and the bot's own user.
@@ -120,6 +165,11 @@ fn push_unique(ids: &mut Vec<u64>, id: u64) {
 /// makes every wanted role `Unavailable`; a bot whose own roles cannot be read has an unknown
 /// top position, never zero. A zero guild or bot id asks nobody and everything stays unknown.
 /// Roles are only looked up when some request names one.
+///
+/// The categories the requests name are collected first: every distinct category is looked
+/// up once, through the [`FactSource`], for the home target. A category that cannot be
+/// looked up stays unknown (never zero bits, never a pass) and a request that names no
+/// category asks for none at all.
 pub async fn gather(
     target: Target,
     requests: Vec<FeatureRequest>,
@@ -128,12 +178,16 @@ pub async fn gather(
 ) -> PreflightInput {
     let mut channels: Vec<u64> = Vec::new();
     let mut wanted_roles: Vec<u64> = Vec::new();
+    let mut wanted_categories: Vec<u64> = Vec::new();
     for request in &requests {
         for channel in &request.channels {
             push_unique(&mut channels, *channel);
         }
         for role in &request.roles {
             push_unique(&mut wanted_roles, *role);
+        }
+        if let Some(category) = request.category {
+            push_unique(&mut wanted_categories, category);
         }
     }
     let askable = target.guild_id != 0 && target.bot_user_id != 0;
@@ -159,6 +213,21 @@ pub async fn gather(
         channel_permissions.push(match bits {
             Some(bits) => PermissionLookup::known(channel, bits),
             None => PermissionLookup::unknown(channel),
+        });
+    }
+
+    let mut category_permissions = Vec::with_capacity(wanted_categories.len());
+    for category in wanted_categories {
+        let bits = if askable {
+            facts
+                .category_permissions(target.guild_id, target.bot_user_id, category)
+                .await
+        } else {
+            None
+        };
+        category_permissions.push(match bits {
+            Some(bits) => PermissionLookup::known(category, bits),
+            None => PermissionLookup::unknown(category),
         });
     }
 
@@ -197,7 +266,7 @@ pub async fn gather(
         features: requests,
         guild_permissions,
         channel_permissions,
-        category_permissions: Vec::new(),
+        category_permissions,
         role_facts: role_entries,
         bot_top_position: bot_top,
     }
