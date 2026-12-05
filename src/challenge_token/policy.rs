@@ -1293,6 +1293,30 @@ mod tests {
     }
 
     #[test]
+    fn hardening_replay_clock_survives_removal_of_last_entry() {
+        let mut used = UsedNonces::new();
+        let first = verified_fixture(42, 1, 1_000, 60);
+        let expiry = first.expires_at();
+        let fresh = verified_fixture(43, 2, expiry - 1, 60);
+
+        used.consume(&first, first.issued_at()).unwrap();
+        used.sweep(expiry - 1);
+        assert_eq!(used.len(), 1);
+        used.sweep(expiry);
+        assert!(used.is_empty());
+
+        // Expiry cleanup must not reset the replay clock, even when no
+        // individual nonce remains to reject a request with stale time.
+        assert_eq!(used.high_water, Some(expiry));
+        assert_eq!(used.consume(&fresh, expiry - 1), Err(ReplayError::Replayed));
+        assert!(used.is_empty());
+
+        // The same fresh claim is accepted at the current replay clock.
+        used.consume(&fresh, expiry).unwrap();
+        assert_eq!(used.len(), 1);
+    }
+
+    #[test]
     fn replay_sweep_reuse_and_verify_and_consume() {
         let key = ChallengeKey::from_bytes(&golden_key_bytes()).unwrap();
         let mut used = UsedNonces::new();
