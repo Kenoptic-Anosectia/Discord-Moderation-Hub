@@ -619,6 +619,32 @@ mod tests {
         }
     }
 
+    /// The debug output of the shadow memory and of the report is pinned word
+    /// for word: it shows the two counts of the memory and nothing else. A
+    /// dropped or an added field must fail here.
+    #[test]
+    fn the_debug_output_of_the_memory_and_the_report_is_pinned() {
+        let s = shadow(&[(KEY_DOCKS, "111=members:A {n}")]);
+        let empty = ShadowState::new();
+        assert_eq!(
+            format!("{empty:?}"),
+            "ShadowState { tracked_docks: 0, simulated_renames: 0 }"
+        );
+        let mut f = facts_at(NOW);
+        f.member_total = Some(1_000);
+        let outcome = simulate(&empty, &f, &s);
+        assert_eq!(
+            format!("{:?}", outcome.state),
+            "ShadowState { tracked_docks: 1, simulated_renames: 1 }"
+        );
+        assert_eq!(
+            format!("{:?}", outcome.report),
+            "ShadowReport { disposition: Simulated, docks_configured: 1, \
+             docks_not_simulated: 0, renames_simulated: 1, renames_not_shadow: 0, \
+             renames_in_window: 1, budget_remaining: 5 }"
+        );
+    }
+
     #[test]
     fn the_compact_rounding_is_simulated_like_the_exact_one() {
         let s = shadow(&[(KEY_DOCKS, "111=members:{n}"), (KEY_ROUNDING, "compact")]);
