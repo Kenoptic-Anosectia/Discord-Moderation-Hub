@@ -1696,7 +1696,7 @@ mod tests {
 }
 
 fn build_log_footer() -> CreateEmbedFooter {
-    CreateEmbedFooter::new("SKYNET // NETWORK CORE • Logger")
+    CreateEmbedFooter::new(embeds::template::LOG_FOOTER_TEXT)
 }
 
 /// Guild scope of an event, for the guild log channel.
