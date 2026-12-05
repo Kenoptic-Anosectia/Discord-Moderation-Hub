@@ -127,6 +127,48 @@ async fn migration_refuses_unversioned_existing_tickets_without_changes() {
     assert_migration_refused_without_changes(&path).await;
 }
 
+#[tokio::test]
+async fn migration_preserves_synthetic_rows_and_sequence_on_v2_reopen() {
+    use rusqlite::types::Value;
+
+    let path = migration_fixture("migration-reopen", "");
+    let v2_aux_rows = || {
+        let c = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        [
+            "SELECT * FROM ticket_history ORDER BY id",
+            "SELECT * FROM ticket_archives ORDER BY ticket, seq",
+            "SELECT * FROM ticket_audit ORDER BY id",
+            "SELECT * FROM ticket_dm ORDER BY ticket",
+        ]
+        .map(|sql| select_rows(&c, sql))
+    };
+    let v1 = migration_snapshot(&path);
+    let repository = Repository::open(&path).await.unwrap();
+    drop(repository);
+    let upgraded = migration_snapshot(&path);
+    assert_eq!(upgraded.version, Some(vec![vec![Value::Integer(2)]]));
+    let mut expected_tickets = v1.tickets;
+    for ticket in &mut expected_tickets {
+        // The rebuild appends close_token, close_actor, and lease_until.
+        ticket.extend([Value::Null, Value::Null, Value::Integer(0)]);
+    }
+    assert_eq!(upgraded.tickets, expected_tickets);
+    assert_eq!(upgraded.panels, v1.panels);
+    assert_eq!(upgraded.interactions, v1.interactions);
+    assert_eq!(upgraded.sequence, v1.sequence);
+    let upgraded_aux = v2_aux_rows();
+    assert!(upgraded_aux.iter().all(Vec::is_empty));
+
+    let reopened = Repository::open(&path).await.unwrap();
+    drop(reopened);
+    assert_eq!(migration_snapshot(&path), upgraded);
+    assert_eq!(v2_aux_rows(), upgraded_aux);
+}
+
 /// Migration keeps the sampled rows, panel, interaction replay, slot and sequence on reopen;
 /// catches losing durable identity or freeing an uncertain ticket's slot during schema upgrade.
 #[tokio::test]
