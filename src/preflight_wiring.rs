@@ -745,6 +745,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_known_category_without_any_right_is_not_an_unknown_one() {
+        // The lookup answered and the bot holds nothing in that category: the bits are
+        // known and they are zero. That is not the same fact as a lookup that failed.
+        let facts = FakeFacts {
+            guild: Some(MANAGE_ROLES),
+            categories: [(VC_CATEGORY, Some(0))].into_iter().collect(),
+            ..FakeFacts::default()
+        };
+        let input = gather(
+            target(),
+            vec![voice_room_request(VC_CATEGORY)],
+            &facts,
+            &roles(),
+        )
+        .await;
+        assert_eq!(
+            input.category_permissions,
+            vec![PermissionLookup::known(VC_CATEGORY, 0)],
+            "a known lookup with no bits is known, not unknown"
+        );
+        let report = crate::preflight::evaluate(&input);
+        assert_eq!(
+            report.status(Feature::VoiceRooms),
+            Some(crate::preflight::Status::Disabled)
+        );
+        let reasons = reasons_of(&report, Feature::VoiceRooms);
+        assert!(
+            !reasons.contains(&crate::preflight::Reason::PermissionsUnknown),
+            "the lookup did not fail, so the reason names the missing rights"
+        );
+        for expected in [
+            crate::preflight::Reason::MissingManageChannels,
+            crate::preflight::Reason::MissingMoveMembers,
+            crate::preflight::Reason::MissingConnect,
+        ] {
+            assert!(
+                reasons.contains(&expected),
+                "the reason names the missing right"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_known_category_without_one_right_disables_the_voice_rooms() {
         for (missing, expected) in [
             (
