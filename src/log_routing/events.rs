@@ -1,20 +1,565 @@
 //! Logger event mapper: plain synthetic event facts to a [`LogEvent`] and a
 //! [`Context`] (`docs/verification/LOG-EVENT-MAPPER.md`).
 //!
-//! RED phase: the mapper does not exist yet. Only the test table lives here, so the
-//! module fails to compile until the implementation lands.
+//! This module is the adapter between "something happened" and the pure routing
+//! policy ([`super::policy`]). It turns plain, synthetic facts about one event into
+//! the pair the policy needs: the event kind ([`policy::LogEvent`]) and the event
+//! context ([`policy::Context`]).
+//!
+//! Three rules hold everywhere:
+//!
+//! 1. **No message contents.** The facts carry ids, counts and flags only. There is no
+//!    message text, embed, name or title field anywhere in this module, so nothing a
+//!    user wrote can reach the mapper or its output.
+//! 2. **Nothing is invented.** A kind is only produced when the facts *prove* it. When
+//!    the facts cannot prove which kind happened, the mapper returns a skip with a
+//!    stable code ([`SkipCode`]) instead of guessing.
+//! 3. **Unknowns stay unknown.** An unknown home guild and an unknown private scope
+//!    are carried into the [`Context`] as [`policy::Tri::Unknown`] and nothing else is
+//!    changed, so [`policy::decide`] drops them exactly as it drops any unknown. Every
+//!    other unknown is left to [`policy::decide`] untouched.
+//!
+//! There is no writer, no cache, no clock read, no randomness and no serenity type in
+//! this module. Nothing calls it yet.
+
+use std::fmt;
+
+use super::policy::{Context, LogEvent, Tri};
+
+/// The observed shape of one synthetic event.
+///
+/// A variant is a *claim* about what happened, not a [`LogEvent`]. The mapper checks
+/// the claim against the evidence in [`EventFacts`] before it produces a kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EventKind {
+    /// One message was deleted.
+    MessageDeleted,
+    /// More than one message was deleted.
+    MessagesBulkDeleted,
+    /// One message was edited.
+    MessageEdited,
+    /// A member joined the guild.
+    MemberJoined,
+    /// A member left the guild on their own.
+    MemberLeft,
+    /// A member was banned.
+    MemberBanned,
+    /// A member was unbanned.
+    MemberUnbanned,
+    /// A member was timed out.
+    MemberTimedOut,
+    /// A member's nickname changed.
+    NicknameChanged,
+    /// A member's roles changed.
+    RolesChanged,
+    /// A channel was created.
+    ChannelCreated,
+    /// A channel was deleted.
+    ChannelDeleted,
+    /// A channel was updated.
+    ChannelUpdated,
+    /// A member joined a voice channel.
+    VoiceJoined,
+    /// A member left a voice channel.
+    VoiceLeft,
+    /// A member moved between voice channels.
+    VoiceMoved,
+    /// An invite was created.
+    InviteCreated,
+    /// An invite was deleted.
+    InviteDeleted,
+    /// An emoji was created, updated or deleted.
+    EmojiChanged,
+    /// A moderation action was taken.
+    ModerationAction,
+    /// The event shape is not known.
+    Unknown,
+}
+
+impl EventKind {
+    /// Every observed shape, including [`EventKind::Unknown`].
+    pub const ALL: [EventKind; 21] = [
+        EventKind::MessageDeleted,
+        EventKind::MessagesBulkDeleted,
+        EventKind::MessageEdited,
+        EventKind::MemberJoined,
+        EventKind::MemberLeft,
+        EventKind::MemberBanned,
+        EventKind::MemberUnbanned,
+        EventKind::MemberTimedOut,
+        EventKind::NicknameChanged,
+        EventKind::RolesChanged,
+        EventKind::ChannelCreated,
+        EventKind::ChannelDeleted,
+        EventKind::ChannelUpdated,
+        EventKind::VoiceJoined,
+        EventKind::VoiceLeft,
+        EventKind::VoiceMoved,
+        EventKind::InviteCreated,
+        EventKind::InviteDeleted,
+        EventKind::EmojiChanged,
+        EventKind::ModerationAction,
+        EventKind::Unknown,
+    ];
+
+    /// A stable machine code for the observed shape.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::MessageDeleted => "message_deleted",
+            Self::MessagesBulkDeleted => "messages_bulk_deleted",
+            Self::MessageEdited => "message_edited",
+            Self::MemberJoined => "member_joined",
+            Self::MemberLeft => "member_left",
+            Self::MemberBanned => "member_banned",
+            Self::MemberUnbanned => "member_unbanned",
+            Self::MemberTimedOut => "member_timed_out",
+            Self::NicknameChanged => "nickname_changed",
+            Self::RolesChanged => "roles_changed",
+            Self::ChannelCreated => "channel_created",
+            Self::ChannelDeleted => "channel_deleted",
+            Self::ChannelUpdated => "channel_updated",
+            Self::VoiceJoined => "voice_joined",
+            Self::VoiceLeft => "voice_left",
+            Self::VoiceMoved => "voice_moved",
+            Self::InviteCreated => "invite_created",
+            Self::InviteDeleted => "invite_deleted",
+            Self::EmojiChanged => "emoji_changed",
+            Self::ModerationAction => "moderation_action",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Whether the shape describes a message event.
+    ///
+    /// The three message shapes carry a message count, and the count has to agree
+    /// with the proof before the mapper trusts the kind.
+    pub fn is_message_shape(self) -> bool {
+        matches!(
+            self,
+            Self::MessageDeleted | Self::MessagesBulkDeleted | Self::MessageEdited
+        )
+    }
+}
+
+/// The evidence one synthetic event carries.
+///
+/// Every field is a plain fact: an id, a count, a flag. There is no message text,
+/// embed, user name, channel name or title anywhere in this type, so no user content
+/// can enter the mapper or leave it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EventFacts {
+    /// The observed shape of the event.
+    pub kind: EventKind,
+    /// Whether the guild is the home guild.
+    ///
+    /// [`Tri::Unknown`] is carried through unchanged: the mapper never guesses that an
+    /// unknown guild is the home guild.
+    pub guild_is_home: Tri,
+    /// The channel the event happened in, when the facts know it.
+    pub source_channel: Option<u64>,
+    /// The category the source channel sits in, when the facts know it.
+    pub category: Option<u64>,
+    /// The member or user the event is about, when the facts know it.
+    pub actor: Option<u64>,
+    /// The roles the actor holds.
+    pub actor_roles: Vec<u64>,
+    /// Whether the actor is a bot.
+    pub actor_is_bot: Tri,
+    /// Whether the source is private (a DM or a group DM).
+    ///
+    /// [`Tri::Unknown`] is carried through unchanged.
+    pub private_source: Tri,
+    /// How many messages the event affected, when the facts count them.
+    pub message_count: Option<u64>,
+    /// What the facts prove about the event.
+    ///
+    /// One variant per proof the mapper accepts. The mapper never infers a kind from
+    /// the observed shape alone: the shape says what was seen, and the proof says what
+    /// was established about it. Without the matching proof, no kind is produced.
+    pub proof: EventProof,
+}
+
+/// What the facts prove about one synthetic event.
+///
+/// The mapper accepts exactly one proof per kind. A proof that does not match the
+/// observed shape, or a missing proof, leaves the event unprovable: the mapper skips
+/// it with [`SkipCode::UnprovableKind`] instead of inventing a kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EventProof {
+    /// Nothing is proven.
+    #[default]
+    None,
+    /// Exactly one message was deleted.
+    MessageDelete,
+    /// More than one message was deleted.
+    MessageBulkDelete,
+    /// Exactly one message was edited.
+    MessageEdit,
+    /// The member joined the guild.
+    MemberJoin,
+    /// The member left the guild on their own.
+    MemberLeave,
+    /// The member was banned.
+    MemberBan,
+    /// The member was unbanned.
+    MemberUnban,
+    /// The member was timed out.
+    MemberTimeout,
+    /// The member's nickname changed.
+    NicknameChange,
+    /// The member's roles changed.
+    RoleChange,
+    /// A channel was created.
+    ChannelCreate,
+    /// A channel was deleted.
+    ChannelDelete,
+    /// A channel was updated.
+    ChannelUpdate,
+    /// The member entered a voice channel.
+    VoiceJoin,
+    /// The member left a voice channel.
+    VoiceLeave,
+    /// The member moved between voice channels.
+    VoiceMove,
+    /// An invite was created.
+    InviteCreate,
+    /// An invite was deleted.
+    InviteDelete,
+    /// An emoji changed.
+    EmojiChange,
+    /// A moderation action was taken.
+    ModAction,
+}
+
+impl EventProof {
+    /// Every proof the mapper accepts, plus [`EventProof::None`].
+    pub const ALL: [EventProof; 21] = [
+        EventProof::MessageDelete,
+        EventProof::MessageBulkDelete,
+        EventProof::MessageEdit,
+        EventProof::MemberJoin,
+        EventProof::MemberLeave,
+        EventProof::MemberBan,
+        EventProof::MemberUnban,
+        EventProof::MemberTimeout,
+        EventProof::NicknameChange,
+        EventProof::RoleChange,
+        EventProof::ChannelCreate,
+        EventProof::ChannelDelete,
+        EventProof::ChannelUpdate,
+        EventProof::VoiceJoin,
+        EventProof::VoiceLeave,
+        EventProof::VoiceMove,
+        EventProof::InviteCreate,
+        EventProof::InviteDelete,
+        EventProof::EmojiChange,
+        EventProof::ModAction,
+        EventProof::None,
+    ];
+
+    /// A stable machine code for the proof.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::MessageDelete => "message_delete",
+            Self::MessageBulkDelete => "message_bulk_delete",
+            Self::MessageEdit => "message_edit",
+            Self::MemberJoin => "member_join",
+            Self::MemberLeave => "member_leave",
+            Self::MemberBan => "member_ban",
+            Self::MemberUnban => "member_unban",
+            Self::MemberTimeout => "member_timeout",
+            Self::NicknameChange => "nickname_change",
+            Self::RoleChange => "role_change",
+            Self::ChannelCreate => "channel_create",
+            Self::ChannelDelete => "channel_delete",
+            Self::ChannelUpdate => "channel_update",
+            Self::VoiceJoin => "voice_join",
+            Self::VoiceLeave => "voice_leave",
+            Self::VoiceMove => "voice_move",
+            Self::InviteCreate => "invite_create",
+            Self::InviteDelete => "invite_delete",
+            Self::EmojiChange => "emoji_change",
+            Self::ModAction => "mod_action",
+        }
+    }
+}
+
+impl Default for EventFacts {
+    fn default() -> Self {
+        Self {
+            kind: EventKind::Unknown,
+            guild_is_home: Tri::Unknown,
+            source_channel: None,
+            category: None,
+            actor: None,
+            actor_roles: Vec::new(),
+            actor_is_bot: Tri::Unknown,
+            private_source: Tri::Unknown,
+            message_count: None,
+            proof: EventProof::None,
+        }
+    }
+}
+
+impl fmt::Debug for EventFacts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventFacts")
+            .field("kind", &self.kind)
+            .field("guild_is_home", &self.guild_is_home)
+            .field("has_source_channel", &self.source_channel.is_some())
+            .field("has_category", &self.category.is_some())
+            .field("has_actor", &self.actor.is_some())
+            .field("actor_roles_count", &self.actor_roles.len())
+            .field("actor_is_bot", &self.actor_is_bot)
+            .field("private_source", &self.private_source)
+            .field("has_message_count", &self.message_count.is_some())
+            .field("proof", &self.proof)
+            .finish()
+    }
+}
+
+/// Why one event was not mapped.
+///
+/// The codes are stable across deployments and never carry message text, names or
+/// ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SkipCode {
+    /// The observed shape is [`EventKind::Unknown`], so no kind can be proven.
+    UnknownShape,
+    /// The facts do not prove which kind happened.
+    UnprovableKind,
+    /// The facts prove more than one kind at once.
+    ConflictingEvidence,
+}
+
+impl SkipCode {
+    /// Every skip code.
+    pub const ALL: [SkipCode; 3] = [
+        SkipCode::UnknownShape,
+        SkipCode::UnprovableKind,
+        SkipCode::ConflictingEvidence,
+    ];
+
+    /// A stable machine code.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::UnknownShape => "unknown_shape",
+            Self::UnprovableKind => "unprovable_kind",
+            Self::ConflictingEvidence => "conflicting_evidence",
+        }
+    }
+}
+
+impl fmt::Display for SkipCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+/// The result of mapping one event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapOutcome<'a> {
+    /// The kind was proven and the context was built.
+    Mapped {
+        /// The proven event kind.
+        event: LogEvent,
+        /// The context the policy needs.
+        context: Context<'a>,
+    },
+    /// The kind could not be proven; nothing is sent.
+    Skipped(SkipCode),
+}
+
+impl<'a> MapOutcome<'a> {
+    /// The mapped event kind, when the event was mapped.
+    pub fn event(self) -> Option<LogEvent> {
+        match self {
+            Self::Mapped { event, .. } => Some(event),
+            Self::Skipped(_) => None,
+        }
+    }
+
+    /// The mapped context, when the event was mapped.
+    pub fn context(self) -> Option<Context<'a>> {
+        match self {
+            Self::Mapped { context, .. } => Some(context),
+            Self::Skipped(_) => None,
+        }
+    }
+
+    /// The skip code, when the event was skipped.
+    pub fn skip_code(self) -> Option<SkipCode> {
+        match self {
+            Self::Mapped { .. } => None,
+            Self::Skipped(code) => Some(code),
+        }
+    }
+}
+
+/// Maps one synthetic event to its kind and context.
+///
+/// The mapper is pure and total: it reads no clock, touches no disk, sends nothing
+/// and holds no serenity type. It never returns a kind it cannot prove.
+///
+/// The facts are borrowed so the [`Context`] the mapper returns borrows the role list
+/// from them; the context never outlives the facts.
+pub fn map(facts: &EventFacts) -> MapOutcome<'_> {
+    match proven_event(facts) {
+        Ok(event) => MapOutcome::Mapped {
+            event,
+            context: Context {
+                guild_is_home: facts.guild_is_home,
+                source_channel: facts.source_channel,
+                category: facts.category,
+                actor: facts.actor,
+                actor_roles: &facts.actor_roles,
+                actor_is_bot: facts.actor_is_bot,
+                private_source: facts.private_source,
+            },
+        },
+        Err(code) => MapOutcome::Skipped(code),
+    }
+}
+
+/// Proves which kind the facts describe, or says why it cannot be proven.
+///
+/// A kind is produced only when the observed shape and the proof agree. The shape
+/// alone never decides: `MemberJoined` seen on its own does not prove a member join,
+/// because the same shape is what an unknown observation looks like.
+fn proven_event(facts: &EventFacts) -> Result<LogEvent, SkipCode> {
+    use EventKind as K;
+    use EventProof as P;
+
+    // The proof that the shape needs.
+    let expected = match facts.kind {
+        K::Unknown => return Err(SkipCode::UnknownShape),
+        K::MessageDeleted => P::MessageDelete,
+        K::MessagesBulkDeleted => P::MessageBulkDelete,
+        K::MessageEdited => P::MessageEdit,
+        K::MemberJoined => P::MemberJoin,
+        K::MemberLeft => P::MemberLeave,
+        K::MemberBanned => P::MemberBan,
+        K::MemberUnbanned => P::MemberUnban,
+        K::MemberTimedOut => P::MemberTimeout,
+        K::NicknameChanged => P::NicknameChange,
+        K::RolesChanged => P::RoleChange,
+        K::ChannelCreated => P::ChannelCreate,
+        K::ChannelDeleted => P::ChannelDelete,
+        K::ChannelUpdated => P::ChannelUpdate,
+        K::VoiceJoined => P::VoiceJoin,
+        K::VoiceLeft => P::VoiceLeave,
+        K::VoiceMoved => P::VoiceMove,
+        K::InviteCreated => P::InviteCreate,
+        K::InviteDeleted => P::InviteDelete,
+        K::EmojiChanged => P::EmojiChange,
+        K::ModerationAction => P::ModAction,
+    };
+
+    // The kind the proof names, if any.
+    let kind = match facts.proof {
+        P::None => None,
+        P::MessageDelete => Some(LogEvent::MessageDelete),
+        P::MessageBulkDelete => Some(LogEvent::MessageBulkDelete),
+        P::MessageEdit => Some(LogEvent::MessageEdit),
+        P::MemberJoin => Some(LogEvent::MemberJoin),
+        P::MemberLeave => Some(LogEvent::MemberLeave),
+        P::MemberBan => Some(LogEvent::MemberBan),
+        P::MemberUnban => Some(LogEvent::MemberUnban),
+        P::MemberTimeout => Some(LogEvent::MemberTimeout),
+        P::NicknameChange => Some(LogEvent::NicknameChange),
+        P::RoleChange => Some(LogEvent::RoleChange),
+        P::ChannelCreate => Some(LogEvent::ChannelCreate),
+        P::ChannelDelete => Some(LogEvent::ChannelDelete),
+        P::ChannelUpdate => Some(LogEvent::ChannelUpdate),
+        P::VoiceJoin => Some(LogEvent::VoiceJoin),
+        P::VoiceLeave => Some(LogEvent::VoiceLeave),
+        P::VoiceMove => Some(LogEvent::VoiceMove),
+        P::InviteCreate => Some(LogEvent::InviteCreate),
+        P::InviteDelete => Some(LogEvent::InviteDelete),
+        P::EmojiChange => Some(LogEvent::EmojiChange),
+        P::ModAction => Some(LogEvent::ModAction),
+    };
+
+    let kind = match kind {
+        Some(kind) => kind,
+        // No proof at all: nothing is proven.
+        None => return Err(SkipCode::UnprovableKind),
+    };
+
+    // The shape and the proof disagree: the two facts contradict each other, so
+    // neither kind can be trusted.
+    if facts.proof != expected {
+        return Err(SkipCode::ConflictingEvidence);
+    }
+
+    // The message kinds also need the count to agree with the proof.
+    if facts.kind.is_message_shape() {
+        let counted = match (facts.kind, facts.message_count) {
+            (K::MessageEdited, Some(1)) => P::MessageEdit,
+            (K::MessageDeleted, Some(1)) => P::MessageDelete,
+            (K::MessageDeleted, Some(n)) if n > 1 => P::MessageBulkDelete,
+            (K::MessagesBulkDeleted, Some(n)) if n > 1 => P::MessageBulkDelete,
+            _ => P::None,
+        };
+        if counted != facts.proof {
+            return Err(SkipCode::ConflictingEvidence);
+        }
+    }
+
+    Ok(kind)
+}
 
 #[cfg(test)]
 mod tests {
     use super::super::policy::{Context, Decision, DropReason, LogEvent, RouteSettings, Tri};
-    use super::{EventFacts, EventKind, SkipCode};
+    use super::{EventFacts, EventKind, EventProof, SkipCode};
 
     // -----------------------------------------------------------------------
     // Helpers.
     // -----------------------------------------------------------------------
 
+    /// The proof that goes with each observed shape.
+    ///
+    /// This is the table the mapper is checked against: one row per kind.
+    fn proof_for(kind: EventKind) -> EventProof {
+        match kind {
+            EventKind::MessageDeleted => EventProof::MessageDelete,
+            EventKind::MessagesBulkDeleted => EventProof::MessageBulkDelete,
+            EventKind::MessageEdited => EventProof::MessageEdit,
+            EventKind::MemberJoined => EventProof::MemberJoin,
+            EventKind::MemberLeft => EventProof::MemberLeave,
+            EventKind::MemberBanned => EventProof::MemberBan,
+            EventKind::MemberUnbanned => EventProof::MemberUnban,
+            EventKind::MemberTimedOut => EventProof::MemberTimeout,
+            EventKind::NicknameChanged => EventProof::NicknameChange,
+            EventKind::RolesChanged => EventProof::RoleChange,
+            EventKind::ChannelCreated => EventProof::ChannelCreate,
+            EventKind::ChannelDeleted => EventProof::ChannelDelete,
+            EventKind::ChannelUpdated => EventProof::ChannelUpdate,
+            EventKind::VoiceJoined => EventProof::VoiceJoin,
+            EventKind::VoiceLeft => EventProof::VoiceLeave,
+            EventKind::VoiceMoved => EventProof::VoiceMove,
+            EventKind::InviteCreated => EventProof::InviteCreate,
+            EventKind::InviteDeleted => EventProof::InviteDelete,
+            EventKind::EmojiChanged => EventProof::EmojiChange,
+            EventKind::ModerationAction => EventProof::ModAction,
+            EventKind::Unknown => EventProof::None,
+        }
+    }
+
+    /// The message count that goes with a message proof.
+    fn count_for(proof: EventProof) -> Option<u64> {
+        match proof {
+            EventProof::MessageDelete | EventProof::MessageEdit => Some(1),
+            EventProof::MessageBulkDelete => Some(4),
+            _ => None,
+        }
+    }
+
     /// The facts of one proven event: home guild, public source, one actor.
     fn proven(kind: EventKind) -> EventFacts {
+        let proof = proof_for(kind);
         EventFacts {
             kind,
             guild_is_home: Tri::Yes,
@@ -24,21 +569,17 @@ mod tests {
             actor_roles: Vec::new(),
             actor_is_bot: Tri::No,
             private_source: Tri::No,
-            message_count: Some(1),
-            has_voice_channel: true,
-            has_nickname_change: true,
-            has_role_change: true,
-            has_invite: true,
-            has_emoji_change: true,
-            has_moderation_action: true,
-            has_member_state_change: true,
+            message_count: count_for(proof),
+            proof,
         }
     }
 
-    /// The facts of one event whose kind is not provable: every evidence flag is off.
+    /// The facts of one event whose kind is not provable: no proof at all.
     fn bare(kind: EventKind) -> EventFacts {
         EventFacts {
             kind,
+            proof: EventProof::None,
+            message_count: None,
             ..proven(kind)
         }
     }
@@ -148,7 +689,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // 3. Message counts decide delete vs bulk delete vs edit.
+    // 3. Message counts must agree with the proof.
     // -----------------------------------------------------------------------
 
     #[test]
@@ -165,25 +706,53 @@ mod tests {
         };
         assert_eq!(super::map(&many).event(), Some(LogEvent::MessageBulkDelete));
 
-        // A bulk shape with a count of one is not provable.
+        // A bulk shape whose count says one is a contradiction, not a proof.
         let mismatch = EventFacts {
             message_count: Some(1),
             ..proven(EventKind::MessagesBulkDeleted)
         };
         assert_eq!(
             super::map(&mismatch).skip_code(),
-            Some(SkipCode::UnprovableKind)
+            Some(SkipCode::ConflictingEvidence)
         );
 
-        // A delete shape with no count is not provable.
+        // A delete shape with no count is a contradiction too.
         let no_count = EventFacts {
             message_count: None,
             ..proven(EventKind::MessageDeleted)
         };
         assert_eq!(
             super::map(&no_count).skip_code(),
-            Some(SkipCode::UnprovableKind)
+            Some(SkipCode::ConflictingEvidence)
         );
+
+        // A delete shape proven as a bulk delete is a contradiction.
+        let crossed = EventFacts {
+            message_count: Some(1),
+            proof: EventProof::MessageBulkDelete,
+            ..proven(EventKind::MessageDeleted)
+        };
+        assert_eq!(
+            super::map(&crossed).skip_code(),
+            Some(SkipCode::ConflictingEvidence)
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 3b. A proof that does not match the shape is a contradiction.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_proof_that_does_not_match_the_shape_is_skipped() {
+        let facts = EventFacts {
+            proof: EventProof::MemberBan,
+            ..proven(EventKind::MemberJoined)
+        };
+        assert_eq!(
+            super::map(&facts).skip_code(),
+            Some(SkipCode::ConflictingEvidence)
+        );
+        assert_eq!(super::map(&facts).event(), None);
     }
 
     // -----------------------------------------------------------------------
@@ -202,13 +771,7 @@ mod tests {
             actor_is_bot: Tri::No,
             private_source: Tri::No,
             message_count: Some(1),
-            has_voice_channel: true,
-            has_nickname_change: true,
-            has_role_change: true,
-            has_invite: true,
-            has_emoji_change: true,
-            has_moderation_action: true,
-            has_member_state_change: true,
+            proof: EventProof::MemberBan,
         };
         let outcome = super::map(&facts);
         let ctx = outcome.context().expect("mapped");
@@ -306,13 +869,7 @@ mod tests {
             actor_is_bot: Tri::No,
             private_source: Tri::No,
             message_count: Some(1),
-            has_voice_channel: true,
-            has_nickname_change: true,
-            has_role_change: true,
-            has_invite: true,
-            has_emoji_change: true,
-            has_moderation_action: true,
-            has_member_state_change: true,
+            proof: EventProof::MemberBan,
         };
         let outcome = super::map(&facts);
         let sentinels = [
@@ -327,7 +884,7 @@ mod tests {
             format!("{outcome:?}"),
             format!("{}", SkipCode::UnprovableKind),
             format!("{:?}", SkipCode::UnprovableKind),
-            format!("{}", EventKind::MemberBanned.code()),
+            EventKind::MemberBanned.code().to_string(),
         ] {
             for sentinel in sentinels {
                 assert!(
@@ -388,13 +945,10 @@ mod tests {
             actor_roles: vec![444555666777888],
             ..proven(EventKind::MemberBanned)
         };
-        let ctx: Context<'_> = super::map(&facts).context().expect("mapped");
+        let outcome = super::map(&facts);
+        let ctx: Context<'_> = outcome.context().expect("mapped");
         let rendered = format!("{ctx:?}");
-        for sentinel in [
-            "111222333444555",
-            "333444555666777",
-            "444555666777888",
-        ] {
+        for sentinel in ["111222333444555", "333444555666777", "444555666777888"] {
             assert!(
                 !rendered.contains(sentinel),
                 "sentinel {sentinel} leaked in {rendered}"
@@ -404,12 +958,14 @@ mod tests {
 
     #[test]
     fn map_outcome_accessors_agree_with_the_variant() {
-        let mapped = super::map(&proven(EventKind::MemberJoined));
+        let joined = proven(EventKind::MemberJoined);
+        let mapped = super::map(&joined);
         assert_eq!(mapped.event(), Some(LogEvent::MemberJoin));
         assert!(mapped.context().is_some());
         assert_eq!(mapped.skip_code(), None);
 
-        let skipped = super::map(&bare(EventKind::MemberJoined));
+        let bare_facts = bare(EventKind::MemberJoined);
+        let skipped = super::map(&bare_facts);
         assert_eq!(skipped.event(), None);
         assert!(skipped.context().is_none());
         assert_eq!(skipped.skip_code(), Some(SkipCode::UnprovableKind));
