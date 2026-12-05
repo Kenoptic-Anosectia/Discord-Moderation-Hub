@@ -88,8 +88,13 @@ pub const RETIRED_FOOTER_BRANDS: &[&str] = &[
 ///
 /// The check is case-insensitive and looks for the retired brand anywhere in the
 /// text, because a footer may carry the brand as a prefix (`SKYNET // NETWORK
-/// CORE • Logger`) or inside a longer sentence. A footer that names the retired
-/// project is refused, so the old name cannot slip back into a post.
+/// CORE • Logger`) or inside a longer sentence.
+///
+/// This is a predicate, not an enforcement point: it has no production caller
+/// and nothing here refuses a footer. The template validator only enforces
+/// [`MAX_FOOTER_CHARS`]. The predicate is used by the tests to detect the
+/// retired brand, so a footer constant that reintroduces the old name makes
+/// those tests fail.
 pub fn footer_uses_retired_brand(footer: &str) -> bool {
     let haystack = footer.to_lowercase();
     RETIRED_FOOTER_BRANDS
