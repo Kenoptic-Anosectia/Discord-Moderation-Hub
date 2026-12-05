@@ -221,8 +221,20 @@ impl StatroleSettings {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let _ = &lookup;
-        todo_stub()
+        let get = |key: &str| lookup(key).filter(|value| !value.trim().is_empty());
+        let mut settings = Self::default();
+        if let Some(raw) = get(KEY_MODE) {
+            settings.mode = parse_mode(KEY_MODE, Some(raw.trim())).unwrap_or(Mode::Off);
+        }
+        if let Some(raw) = get(KEY_RULES) {
+            settings.rules = parse_rules(&raw)?;
+        }
+        if let Some(raw) = get(KEY_MAX_CHANGES_PER_RUN) {
+            settings.max_changes =
+                parse_number(raw.trim(), MIN_MAX_CHANGES_PER_RUN, MAX_MAX_CHANGES_PER_RUN)
+                    .map_err(|kind| SettingsError::new(KEY_MAX_CHANGES_PER_RUN, kind))?;
+        }
+        Ok(settings)
     }
 
     /// The operating mode.
@@ -241,8 +253,108 @@ impl StatroleSettings {
     }
 }
 
-fn todo_stub() -> Result<StatroleSettings, SettingsError> {
-    Ok(StatroleSettings::default())
+/// Parses the compact rule list.
+///
+/// The grammar is:
+///
+/// ```text
+/// STATROLE_RULES = ENTRY ('|' ENTRY)*
+/// ENTRY          = ROLE_ID '=' KIND ':' THRESHOLD ':' WINDOW_DAYS
+/// KIND           = 'messages' | 'voice_minutes' | 'inactive'
+/// ROLE_ID        = plain ASCII digits, no leading zero, not zero
+/// THRESHOLD      = plain ASCII digits, no leading zero; 1..=1000000, or exactly 0 for
+///                  'inactive'
+/// WINDOW_DAYS    = plain ASCII digits, no leading zero; 1..=365
+/// ```
+///
+/// Spaces around an entry and around its fields are ignored. One malformed entry refuses
+/// the whole key: a half-configured rule is a mistake, not a rule to run without. More
+/// than [`MAX_RULES`] entries are refused before their content is read.
+fn parse_rules(raw: &str) -> Result<Vec<Rule>, SettingsError> {
+    let refuse = |kind| SettingsError::new(KEY_RULES, kind);
+    let raw = raw.trim();
+    if raw.split('|').count() > MAX_RULES {
+        return Err(refuse(SettingsErrorKind::TooMany));
+    }
+    let mut rules: Vec<Rule> = Vec::new();
+    for entry in raw.split('|') {
+        let rule = parse_rule(entry.trim()).map_err(refuse)?;
+        if rules.iter().any(|known| known.role == rule.role) {
+            return Err(refuse(SettingsErrorKind::Duplicate));
+        }
+        rules.push(rule);
+    }
+    Ok(rules)
+}
+
+fn parse_rule(entry: &str) -> Result<Rule, SettingsErrorKind> {
+    let malformed = SettingsErrorKind::Malformed;
+    let (role_text, rest) = entry.split_once('=').ok_or(malformed)?;
+    let role = parse_single_id(role_text).ok_or(malformed)?;
+    let mut parts = rest.split(':');
+    let (Some(kind_text), Some(threshold_text), Some(window_text), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(malformed);
+    };
+    let kind = match kind_text.trim() {
+        "messages" => RuleKind::Messages,
+        "voice_minutes" => RuleKind::VoiceMinutes,
+        "inactive" => RuleKind::Inactive,
+        _ => return Err(malformed),
+    };
+    let (min, max) = match kind {
+        RuleKind::Inactive => (0, 0),
+        RuleKind::Messages | RuleKind::VoiceMinutes => (MIN_THRESHOLD, MAX_THRESHOLD),
+    };
+    let field = |text: &str, min, max| {
+        parse_number(text.trim(), min, max).map_err(|kind| match kind {
+            SettingsErrorKind::Invalid => malformed,
+            other => other,
+        })
+    };
+    let threshold = field(threshold_text, min, max)?;
+    let window = field(window_text, MIN_WINDOW_DAYS, MAX_WINDOW_DAYS)?;
+    Ok(Rule {
+        role,
+        kind,
+        threshold,
+        window_days: u16::try_from(window).map_err(|_| malformed)?,
+    })
+}
+
+/// Parses a plain decimal number inside `min..=max`.
+fn parse_number(text: &str, min: u64, max: u64) -> Result<u64, SettingsErrorKind> {
+    if !is_canonical_digits(text) {
+        return Err(SettingsErrorKind::Invalid);
+    }
+    parse_duration_secs("", Some(text), min, max).map_err(|err| match err {
+        SettingError::OutOfRange(_) => SettingsErrorKind::OutOfRange,
+        SettingError::Unset(_) | SettingError::InvalidValue(_) | SettingError::ParseError(_) => {
+            SettingsErrorKind::Invalid
+        }
+    })
+}
+
+/// Parses one id that must be a plain, non-zero decimal number.
+fn parse_single_id(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if !is_canonical_digits(trimmed) {
+        return None;
+    }
+    match parse_id_list(KEY_RULES, Some(trimmed)).ok()?[..] {
+        [id] => Some(id),
+        _ => None,
+    }
+}
+
+/// True for a decimal number written without padding: ASCII digits, no leading zero unless
+/// the number is exactly `0`.
+fn is_canonical_digits(text: &str) -> bool {
+    if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    text == "0" || !text.starts_with('0')
 }
 
 impl fmt::Debug for StatroleSettings {
@@ -539,14 +651,201 @@ impl fmt::Debug for Plan {
 
 /// Plans the role changes of one run.
 pub fn plan(settings: &StatroleSettings, facts: &Facts, now: i64) -> Plan {
-    let _ = (settings, facts, now, BTreeMap::<u64, u64>::new());
-    let _ = (
-        parse_duration_secs,
-        parse_id_list,
-        parse_mode,
-        SettingError::Unset(String::new()),
-    );
-    Plan::default()
+    let mut plan = Plan {
+        shadow: settings.mode == Mode::Shadow,
+        ..Plan::default()
+    };
+    if settings.mode == Mode::Off {
+        plan.blocked = Some(BlockReason::Off);
+        return plan;
+    }
+    // A clock behind the previous run cannot tell how long anything has been quiet.
+    if facts.last_run_at.is_some_and(|last| now < last) {
+        plan.blocked = Some(BlockReason::Clock);
+        return plan;
+    }
+    let roles = role_index(&facts.roles);
+    let mut rules: Vec<&Rule> = settings.rules.iter().collect();
+    rules.sort_by_key(|rule| rule.role);
+    let mut members: Vec<&MemberFacts> = facts.members.iter().collect();
+    members.sort_by_key(|member| member.id);
+    let mut all = Vec::new();
+    for group in members.chunk_by(|a, b| a.id == b.id) {
+        let [first, rest @ ..] = group else { continue };
+        if first.id == 0 {
+            plan.skipped
+                .push(member_skip(first.id, SkipReason::InvalidMember));
+        } else if !rest.is_empty() {
+            plan.skipped
+                .push(member_skip(first.id, SkipReason::DuplicateMember));
+        } else {
+            plan_member(first, &rules, &roles, now, &mut all, &mut plan.skipped);
+        }
+    }
+    let budget = usize::try_from(settings.max_changes).unwrap_or(usize::MAX);
+    plan.deferred = all.len().saturating_sub(budget);
+    all.truncate(budget);
+    plan.changes = all;
+    plan
+}
+
+fn member_skip(member: u64, reason: SkipReason) -> Skip {
+    Skip {
+        member,
+        role: None,
+        reason,
+    }
+}
+
+/// Indexes the role facts by id. Identical duplicates are harmless; conflicting duplicates
+/// make the role unknown (`None`), which reads as missing.
+fn role_index(roles: &[RoleFacts]) -> BTreeMap<u64, Option<&RoleFacts>> {
+    let mut by_id: BTreeMap<u64, Option<&RoleFacts>> = BTreeMap::new();
+    for role in roles {
+        by_id
+            .entry(role.id)
+            .and_modify(|known| {
+                if *known != Some(role) {
+                    *known = None;
+                }
+            })
+            .or_insert(Some(role));
+    }
+    by_id
+}
+
+/// Plans one member against every rule, in role id order.
+fn plan_member(
+    member: &MemberFacts,
+    rules: &[&Rule],
+    roles: &BTreeMap<u64, Option<&RoleFacts>>,
+    now: i64,
+    changes: &mut Vec<Change>,
+    skipped: &mut Vec<Skip>,
+) {
+    if member.is_bot {
+        skipped.push(member_skip(member.id, SkipReason::Bot));
+        return;
+    }
+    let Some(held) = &member.held_roles else {
+        skipped.push(member_skip(member.id, SkipReason::RolesUnknown));
+        return;
+    };
+    for rule in rules {
+        let role_skip = |reason| Skip {
+            member: member.id,
+            role: Some(rule.role),
+            reason,
+        };
+        let wants = match verdict(rule, member, now) {
+            Verdict::Met => true,
+            Verdict::NotMet => false,
+            Verdict::Unknown(reason) => {
+                skipped.push(role_skip(reason));
+                continue;
+            }
+        };
+        if wants == held.contains(&rule.role) {
+            continue;
+        }
+        let known = roles.get(&rule.role).copied().flatten();
+        if let Some(reason) = role_guard(known, member.safeword_active) {
+            skipped.push(role_skip(reason));
+            continue;
+        }
+        changes.push(Change {
+            member: member.id,
+            role: rule.role,
+            kind: if wants {
+                ChangeKind::Grant
+            } else {
+                ChangeKind::Remove
+            },
+        });
+    }
+}
+
+/// Why a role may not change for a member; first match wins.
+///
+/// The guards hold for a removal as well as a grant: an automatic rule never touches a
+/// privileged or protected role in either direction.
+fn role_guard(role: Option<&RoleFacts>, safeword_active: bool) -> Option<SkipReason> {
+    let Some(role) = role else {
+        return Some(SkipReason::NotExists);
+    };
+    if !role.exists {
+        Some(SkipReason::NotExists)
+    } else if role.is_everyone {
+        Some(SkipReason::Everyone)
+    } else if role.managed {
+        Some(SkipReason::Managed)
+    } else if role.at_or_above_bot {
+        Some(SkipReason::AtOrAboveBot)
+    } else if role.privileged {
+        Some(SkipReason::Privileged)
+    } else if role.protected {
+        Some(SkipReason::Protected)
+    } else if role.safeword_restricted && safeword_active {
+        Some(SkipReason::SafewordRestricted)
+    } else {
+        None
+    }
+}
+
+/// Whether a member meets one rule right now.
+enum Verdict {
+    Met,
+    NotMet,
+    Unknown(SkipReason),
+}
+
+fn verdict(rule: &Rule, member: &MemberFacts, now: i64) -> Verdict {
+    match rule.kind {
+        RuleKind::Messages => counted(window_value(member, rule.window_days, |w| w.messages), rule),
+        RuleKind::VoiceMinutes => counted(
+            window_value(member, rule.window_days, |w| w.voice_minutes),
+            rule,
+        ),
+        RuleKind::Inactive => {
+            let Some(last) = member.last_active_at else {
+                return Verdict::Unknown(SkipReason::ActivityUnknown);
+            };
+            let quiet = i128::from(now) - i128::from(last);
+            if quiet < 0 {
+                Verdict::Unknown(SkipReason::Clock)
+            } else if quiet >= i128::from(rule.window_days) * SECONDS_PER_DAY {
+                Verdict::Met
+            } else {
+                Verdict::NotMet
+            }
+        }
+    }
+}
+
+fn counted(value: Option<u64>, rule: &Rule) -> Verdict {
+    match value {
+        None => Verdict::Unknown(SkipReason::ActivityUnknown),
+        Some(count) if count >= rule.threshold => Verdict::Met,
+        Some(_) => Verdict::NotMet,
+    }
+}
+
+/// The count of one window length; `None` when absent, unreadable or contradicted.
+fn window_value(
+    member: &MemberFacts,
+    window_days: u16,
+    pick: impl Fn(&WindowActivity) -> Option<u64>,
+) -> Option<u64> {
+    let mut values = member
+        .windows
+        .iter()
+        .filter(|w| w.window_days == window_days)
+        .map(pick);
+    let first = values.next()??;
+    if values.any(|value| value != Some(first)) {
+        return None;
+    }
+    Some(first)
 }
 
 #[cfg(test)]
