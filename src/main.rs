@@ -31,6 +31,7 @@ mod safeword;
 mod settings;
 mod starboard;
 mod statdocks;
+mod statroles;
 mod stats;
 mod stats_history;
 mod storage;
