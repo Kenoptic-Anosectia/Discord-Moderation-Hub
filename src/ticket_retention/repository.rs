@@ -1,5 +1,31 @@
-use super::policy::{Category, MemberHistory, Mode, SettingsError};
-use rusqlite::{params, Connection};
+//! Unwired SQLite side tables. This repository never opens a database or deletes anything.
+
+use super::policy::{
+    self, BlockedCode, Category, MemberHistory, Mode, RetentionSettings, SettingsError,
+    TicketFacts, Verdict,
+};
+use crate::storage::{self, Migration, StorageError};
+use rusqlite::types::ValueRef;
+use rusqlite::{params, Connection, Row, Transaction, TransactionBehavior};
+use std::fmt;
+
+pub const FEATURE: &str = "ticket_retention";
+pub const MAX_BATCH: usize = 500;
+const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    sql: "CREATE TABLE main.ticket_retention_facts (
+              guild TEXT NOT NULL, ticket TEXT NOT NULL, category TEXT NOT NULL,
+              closed_at INTEGER NOT NULL, legal_hold INTEGER NOT NULL, hold_set_at INTEGER,
+              PRIMARY KEY (guild, ticket));
+          CREATE INDEX main.ticket_retention_sweep
+              ON ticket_retention_facts (guild, closed_at, length(ticket), ticket);
+          CREATE TABLE main.ticket_retention_history (
+              revision INTEGER PRIMARY KEY AUTOINCREMENT,
+              guild TEXT NOT NULL, ticket TEXT NOT NULL, old_category TEXT,
+              new_category TEXT NOT NULL, changed_at INTEGER NOT NULL);
+          CREATE INDEX main.ticket_retention_history_key
+              ON ticket_retention_history (guild, ticket);",
+}];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepoError {
@@ -10,7 +36,12 @@ pub enum RepoError {
 }
 impl RepoError {
     pub fn code(self) -> &'static str {
-        "not_implemented"
+        match self {
+            Self::InvalidInput => "invalid_input",
+            Self::Conflict => "conflict",
+            Self::CorruptRow => "corrupt_row",
+            Self::Storage => "storage",
+        }
     }
 }
 impl std::fmt::Display for RepoError {
@@ -18,18 +49,49 @@ impl std::fmt::Display for RepoError {
         f.write_str(self.code())
     }
 }
+impl std::error::Error for RepoError {}
 
-#[derive(Debug)]
-pub struct Settings;
-impl Settings {
-    pub fn parse(_: impl Fn(&str) -> Option<String>) -> Result<Self, SettingsError> {
-        Ok(Self)
-    }
-    pub fn mode(&self) -> Mode {
-        Mode::Off
+impl From<rusqlite::Error> for RepoError {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Storage
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+
+impl From<StorageError> for RepoError {
+    fn from(_: StorageError) -> Self {
+        Self::Storage
+    }
+}
+
+/// Uses the shared fail-closed mode parser and TR1's existing clock validation.
+#[derive(Debug)]
+pub struct Settings(RetentionSettings);
+impl Settings {
+    pub fn parse(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, SettingsError> {
+        let mode = match crate::settings::parse_mode(
+            policy::KEY_MODE,
+            lookup(policy::KEY_MODE).as_deref(),
+        ) {
+            Ok(Mode::Live) => "live",
+            Ok(Mode::Shadow) => "shadow",
+            Ok(Mode::Off) | Err(_) => "off",
+        };
+        RetentionSettings::parse(|key| {
+            if key == policy::KEY_MODE {
+                Some(mode.to_owned())
+            } else {
+                lookup(key)
+            }
+        })
+        .map(Self)
+    }
+    pub fn mode(&self) -> Mode {
+        self.0.mode()
+    }
+}
+
+/// Facts observed on this database. Do not reuse across databases, restores or rebuilds.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Observed {
     pub guild: u64,
     pub ticket: u64,
@@ -39,12 +101,28 @@ pub struct Observed {
     changed_at: i64,
     revision: i64,
 }
-#[derive(Debug, PartialEq, Eq)]
+
+impl fmt::Debug for Observed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Observed").finish_non_exhaustive()
+    }
+}
+
+/// Raw key identifies even invalid UTF-8 TEXT, without printing it.
+#[derive(PartialEq, Eq)]
 pub struct CorruptKey {
     pub guild: u64,
     pub ticket: Vec<u8>,
     pub ticket_is_text: bool,
 }
+
+impl fmt::Debug for CorruptKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CorruptKey").finish_non_exhaustive()
+    }
+}
+
+/// Advisory only: later work must revalidate both this observation and external facts.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub observed: Observed,
@@ -60,35 +138,300 @@ pub struct DueBatch {
     pub clock_anomalies: usize,
     pub reductions: usize,
 }
-pub fn migrate(_: &mut Connection) -> Result<u32, RepoError> {
-    Err(RepoError::Storage)
+
+pub fn migrate(conn: &mut Connection) -> Result<u32, RepoError> {
+    Ok(storage::migrate(conn, FEATURE, MIGRATIONS)?)
 }
-pub fn record(_: &mut Connection, _: u64, _: u64, _: Category, _: i64) -> Result<bool, RepoError> {
-    Err(RepoError::Storage)
+
+const SELECT_FACTS: &str = "SELECT f.ticket, f.category, f.closed_at, f.legal_hold,
+       f.hold_set_at, h.revision, h.new_category, h.changed_at
+    FROM main.ticket_retention_facts AS f
+    LEFT JOIN main.ticket_retention_history AS h ON h.revision = (
+        SELECT latest.revision FROM main.ticket_retention_history AS latest
+        WHERE latest.guild = f.guild AND latest.ticket = f.ticket
+        ORDER BY latest.revision DESC LIMIT 1)
+    WHERE f.guild = ?1";
+
+fn guild_key(guild: u64) -> Result<String, RepoError> {
+    if guild == 0 {
+        return Err(RepoError::InvalidInput);
+    }
+    Ok(guild.to_string())
 }
-pub fn load(_: &Connection, _: u64, _: u64) -> Result<Option<Observed>, RepoError> {
-    Err(RepoError::Storage)
+
+fn keys(guild: u64, ticket: u64) -> Result<[String; 2], RepoError> {
+    if ticket == 0 {
+        return Err(RepoError::InvalidInput);
+    }
+    Ok([guild_key(guild)?, ticket.to_string()])
 }
-pub fn reclassify(
-    _: &mut Connection,
-    _: &Observed,
-    _: Category,
-    _: i64,
+
+fn canonical_id(bytes: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let id: u64 = text.parse().ok()?;
+    (id != 0 && id.to_string() == text).then_some(id)
+}
+
+fn decode(row: &Row<'_>, guild: u64, ticket: u64) -> Result<Observed, RepoError> {
+    use ValueRef::{Integer, Null, Text};
+    let Text(code) = row.get_ref(1)? else {
+        return Err(RepoError::CorruptRow);
+    };
+    let category = Category::ALL
+        .into_iter()
+        .find(|cat| cat.code().as_bytes() == code)
+        .ok_or(RepoError::CorruptRow)?;
+    let (Integer(closed_at), Integer(revision), Text(latest_code), Integer(changed_at)) = (
+        row.get_ref(2)?,
+        row.get_ref(5)?,
+        row.get_ref(6)?,
+        row.get_ref(7)?,
+    ) else {
+        return Err(RepoError::CorruptRow);
+    };
+    if revision <= 0 || latest_code != code || changed_at < closed_at {
+        return Err(RepoError::CorruptRow);
+    }
+    let held_at = match (row.get_ref(3)?, row.get_ref(4)?) {
+        (Integer(0), Null) => None,
+        (Integer(1), Integer(at)) if (closed_at..=changed_at).contains(&at) => Some(at),
+        _ => return Err(RepoError::CorruptRow),
+    };
+    Ok(Observed {
+        guild,
+        ticket,
+        category,
+        closed_at,
+        held_at,
+        changed_at,
+        revision,
+    })
+}
+
+pub fn load(conn: &Connection, guild: u64, ticket: u64) -> Result<Option<Observed>, RepoError> {
+    let key = keys(guild, ticket)?;
+    let mut stmt = conn.prepare(&format!("{SELECT_FACTS} AND f.ticket = ?2"))?;
+    let mut rows = stmt.query(key)?;
+    rows.next()?
+        .map(|row| decode(row, guild, ticket))
+        .transpose()
+}
+
+fn one_row(affected: usize) -> Result<(), RepoError> {
+    if affected == 1 {
+        Ok(())
+    } else {
+        Err(RepoError::Storage)
+    }
+}
+
+fn append(
+    tx: &Transaction<'_>,
+    [guild, ticket]: &[String; 2],
+    old: Option<Category>,
+    new: Category,
+    at: i64,
+) -> Result<(), RepoError> {
+    one_row(tx.execute(
+        "INSERT INTO main.ticket_retention_history
+         (guild, ticket, old_category, new_category, changed_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![guild, ticket, old.map(Category::code), new.code(), at],
+    )?)
+}
+
+/// Record once. Identical retries leave both the current hold and history intact.
+pub fn record(
+    conn: &mut Connection,
+    guild: u64,
+    ticket: u64,
+    category: Category,
+    closed_at: i64,
 ) -> Result<bool, RepoError> {
-    Err(RepoError::Storage)
+    let key = keys(guild, ticket)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(current) = load(&tx, guild, ticket)? {
+        return if current.category == category && current.closed_at == closed_at {
+            Ok(false)
+        } else {
+            Err(RepoError::Conflict)
+        };
+    }
+    one_row(tx.execute(
+        "INSERT INTO main.ticket_retention_facts
+         (guild, ticket, category, closed_at, legal_hold, hold_set_at) VALUES (?1, ?2, ?3, ?4, 0, NULL)",
+        params![key[0], key[1], category.code(), closed_at],
+    )?)?;
+    append(&tx, &key, None, category, closed_at)?;
+    tx.commit()?;
+    Ok(true)
 }
-pub fn set_hold(_: &mut Connection, _: &Observed, _: bool, _: i64) -> Result<bool, RepoError> {
-    Err(RepoError::Storage)
+
+enum Change {
+    Category(Category),
+    Hold(bool),
 }
+
+fn change(
+    conn: &mut Connection,
+    expected: &Observed,
+    change: Change,
+    at: i64,
+) -> Result<bool, RepoError> {
+    let key = keys(expected.guild, expected.ticket)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current = load(&tx, expected.guild, expected.ticket)?.ok_or(RepoError::Conflict)?;
+    if current != *expected {
+        return Err(RepoError::Conflict);
+    }
+    if at < current.changed_at {
+        return Err(RepoError::InvalidInput);
+    }
+    let (category, held_at) = match change {
+        Change::Category(next) => {
+            if current.category == Category::BanLinked && next != Category::BanLinked {
+                return Err(RepoError::InvalidInput);
+            }
+            (next, current.held_at)
+        }
+        Change::Hold(held) => {
+            if held == current.held_at.is_some() {
+                return Ok(false);
+            }
+            (current.category, held.then_some(at))
+        }
+    };
+    if (category, held_at) == (current.category, current.held_at) {
+        return Ok(false);
+    }
+    // IMMEDIATE holds the writer lock across the full observation comparison and write.
+    one_row(tx.execute(
+        "UPDATE main.ticket_retention_facts SET category = ?3, legal_hold = ?4, hold_set_at = ?5
+         WHERE guild = ?1 AND ticket = ?2",
+        params![key[0], key[1], category.code(), held_at.is_some(), held_at],
+    )?)?;
+    append(&tx, &key, Some(current.category), category, at)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Change the stored effective category, preserving the close time and any hold.
+pub fn reclassify(
+    conn: &mut Connection,
+    expected: &Observed,
+    category: Category,
+    at: i64,
+) -> Result<bool, RepoError> {
+    change(conn, expected, Change::Category(category), at)
+}
+
+/// Set or release a legal hold without changing category or close time.
+pub fn set_hold(
+    conn: &mut Connection,
+    expected: &Observed,
+    held: bool,
+    at: i64,
+) -> Result<bool, RepoError> {
+    change(conn, expected, Change::Hold(held), at)
+}
+
+/// Inspect a bounded oldest-first slice. The lookup uses `(guild, ticket)` and must
+/// return `None` if the associated member's facts are unknown. No result authorizes a write.
 pub fn due(
-    _: &Connection,
-    _: u64,
-    _: i64,
-    _: usize,
-    _: &Settings,
-    _: impl FnMut(u64, u64) -> Option<MemberHistory>,
+    conn: &Connection,
+    guild: u64,
+    now: i64,
+    limit: usize,
+    settings: &Settings,
+    mut member_history: impl FnMut(u64, u64) -> Option<MemberHistory>,
 ) -> Result<DueBatch, RepoError> {
-    Err(RepoError::Storage)
+    const UNKNOWN: MemberHistory = MemberHistory {
+        last_sanction_at: None,
+        last_event_at: None,
+        ban_active: false,
+        ban_lifted_at: None,
+    };
+    let key = guild_key(guild)?;
+    let mode = settings.mode();
+    let mut batch = DueBatch {
+        mode,
+        candidates: Vec::new(),
+        corrupt: Vec::new(),
+        held: 0,
+        history_missing: 0,
+        clock_anomalies: 0,
+        reductions: 0,
+    };
+    if mode == Mode::Off || limit == 0 {
+        return Ok(batch);
+    }
+    let mut stmt = conn.prepare(&format!(
+        "{SELECT_FACTS} ORDER BY f.closed_at, length(f.ticket), f.ticket LIMIT ?2"
+    ))?;
+    let mut rows = stmt.query(params![key, limit.min(MAX_BATCH) as i64])?;
+    while let Some(row) = rows.next()? {
+        let (bytes, ticket_is_text) = match row.get_ref(0)? {
+            ValueRef::Text(bytes) => (bytes, true),
+            ValueRef::Blob(bytes) => (bytes, false),
+            // A NOT NULL TEXT-affinity column can only contain these two storage classes.
+            _ => return Err(RepoError::Storage),
+        };
+        let observed = ticket_is_text
+            .then(|| canonical_id(bytes))
+            .flatten()
+            .ok_or(RepoError::CorruptRow)
+            .and_then(|ticket| decode(row, guild, ticket));
+        let observed = match observed {
+            Ok(observed) => observed,
+            Err(RepoError::CorruptRow) => {
+                batch.corrupt.push(CorruptKey {
+                    guild,
+                    ticket: bytes.to_vec(),
+                    ticket_is_text,
+                });
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let facts = TicketFacts {
+            id: observed.ticket,
+            member: 0, // TR1 does not use the member ID; history is already resolved by key.
+            category: observed.category,
+            closed_at: observed.closed_at,
+            legal_hold: observed.held_at.is_some(),
+            became_ban_case: false, // Escalations are already reflected by the stored category.
+            became_moderation_case: false,
+        };
+        let history = member_history(guild, observed.ticket);
+        let verdict = policy::decide(
+            &facts,
+            history.as_ref().unwrap_or(&UNKNOWN),
+            now,
+            &settings.0,
+        );
+        match verdict {
+            Verdict::Held => batch.held += 1,
+            // An observed release/reclassification in the future cannot authorize current work.
+            _ if observed.changed_at > now => batch.clock_anomalies += 1,
+            // The placeholder can preserve a hold but must not produce any actionable result.
+            _ if history.is_none() => batch.history_missing += 1,
+            Verdict::Blocked {
+                code: BlockedCode::HistoryMissing,
+            } => batch.history_missing += 1,
+            Verdict::Blocked {
+                code: BlockedCode::Clock,
+            } => batch.clock_anomalies += 1,
+            Verdict::ReduceToSummary => batch.reductions += 1,
+            Verdict::Due { expires_at } => batch.candidates.push(Candidate {
+                observed,
+                expires_at,
+            }),
+            Verdict::Keep { .. } => {}
+        }
+    }
+    batch
+        .candidates
+        .sort_by_key(|c| (c.expires_at, c.observed.ticket));
+    Ok(batch)
 }
 
 #[cfg(test)]
