@@ -256,6 +256,15 @@ pub fn record(
             Err(RepoError::Conflict)
         };
     }
+    // Surviving history can belong to a held ticket whose facts were lost.
+    let has_history: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.ticket_retention_history WHERE guild = ?1 AND ticket = ?2)",
+        params![key[0], key[1]],
+        |row| row.get(0),
+    )?;
+    if has_history {
+        return Err(RepoError::CorruptRow);
+    }
     one_row(tx.execute(
         "INSERT INTO main.ticket_retention_facts
          (guild, ticket, category, closed_at, legal_hold, hold_set_at) VALUES (?1, ?2, ?3, ?4, 0, NULL)",

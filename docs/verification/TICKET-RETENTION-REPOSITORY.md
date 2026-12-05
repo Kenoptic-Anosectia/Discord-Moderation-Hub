@@ -18,8 +18,10 @@ No runtime wiring, migration at startup, archive mutation, or deletion is includ
 ## Repository boundaries
 
 - `record` inserts once with no hold; an identical close/category retry does not change
-  anything. A conflicting retry never replaces facts. Reclassification cannot demote a
-  ban-linked ticket. Setting an existing hold or releasing an unheld ticket is a no-op.
+  anything. A conflicting retry never replaces facts. If same-key history survives but the
+  facts row is missing, `record` returns `corrupt_row` without recreating unheld facts or
+  changing history. Reclassification cannot demote a ban-linked ticket. Setting an existing
+  hold or releasing an unheld ticket is a no-op.
 - `reclassify` and `set_hold` compare the supplied observation with the current row in one
   immediate transaction. The change and history append commit together. Earlier write times
   than the latest change are refused; the same second is accepted. Observations are valid
