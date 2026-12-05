@@ -32,6 +32,101 @@ const V1: &str = "CREATE TABLE ticket_schema(version INTEGER NOT NULL); INSERT I
  INSERT INTO tickets(id,operation,guild,opener,kind,status,channel,greeting) VALUES(3,'opa','100','11','support','active','900','sent'),(8,'opb','100','12','age','failed',NULL,'pending'),(9,'opc','100','13','support','creating',NULL,'pending');
  INSERT INTO ticket_interactions VALUES('1',3),('2',9);";
 
+type SqlRows = Vec<Vec<rusqlite::types::Value>>;
+
+fn select_rows(c: &rusqlite::Connection, sql: &str) -> SqlRows {
+    let mut stmt = c.prepare(sql).unwrap();
+    let columns = stmt.column_count();
+    stmt.query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[derive(Debug, PartialEq)]
+struct MigrationSnapshot {
+    schema: SqlRows,
+    version: Option<SqlRows>,
+    tickets: SqlRows,
+    panels: SqlRows,
+    interactions: SqlRows,
+    sequence: SqlRows,
+}
+
+fn migration_snapshot(path: &str) -> MigrationSnapshot {
+    let c = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    let has_version_table = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ticket_schema')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap();
+    MigrationSnapshot {
+        // Exclude physical root-page numbers and include implicit indexes (NULL SQL).
+        schema: select_rows(
+            &c,
+            "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name",
+        ),
+        version: has_version_table
+            .then(|| select_rows(&c, "SELECT version FROM ticket_schema ORDER BY version")),
+        tickets: select_rows(&c, "SELECT * FROM tickets ORDER BY id"),
+        panels: select_rows(&c, "SELECT * FROM ticket_panels ORDER BY message"),
+        interactions: select_rows(&c, "SELECT * FROM ticket_interactions ORDER BY interaction"),
+        sequence: select_rows(
+            &c,
+            "SELECT name, seq FROM sqlite_sequence ORDER BY name, seq",
+        ),
+    }
+}
+
+fn migration_fixture(tag: &str, change: &str) -> String {
+    let path = temp_db(tag);
+    let c = rusqlite::Connection::open(&path).unwrap();
+    c.execute_batch(V1).unwrap();
+    // Preserve evidence of a deleted high ID as well as the surviving rows.
+    c.execute("UPDATE sqlite_sequence SET seq=40 WHERE name='tickets'", [])
+        .unwrap();
+    c.execute_batch(change).unwrap();
+    path
+}
+
+async fn assert_migration_refused_without_changes(path: &str) {
+    let before = migration_snapshot(path);
+    let opened = Repository::open(path).await;
+    assert!(
+        opened.is_err(),
+        "repository open unexpectedly accepted the fixture"
+    );
+    assert_eq!(
+        migration_snapshot(path),
+        before,
+        "refused open changed the logical database"
+    );
+}
+
+#[tokio::test]
+async fn migration_rolls_back_when_v1_contains_an_orphan_interaction() {
+    let path = migration_fixture(
+        "migration-orphan",
+        "PRAGMA foreign_keys=OFF; INSERT INTO ticket_interactions VALUES('orphan',999);",
+    );
+    assert_migration_refused_without_changes(&path).await;
+}
+
+#[tokio::test]
+async fn migration_refuses_unknown_version_without_changes() {
+    let path = migration_fixture("migration-future", "UPDATE ticket_schema SET version=3;");
+    assert_migration_refused_without_changes(&path).await;
+}
+
+#[tokio::test]
+async fn migration_refuses_unversioned_existing_tickets_without_changes() {
+    let path = migration_fixture("migration-unversioned", "DROP TABLE ticket_schema;");
+    assert_migration_refused_without_changes(&path).await;
+}
+
 /// Migration keeps the sampled rows, panel, interaction replay, slot and sequence on reopen;
 /// catches losing durable identity or freeing an uncertain ticket's slot during schema upgrade.
 #[tokio::test]
