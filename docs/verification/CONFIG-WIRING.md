@@ -22,9 +22,11 @@
 lookups and key constants in `src/config.rs`, `src/features.rs`, feature `config.rs`
 files, and `KEY_*` / `*_KEY` definitions under `src/`, then cross-checking assignments
 in `.env.example` (including commented assignments). It includes parser-defined
-settings for features not yet wired into `plan_features`; listing a name does not wire
-or enable a feature. Excluded: secrets, `CONFIG_PATH`, and constants not read by a
-lookup (for example, `BUMP_GUILD_ID` is diagnostic; bump uses `GUILD_ID`).
+settings for features not yet wired into `plan_features`. Registering a key makes
+it known to the loader's diagnostics; it does not make any feature read it or enable
+anything. Excluded: secrets, `CONFIG_PATH`, and non-setting constants. For example,
+`BUMP_GUILD_ID` is a diagnostic label (bump uses `GUILD_ID`), and the job queue's
+`invalid_key` is a fallback dedupe value.
 
 ## Offline verification
 
@@ -45,5 +47,8 @@ Keep only the bot token in `.env`; `.env.example` shows its placeholder.
 
 `cargo test app_config::example_tests` checks parity with the current key inventory,
 parses every sample through the loader, and checks both examples for private values.
-The example allows no URLs. Its unwired section documents settings that have no effect
-in production, including policy-only names not read by a startup parser.
+It also discovers public `KEY_*: &str` literals under `src/` independently of the
+inventory and example, then checks that the loader recognizes each setting and that
+it has a commented example assignment. The example allows no URLs. Its unwired
+section documents settings that have no effect in production, including policy-only
+names not read by a startup parser.
