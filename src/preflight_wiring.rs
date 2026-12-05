@@ -302,12 +302,21 @@ pub(crate) mod fakes {
     pub struct FakeFacts {
         pub guild: Option<u64>,
         pub channels: HashMap<u64, Option<u64>>,
+        /// The bits per requested category. A category that is not listed is unknown.
+        pub categories: HashMap<u64, Option<u64>>,
         pub calls: AtomicUsize,
+        /// The ids the category lookups were asked about, in order.
+        pub category_lookups: std::sync::Mutex<Vec<u64>>,
     }
 
     impl FakeFacts {
         pub fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
+        }
+
+        /// The category ids this source was asked about, in order.
+        pub fn category_lookups(&self) -> Vec<u64> {
+            self.category_lookups.lock().expect("poisoned").clone()
         }
     }
 
@@ -326,6 +335,20 @@ pub(crate) mod fakes {
         ) -> Option<u64> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.channels.get(&channel_id).copied().flatten()
+        }
+
+        async fn category_permissions(
+            &self,
+            _guild_id: u64,
+            _bot_user_id: u64,
+            category_id: u64,
+        ) -> Option<u64> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.category_lookups
+                .lock()
+                .expect("poisoned")
+                .push(category_id);
+            self.categories.get(&category_id).copied().flatten()
         }
     }
 
@@ -373,7 +396,8 @@ mod tests {
     use super::fakes::{FakeFacts, FakeRoles};
     use super::*;
     use crate::preflight::{
-        Feature, PermissionLookup, RoleFactsEntry, ADMINISTRATOR, MANAGE_ROLES, SEND_MESSAGES,
+        Feature, PermissionLookup, RoleFactsEntry, ADMINISTRATOR, CONNECT, MANAGE_CHANNELS,
+        MANAGE_ROLES, MOVE_MEMBERS, SEND_MESSAGES,
     };
     use crate::roles::eligibility::RoleFacts;
     use crate::roles::runtime::{FactsOutcome, RoleEntry, SourceError};
@@ -384,6 +408,7 @@ mod tests {
     const BOT: u64 = 790_002;
     const CH_A: u64 = 790_011;
     const CH_B: u64 = 790_012;
+    const VC_CATEGORY: u64 = 790_013;
     const ROLE_LOW: u64 = 790_021;
     const ROLE_GONE: u64 = 790_029;
     const BOT_ROLE: u64 = 790_030;
@@ -521,5 +546,310 @@ mod tests {
         assert_eq!(facts.guild_permissions(GUILD, 0).await, None);
         assert_eq!(facts.channel_permissions(GUILD, BOT, 0).await, None);
         assert_eq!(facts.channel_permissions(0, BOT, CH_A).await, None);
+        assert_eq!(facts.category_permissions(GUILD, BOT, 0).await, None);
+        assert_eq!(facts.category_permissions(0, BOT, VC_CATEGORY).await, None);
+    }
+
+    // ---- Voice-room category rights (W8-VR-PRE) ----
+
+    /// The bits a voice-room category must grant the bot.
+    fn category_rights() -> u64 {
+        MANAGE_CHANNELS | MOVE_MEMBERS | CONNECT
+    }
+
+    /// A voice-room request naming one category and one role.
+    fn voice_room_request(category: u64) -> FeatureRequest {
+        let mut request = FeatureRequest::new(Feature::VoiceRooms, Mode::Live);
+        request.category = Some(category);
+        request.roles = vec![ROLE_LOW];
+        request
+    }
+
+    /// A source whose bot holds every right the voice-room feature needs.
+    fn voice_room_facts(category: u64) -> FakeFacts {
+        FakeFacts {
+            guild: Some(MANAGE_ROLES),
+            categories: [(category, Some(category_rights()))].into_iter().collect(),
+            ..FakeFacts::default()
+        }
+    }
+
+    /// The reasons the report holds for one feature.
+    fn reasons_of(report: &crate::preflight::Report, feature: Feature) -> Vec<crate::preflight::Reason> {
+        report
+            .feature(feature)
+            .map(|entry| entry.reasons.clone())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn the_gathered_category_rights_are_collected_for_the_home_target() {
+        let facts = voice_room_facts(VC_CATEGORY);
+        let input = gather(
+            target(),
+            vec![voice_room_request(VC_CATEGORY)],
+            &facts,
+            &roles(),
+        )
+        .await;
+        assert_eq!(
+            input.category_permissions,
+            vec![PermissionLookup::known(VC_CATEGORY, category_rights())],
+            "the category rights belong to the requested category"
+        );
+        assert_eq!(
+            facts.category_lookups(),
+            vec![VC_CATEGORY],
+            "exactly one category lookup, for the home target"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_right_present_leaves_the_voice_rooms_ready() {
+        let facts = voice_room_facts(VC_CATEGORY);
+        let input = gather(
+            target(),
+            vec![voice_room_request(VC_CATEGORY)],
+            &facts,
+            &roles(),
+        )
+        .await;
+        let report = crate::preflight::evaluate(&input);
+        assert_eq!(
+            report.status(Feature::VoiceRooms),
+            Some(crate::preflight::Status::Ready),
+            "every right is present, so the feature may run"
+        );
+        assert!(reasons_of(&report, Feature::VoiceRooms).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_category_disables_the_voice_rooms() {
+        let facts = FakeFacts {
+            guild: Some(MANAGE_ROLES),
+            // The category is not listed: the lookup fails.
+            ..FakeFacts::default()
+        };
+        let input = gather(
+            target(),
+            vec![voice_room_request(VC_CATEGORY)],
+            &facts,
+            &roles(),
+        )
+        .await;
+        assert_eq!(
+            input.category_permissions,
+            vec![PermissionLookup::unknown(VC_CATEGORY)],
+            "a failed lookup is unknown, not zero bits"
+        );
+        let report = crate::preflight::evaluate(&input);
+        assert_eq!(
+            report.status(Feature::VoiceRooms),
+            Some(crate::preflight::Status::Disabled)
+        );
+        assert!(reasons_of(&report, Feature::VoiceRooms)
+            .contains(&crate::preflight::Reason::PermissionsUnknown));
+    }
+
+    #[tokio::test]
+    async fn a_known_category_without_one_right_disables_the_voice_rooms() {
+        for (missing, expected) in [
+            (
+                MANAGE_CHANNELS,
+                crate::preflight::Reason::MissingManageChannels,
+            ),
+            (MOVE_MEMBERS, crate::preflight::Reason::MissingMoveMembers),
+            (CONNECT, crate::preflight::Reason::MissingConnect),
+        ] {
+            let facts = FakeFacts {
+                guild: Some(MANAGE_ROLES),
+                categories: [(VC_CATEGORY, Some(category_rights() & !missing))]
+                    .into_iter()
+                    .collect(),
+                ..FakeFacts::default()
+            };
+            let input = gather(
+                target(),
+                vec![voice_room_request(VC_CATEGORY)],
+                &facts,
+                &roles(),
+            )
+            .await;
+            assert_eq!(
+                input.category_permissions,
+                vec![PermissionLookup::known(VC_CATEGORY, category_rights() & !missing)],
+                "the known bits are the ones the bot holds"
+            );
+            let report = crate::preflight::evaluate(&input);
+            assert_eq!(
+                report.status(Feature::VoiceRooms),
+                Some(crate::preflight::Status::Disabled),
+                "a missing right disables the feature"
+            );
+            assert!(
+                reasons_of(&report, Feature::VoiceRooms).contains(&expected),
+                "the reason names the missing right"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bot_without_manage_roles_at_guild_level_is_disabled() {
+        let facts = FakeFacts {
+            guild: Some(category_rights()),
+            categories: [(VC_CATEGORY, Some(category_rights()))].into_iter().collect(),
+            ..FakeFacts::default()
+        };
+        let input = gather(
+            target(),
+            vec![voice_room_request(VC_CATEGORY)],
+            &facts,
+            &roles(),
+        )
+        .await;
+        let report = crate::preflight::evaluate(&input);
+        assert_eq!(
+            report.status(Feature::VoiceRooms),
+            Some(crate::preflight::Status::Disabled)
+        );
+        assert!(reasons_of(&report, Feature::VoiceRooms)
+            .contains(&crate::preflight::Reason::MissingManageRoles));
+    }
+
+    #[tokio::test]
+    async fn an_empty_request_asks_for_no_category_at_all() {
+        let facts = voice_room_facts(VC_CATEGORY);
+        let input = gather(target(), Vec::new(), &facts, &roles()).await;
+        assert!(
+            input.category_permissions.is_empty(),
+            "no category was requested, so none is looked up"
+        );
+        assert!(
+            facts.category_lookups().is_empty(),
+            "no category lookup at all for an empty request"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_category_asks_for_no_category() {
+        let facts = voice_room_facts(VC_CATEGORY);
+        let input = gather(target(), vec![request()], &facts, &roles()).await;
+        assert!(input.category_permissions.is_empty());
+        assert!(facts.category_lookups().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_same_category_requested_twice_is_looked_up_once() {
+        let facts = voice_room_facts(VC_CATEGORY);
+        let input = gather(
+            target(),
+            vec![
+                voice_room_request(VC_CATEGORY),
+                voice_room_request(VC_CATEGORY),
+            ],
+            &facts,
+            &roles(),
+        )
+        .await;
+        assert_eq!(
+            input.category_permissions,
+            vec![PermissionLookup::known(VC_CATEGORY, category_rights())],
+            "one entry per distinct category"
+        );
+        assert_eq!(
+            facts.category_lookups(),
+            vec![VC_CATEGORY],
+            "the duplicate is looked up once"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_different_categories_are_collected_separately() {
+        let facts = FakeFacts {
+            guild: Some(MANAGE_ROLES),
+            categories: [
+                (VC_CATEGORY, Some(category_rights())),
+                (VC_CATEGORY + 1, Some(category_rights() & !CONNECT)),
+            ]
+            .into_iter()
+            .collect(),
+            ..FakeFacts::default()
+        };
+        let input = gather(
+            target(),
+            vec![
+                voice_room_request(VC_CATEGORY),
+                voice_room_request(VC_CATEGORY + 1),
+            ],
+            &facts,
+            &roles(),
+        )
+        .await;
+        assert_eq!(
+            input.category_permissions,
+            vec![
+                PermissionLookup::known(VC_CATEGORY, category_rights()),
+                PermissionLookup::known(VC_CATEGORY + 1, category_rights() & !CONNECT),
+            ]
+        );
+        assert_eq!(facts.category_lookups(), vec![VC_CATEGORY, VC_CATEGORY + 1]);
+    }
+
+    #[tokio::test]
+    async fn a_zero_guild_asks_nobody_about_a_category() {
+        let facts = voice_room_facts(VC_CATEGORY);
+        let zero = Target {
+            guild_id: 0,
+            bot_user_id: BOT,
+        };
+        let input = gather(zero, vec![voice_room_request(VC_CATEGORY)], &facts, &roles()).await;
+        assert!(
+            facts.category_lookups().is_empty(),
+            "a zero guild asks nobody"
+        );
+        assert_eq!(
+            input.category_permissions,
+            vec![PermissionLookup::unknown(VC_CATEGORY)],
+            "the rights stay unknown, never a pass"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_source_that_answers_nothing_about_categories_keeps_them_unknown() {
+        // A source that does not implement the category lookup at all: the trait's
+        // default answer is `None`, which is unknown and never a pass.
+        struct NoCategories;
+        #[s::async_trait]
+        impl FactSource for NoCategories {
+            async fn guild_permissions(&self, _guild_id: u64, _bot_user_id: u64) -> Option<u64> {
+                Some(MANAGE_ROLES)
+            }
+            async fn channel_permissions(
+                &self,
+                _guild_id: u64,
+                _bot_user_id: u64,
+                _channel_id: u64,
+            ) -> Option<u64> {
+                None
+            }
+        }
+        let input = gather(
+            target(),
+            vec![voice_room_request(VC_CATEGORY)],
+            &NoCategories,
+            &roles(),
+        )
+        .await;
+        assert_eq!(
+            input.category_permissions,
+            vec![PermissionLookup::unknown(VC_CATEGORY)]
+        );
+        let report = crate::preflight::evaluate(&input);
+        assert_eq!(
+            report.status(Feature::VoiceRooms),
+            Some(crate::preflight::Status::Disabled)
+        );
+        assert!(reasons_of(&report, Feature::VoiceRooms)
+            .contains(&crate::preflight::Reason::PermissionsUnknown));
     }
 }
