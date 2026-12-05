@@ -171,8 +171,35 @@ impl SortSettings {
     /// returned as an error that names the KEY only. An unknown mode reads as
     /// `off`.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, SettingsError> {
-        let _ = &lookup;
-        Ok(Self::default())
+        // An unset key and a blank value both take the default.
+        let get = |key: &str| lookup(key).filter(|value| !value.trim().is_empty());
+        let mode = match get(KEY_MODE) {
+            Some(raw) => match parse_mode(KEY_MODE, Some(raw.trim())) {
+                Ok(mode) => mode,
+                Err(_) => Mode::Off,
+            },
+            None => Mode::Off,
+        };
+        let order = match get(KEY_ORDER) {
+            Some(raw) => parse_order(&raw)?,
+            None => default_order(),
+        };
+        let max_moves_per_run = match get(KEY_MAX_MOVES_PER_RUN) {
+            Some(raw) => parse_duration_secs(
+                KEY_MAX_MOVES_PER_RUN,
+                Some(raw.trim()),
+                u64::from(MIN_MAX_MOVES_PER_RUN),
+                u64::from(MAX_MAX_MOVES_PER_RUN),
+            )
+            .map_err(|err| map_setting_error(KEY_MAX_MOVES_PER_RUN, err))?
+                as u32,
+            None => DEFAULT_MAX_MOVES_PER_RUN,
+        };
+        Ok(Self {
+            mode,
+            order,
+            max_moves_per_run,
+        })
     }
 
     /// The operating mode.
@@ -302,6 +329,36 @@ impl fmt::Debug for SortPlan {
     }
 }
 
+/// Parses the comma separated state order.
+///
+/// An empty entry refuses the key: a half-written order is a mistake, not an order
+/// to run without. A code the sorter does not know refuses the key, and so does the
+/// same code twice: an order that names a code twice has two priorities for one
+/// state.
+fn parse_order(raw: &str) -> Result<Vec<SortState>, SettingsError> {
+    let mut order: Vec<SortState> = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return Err(SettingsError::new(KEY_ORDER, SettingsErrorKind::Invalid));
+        }
+        let Some(state) = SortState::from_code(trimmed) else {
+            return Err(SettingsError::new(
+                KEY_ORDER,
+                SettingsErrorKind::UnknownState,
+            ));
+        };
+        if order.contains(&state) {
+            return Err(SettingsError::new(
+                KEY_ORDER,
+                SettingsErrorKind::DuplicateState,
+            ));
+        }
+        order.push(state);
+    }
+    Ok(order)
+}
+
 /// The default state order.
 fn default_order() -> Vec<SortState> {
     vec![
@@ -334,32 +391,140 @@ fn map_setting_error(key: &'static str, err: SettingError) -> SettingsError {
 /// A room whose facts are unknown or conflicting, a room the bot does not manage and
 /// the hub keep the position they hold: no move ever names them. A room is moved
 /// exactly once, and only when it does not already hold its target position.
-pub fn plan(
-    settings: &SortSettings,
-    rooms: &[RoomFacts],
-    hub_position: u32,
-    now: i64,
-) -> SortPlan {
-    let _ = (settings, rooms, hub_position, now);
+pub fn plan(settings: &SortSettings, rooms: &[RoomFacts], hub_position: u32, now: i64) -> SortPlan {
+    let order = settings.order();
+    let shadow = settings.mode == Mode::Shadow;
+    // The feature ships off: an off run plans nothing at all, not even a count.
+    if settings.mode == Mode::Off {
+        return SortPlan {
+            moves: Vec::new(),
+            remaining: 0,
+            shadow: false,
+            planned_at: now,
+        };
+    }
+
+    // Only the rooms the bot manages may be moved, and only the ones whose facts
+    // are sound: a room that sits on the hub's slot, a room that shares its slot
+    // with another room, and a room whose state is unknown or conflicting all keep
+    // the position they hold.
+    let managed: Vec<&RoomFacts> = rooms.iter().filter(|room| room.is_managed).collect();
+    let mut movable: Vec<&RoomFacts> = Vec::new();
+    for room in &managed {
+        if room.position == hub_position {
+            continue;
+        }
+        if managed
+            .iter()
+            .filter(|other| other.position == room.position)
+            .count()
+            > 1
+        {
+            continue;
+        }
+        if resolve_state(room.flags, order).is_none() {
+            continue;
+        }
+        movable.push(room);
+    }
+
+    // The slots are the positions the movable rooms hold now, lowest first. A room
+    // that already holds its target slot is not moved.
+    let mut slots: Vec<(u32, &RoomFacts)> =
+        movable.iter().map(|room| (room.position, *room)).collect();
+    slots.sort_by_key(|(position, room)| (*position, room.channel_id));
+
+    // The target order: state priority, occupancy descending, creation time
+    // ascending, channel id ascending.
+    let mut targets: Vec<&RoomFacts> = movable.clone();
+    targets.sort_by_key(|room| {
+        let state = resolve_state(room.flags, order).unwrap_or(SortState::Open);
+        (
+            state_priority(state, order),
+            Reverse(room.occupancy),
+            room.created_at,
+            room.channel_id,
+        )
+    });
+
+    // The minimal plan: the room that belongs in a slot moves into it, and a room
+    // that already holds its target slot is not moved at all.
+    let mut moves: Vec<Move> = Vec::new();
+    for (index, room) in targets.iter().enumerate() {
+        let Some((position, holder)) = slots.get(index).copied() else {
+            break;
+        };
+        if holder.channel_id == room.channel_id {
+            continue;
+        }
+        moves.push(Move {
+            channel_id: room.channel_id,
+            from_position: position_of(&slots, room),
+            to_position: position,
+        });
+    }
+
+    let cap = settings.max_moves_per_run() as usize;
+    let remaining = moves.len().saturating_sub(cap);
+    moves.truncate(cap);
     SortPlan {
-        moves: Vec::new(),
-        remaining: 0,
-        shadow: false,
+        moves,
+        remaining,
+        shadow,
         planned_at: now,
     }
 }
 
+/// The position a room holds among the slots.
+fn position_of(slots: &[(u32, &RoomFacts)], room: &RoomFacts) -> u32 {
+    slots
+        .iter()
+        .find(|(_, holder)| holder.channel_id == room.channel_id)
+        .map_or(room.position, |(position, _)| *position)
+}
+
 /// The state of a room, as the configured order sees it.
+///
+/// Two flags that contradict each other make the facts conflicting and the state
+/// unknown. Otherwise the state is the flag the order names first; a room with no
+/// flag at all is `open`. A state the order does not name is unknown too, because
+/// the order does not say where such a room belongs.
 ///
 /// `None` when the facts are unknown or conflicting.
 fn resolve_state(flags: StateFlags, order: &[SortState]) -> Option<SortState> {
-    let _ = order;
-    None
+    if flags.looking_for_more && flags.do_not_disturb {
+        return None;
+    }
+    let mut candidates: Vec<SortState> = Vec::new();
+    if flags.looking_for_more {
+        candidates.push(SortState::Looking);
+    }
+    if flags.ask_to_join {
+        candidates.push(SortState::AskToJoin);
+    }
+    if flags.do_not_disturb {
+        candidates.push(SortState::DoNotDisturb);
+    }
+    if candidates.is_empty() {
+        candidates.push(SortState::Open);
+    }
+    let mut best: Option<(usize, SortState)> = None;
+    for candidate in candidates {
+        if let Some(index) = order.iter().position(|code| *code == candidate) {
+            if best.is_none_or(|(seen, _)| index < seen) {
+                best = Some((index, candidate));
+            }
+        }
+    }
+    best.map(|(_, state)| state)
 }
 
 /// The position of a state in the configured order.
 fn state_priority(state: SortState, order: &[SortState]) -> usize {
-    order.iter().position(|code| *code == state).unwrap_or(usize::MAX)
+    order
+        .iter()
+        .position(|code| *code == state)
+        .unwrap_or(usize::MAX)
 }
 
 #[cfg(test)]
@@ -415,7 +580,8 @@ mod tests {
     }
 
     fn triples(sorted: &SortPlan) -> Vec<(u64, u32, u32)> {
-        sorted.moves()
+        sorted
+            .moves()
             .iter()
             .map(|m| (m.channel_id, m.from_position, m.to_position))
             .collect()
@@ -471,15 +637,16 @@ mod tests {
 
     #[test]
     fn max_moves_bounds_table() {
-        for (value, expected) in [
-            ("1", Some(1)),
-            ("5", Some(5)),
-            ("20", Some(20)),
-            ("0", None),
-            ("21", None),
-            ("abc", None),
-            ("-1", None),
-            ("1e3", None),
+        // (value, accepted value, refused code)
+        for (value, expected, refused) in [
+            ("1", Some(1), "out_of_range"),
+            ("5", Some(5), "out_of_range"),
+            ("20", Some(20), "out_of_range"),
+            ("0", None, "out_of_range"),
+            ("21", None, "out_of_range"),
+            ("abc", None, "invalid"),
+            ("-1", None, "invalid"),
+            ("1e3", None, "invalid"),
         ] {
             match expected {
                 Some(number) => assert_eq!(
@@ -491,7 +658,7 @@ mod tests {
                     let err = SortSettings::from_lookup(lookup(&[(KEY_MAX_MOVES_PER_RUN, value)]))
                         .unwrap_err();
                     assert_eq!(err.key(), KEY_MAX_MOVES_PER_RUN, "{value}");
-                    assert_eq!(err.code(), "out_of_range", "{value}");
+                    assert_eq!(err.code(), refused, "{value}");
                 }
             }
         }
@@ -499,11 +666,7 @@ mod tests {
 
     #[test]
     fn blank_values_take_the_default() {
-        let s = settings(&[
-            (KEY_MODE, ""),
-            (KEY_ORDER, ""),
-            (KEY_MAX_MOVES_PER_RUN, ""),
-        ]);
+        let s = settings(&[(KEY_MODE, ""), (KEY_ORDER, ""), (KEY_MAX_MOVES_PER_RUN, "")]);
         assert_eq!(s.mode(), Mode::Off);
         assert_eq!(s.order().len(), 4);
         assert_eq!(s.max_moves_per_run(), 5);
@@ -596,7 +759,12 @@ mod tests {
         ];
         assert_eq!(
             KINDS.map(|kind| kind.code()),
-            ["invalid", "out_of_range", "unknown_state", "duplicate_state"]
+            [
+                "invalid",
+                "out_of_range",
+                "unknown_state",
+                "duplicate_state"
+            ]
         );
     }
 
@@ -660,10 +828,7 @@ mod tests {
         let sorted = plan(&s, &rooms, 0, 1_000);
         assert_eq!(sorted.moves().len(), 3);
         assert_eq!(sorted.remaining(), 0);
-        assert_eq!(
-            triples(&sorted),
-            vec![(12, 2, 1), (14, 4, 2), (11, 1, 4)]
-        );
+        assert_eq!(triples(&sorted), vec![(12, 2, 1), (14, 4, 2), (11, 1, 4)]);
     }
 
     #[test]
@@ -711,10 +876,7 @@ mod tests {
         ];
         let s = settings(&[(KEY_MODE, "live")]);
         let sorted = plan(&s, &rooms, 0, 1_000);
-        assert_eq!(
-            triples(&sorted),
-            vec![(11, 2, 1), (12, 3, 2), (13, 1, 3)]
-        );
+        assert_eq!(triples(&sorted), vec![(11, 2, 1), (12, 3, 2), (13, 1, 3)]);
 
         // With ask_to_join first in the order, the same room is an ask_to_join room.
         let reordered = settings(&[
@@ -805,7 +967,10 @@ mod tests {
             (5, full.clone(), 0),
             (20, full.clone(), 0),
         ] {
-            let s = settings(&[(KEY_MODE, "live"), (KEY_MAX_MOVES_PER_RUN, &cap.to_string())]);
+            let s = settings(&[
+                (KEY_MODE, "live"),
+                (KEY_MAX_MOVES_PER_RUN, &cap.to_string()),
+            ]);
             let sorted = plan(&s, &rooms, 0, 1_000);
             assert_eq!(triples(&sorted), expected_moves, "cap {cap}");
             assert_eq!(sorted.remaining(), expected_remaining, "cap {cap}");
@@ -867,12 +1032,14 @@ mod tests {
         ];
         let s = settings(&[(KEY_MODE, "live")]);
         let sorted = plan(&s, &rooms, 0, 1_700_000_000);
-        let err = SortSettings::from_lookup(lookup(&[(KEY_ORDER, "SecretSentinelText")]))
-            .unwrap_err();
+        let err =
+            SortSettings::from_lookup(lookup(&[(KEY_ORDER, "SecretSentinelText")])).unwrap_err();
         let mut all = format!("{sorted:?}");
         all += &format!("{:?}", rooms[0]);
         all += &format!("{:?}", rooms[1]);
-        all += &format!("{:?}", sorted.moves()[0]);
+        for move_ in sorted.moves() {
+            all += &format!("{move_:?}");
+        }
         all += &format!("{s:?}");
         all += &format!("{:?} {}", err, err);
         assert!(!all.contains(&id.to_string()), "{all}");
@@ -943,8 +1110,16 @@ mod tests {
         let mut targets: Vec<&RoomFacts> = sortable.clone();
         targets.sort_by_key(|room| {
             let state = model_state(room.flags, order).unwrap_or(SortState::Open);
-            let priority = order.iter().position(|code| *code == state).unwrap_or(usize::MAX);
-            (priority, Reverse(room.occupancy), room.created_at, room.channel_id)
+            let priority = order
+                .iter()
+                .position(|code| *code == state)
+                .unwrap_or(usize::MAX);
+            (
+                priority,
+                Reverse(room.occupancy),
+                room.created_at,
+                room.channel_id,
+            )
         });
         let mut moves: Vec<(u64, u32, u32)> = Vec::new();
         for (index, room) in targets.iter().enumerate() {
@@ -995,11 +1170,7 @@ mod tests {
             let mut rooms: Vec<RoomFacts> = Vec::new();
             let mut position = 0u32;
             for index in 0..count {
-                let flags = flags(
-                    rng.below(3) == 0,
-                    rng.below(4) == 0,
-                    rng.below(5) == 0,
-                );
+                let flags = flags(rng.below(3) == 0, rng.below(4) == 0, rng.below(5) == 0);
                 let room = RoomFacts {
                     channel_id: 1_000_000_000_000_000_000 + index as u64,
                     flags,
