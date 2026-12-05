@@ -535,6 +535,44 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_around_an_entry_is_ignored_but_whitespace_inside_it_is_refused() {
+        // The rule is uniform: the whitespace that surrounds an entry is not part of
+        // it, so it is ignored wherever the entry stands (first, last or in the
+        // middle). The whitespace *inside* an entry is part of the entry and is not
+        // in the grammar, so it refuses the whole key.
+        for spaced in [
+            "1:1=note|2:1=note",
+            " 1:1=note|2:1=note",
+            "1:1=note|2:1=note ",
+            " 1:1=note|2:1=note ",
+            "1:1=note | 2:1=note",
+            "1:1=note| 2:1=note",
+            "1:1=note| 2:1=note ",
+            " 1:1=note | 2:1=note | 3:1=note ",
+        ] {
+            let s = live(spaced);
+            assert_eq!(s.rungs.len(), 2, "ladder {spaced:?}");
+            assert_eq!(s.rungs[0].warn_count, 1, "ladder {spaced:?}");
+            assert_eq!(s.rungs[1].warn_count, 2, "ladder {spaced:?}");
+            assert_eq!(s.rungs[0].step, Step::Note, "ladder {spaced:?}");
+            assert_eq!(s.rungs[1].step, Step::Note, "ladder {spaced:?}");
+        }
+        // Whitespace inside an entry is refused: it is not in the grammar.
+        for bad in [
+            "3:7 = note",
+            "3:7= note",
+            "3 :7=note",
+            "3: 7=note",
+            "3:7=timeout: 600",
+            "3:7=note | 4:7 = note",
+        ] {
+            let err = parse_settings(lookup(&[(KEY_MODE, "live"), (KEY_LADDER, bad)]))
+                .expect_err("whitespace inside an entry must be refused");
+            assert_eq!(err.key(), KEY_LADDER, "ladder {bad:?}");
+        }
+    }
+
+    #[test]
     fn a_non_ascii_digit_is_refused() {
         // Only plain ASCII digits are a count. A Unicode digit is not the same
         // number to whoever reads the config.
