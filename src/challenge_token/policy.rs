@@ -1167,6 +1167,110 @@ mod tests {
         }
     }
 
+    fn check_rejected_lifetime(issued_at: i64, expires_at: i64) {
+        let key_bytes = golden_key_bytes();
+        let key = ChallengeKey::from_bytes(&key_bytes).unwrap();
+        let mut payload = [0; PAYLOAD_LEN];
+        payload[0] = TOKEN_VERSION;
+        payload[1..9].copy_from_slice(&42u64.to_be_bytes());
+        payload[9] = Purpose::Verify.as_byte();
+        payload[10..26].copy_from_slice(&golden_nonce());
+        payload[26..34].copy_from_slice(&issued_at.to_be_bytes());
+        payload[34..42].copy_from_slice(&expires_at.to_be_bytes());
+        let token = sign_raw_payload(&key_bytes, &payload);
+        let expect = Expect {
+            subject: Some(42),
+            purpose: Purpose::Verify,
+        };
+        assert_eq!(
+            verify(&key, &token, &expect, issued_at),
+            Err(VerifyError::Malformed)
+        );
+    }
+
+    #[test]
+    fn hardening_rejects_signed_ttl_below_minimum() {
+        check_rejected_lifetime(1_000, 1_000 + MIN_TTL_SECS - 1);
+    }
+
+    #[test]
+    fn hardening_rejects_signed_ttl_above_maximum() {
+        check_rejected_lifetime(1_000, 1_000 + MAX_TTL_SECS + 1);
+    }
+
+    #[test]
+    fn hardening_rejects_signed_ttl_overflow() {
+        check_rejected_lifetime(i64::MIN, i64::MAX);
+    }
+
+    fn verified_fixture(subject: u64, nonce_id: u64, now: i64, ttl: i64) -> Claims {
+        let key = ChallengeKey::from_bytes(&golden_key_bytes()).unwrap();
+        let mut nonce = [0; 16];
+        nonce[8..].copy_from_slice(&nonce_id.to_be_bytes());
+        let token = issue(&key, subject, Purpose::Verify, nonce, now, ttl).unwrap();
+        let expect = Expect {
+            subject: Some(subject),
+            purpose: Purpose::Verify,
+        };
+        verify(&key, &token, &expect, now).unwrap()
+    }
+
+    #[test]
+    fn hardening_subject_quota_is_isolated_and_recovers_at_expiry() {
+        let mut used = UsedNonces::new();
+        let now = 1_000;
+        let first = verified_fixture(42, 1, now, 30);
+        used.consume(&first, now).unwrap();
+        for nonce_id in 2..=100 {
+            let claims = verified_fixture(42, nonce_id, now, 60);
+            used.consume(&claims, now).unwrap();
+        }
+        let extra = verified_fixture(42, 101, now, 60);
+        assert_eq!(used.consume(&extra, now), Err(ReplayError::UsedSetFull));
+        assert_eq!(used.len(), 100);
+        assert_eq!(used.consume(&first, now), Err(ReplayError::Replayed));
+
+        let other = verified_fixture(43, 1, now, 60);
+        used.consume(&other, now).unwrap();
+        used.consume(&extra, now + 30).unwrap();
+        assert_eq!(used.len(), 101);
+    }
+
+    #[test]
+    fn hardening_direct_consume_refuses_expired_claims() {
+        let mut used = UsedNonces::new();
+        let claims = verified_fixture(42, 1, 1_000, MIN_TTL_SECS);
+        for now in [claims.expires_at(), claims.expires_at() + 1] {
+            assert_eq!(
+                used.consume(&claims, now).map_err(ReplayError::code),
+                Err("expired")
+            );
+            assert!(used.is_empty());
+        }
+    }
+
+    #[test]
+    fn hardening_sweep_watermark_never_moves_backwards() {
+        let mut used = UsedNonces::new();
+        let claims = verified_fixture(42, 1, 1_000, 60);
+        used.sweep(1_002);
+        used.sweep(1_001);
+        assert_eq!(used.consume(&claims, 1_001), Err(ReplayError::Replayed));
+        assert!(used.is_empty());
+        used.consume(&claims, 1_002).unwrap();
+    }
+
+    #[test]
+    fn hardening_consume_also_advances_watermark() {
+        let mut used = UsedNonces::new();
+        let first = verified_fixture(42, 1, 1_000, 60);
+        let second = verified_fixture(43, 1, 1_000, 60);
+        used.consume(&first, 1_002).unwrap();
+        assert_eq!(used.consume(&second, 1_001), Err(ReplayError::Replayed));
+        assert_eq!(used.len(), 1);
+        used.consume(&second, 1_002).unwrap();
+    }
+
     #[test]
     fn replay_sweep_reuse_and_verify_and_consume() {
         let key = ChallengeKey::from_bytes(&golden_key_bytes()).unwrap();
@@ -1206,17 +1310,19 @@ mod tests {
 
         // Same nonce for a different subject is distinct and succeeds.
         let tok_other = issue(&key, 78, Purpose::Verify, nonce, t0, 60).unwrap();
-        assert!(verify_and_consume(
-            &key,
-            &tok_other,
-            &Expect {
-                subject: Some(78),
-                purpose: Purpose::Verify,
-            },
-            t0,
-            &mut used
-        )
-        .is_ok());
+        assert!(
+            verify_and_consume(
+                &key,
+                &tok_other,
+                &Expect {
+                    subject: Some(78),
+                    purpose: Purpose::Verify,
+                },
+                t0,
+                &mut used
+            )
+            .is_ok()
+        );
         assert_eq!(used.len(), 2);
 
         // At expiry, old token fails with Expired, and a NEW token with the same nonce+subject succeeds after sweep.
