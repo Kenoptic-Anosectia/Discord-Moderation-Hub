@@ -20,4 +20,5 @@ pub mod config;
 pub mod policy;
 pub mod repository;
 pub mod runtime;
+pub mod sorting;
 pub mod states;
