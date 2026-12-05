@@ -375,7 +375,29 @@ mod tests {
         let actual: Vec<_> = result
             .entries
             .iter()
-            .map(|entry| (entry.store.code(), entry.status.code(), entry.status))
+            .enumerate()
+            .map(|(index, entry)| {
+                // Tie every variant to its slot in the literal code table below.
+                // A new variant must update this test even if it is never emitted.
+                let expected_index = match entry.store {
+                    Store::ActivityDaily => 0,
+                    Store::VoiceSessions => 1,
+                    Store::Levels => 2,
+                    Store::XpRetention => 3,
+                    Store::RoleMemory => 4,
+                    Store::ModerationCases => 5,
+                    Store::Tickets => 6,
+                    Store::TicketArchives => 7,
+                    Store::Safeword => 8,
+                    Store::Starboard => 9,
+                    Store::VoiceRooms => 10,
+                    Store::VoiceRoomDeputies => 11,
+                    Store::Verification => 12,
+                    Store::AuditLogQueue => 13,
+                };
+                assert_eq!(index, expected_index, "{:?}", entry.store);
+                (entry.store.code(), entry.status.code(), entry.status)
+            })
             .collect();
         use Status::{Count, NotStored};
         assert_eq!(
@@ -401,6 +423,21 @@ mod tests {
         let shown = format!("{result:?}");
         for secret in [PRIVATE.to_owned(), GUILD.to_string(), SUBJECT.to_string()] {
             assert!(!shown.contains(&secret));
+        }
+    }
+
+    #[test]
+    fn stable_status_codes_cover_every_variant() {
+        use Status::{Count, NotStored, StoreAbsent, TooLarge, Unreadable};
+        for status in [Count(0), NotStored, StoreAbsent, Unreadable, TooLarge] {
+            let expected_code = match status {
+                Count(_) => "count",
+                NotStored => "not_stored",
+                StoreAbsent => "store_absent",
+                Unreadable => "unreadable",
+                TooLarge => "too_large",
+            };
+            assert_eq!(status.code(), expected_code);
         }
     }
 
