@@ -102,8 +102,20 @@ impl ExtKind {
 
     /// Case-insensitive and trimmed; anything else (including empty) is `None`.
     pub fn from_code(raw: &str) -> Option<Self> {
-        let _ = raw;
-        None
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "thread_create" => Some(Self::ThreadCreate),
+            "thread_update" => Some(Self::ThreadUpdate),
+            "thread_delete" => Some(Self::ThreadDelete),
+            "stage_start" => Some(Self::StageStart),
+            "stage_end" => Some(Self::StageEnd),
+            "sticker_change" => Some(Self::StickerChange),
+            "scheduled_event_create" => Some(Self::ScheduledEventCreate),
+            "scheduled_event_update" => Some(Self::ScheduledEventUpdate),
+            "scheduled_event_delete" => Some(Self::ScheduledEventDelete),
+            "soundboard_change" => Some(Self::SoundboardChange),
+            "webhook_update" => Some(Self::WebhookUpdate),
+            _ => None,
+        }
     }
 
     /// The existing LG2 event this kind is routed as. Presets, per-event routes and the
@@ -211,8 +223,24 @@ impl ExtSettings {
 }
 
 fn parse_enabled_kinds(raw: Option<&str>) -> Result<[bool; 11], SettingError> {
-    let _ = raw;
-    Ok([false; 11])
+    let mut enabled = [false; 11];
+    let s = match raw {
+        Some(s) => s.trim(),
+        None => return Ok(enabled),
+    };
+    if s.is_empty() {
+        return Ok(enabled);
+    }
+    for part in s.split(',') {
+        let kind = ExtKind::from_code(part)
+            .ok_or_else(|| SettingError::InvalidValue(KEY_ENABLED_KINDS.to_string()))?;
+        let slot = &mut enabled[kind as usize];
+        if *slot {
+            return Err(SettingError::InvalidValue(KEY_ENABLED_KINDS.to_string()));
+        }
+        *slot = true;
+    }
+    Ok(enabled)
 }
 
 // ---------------------------------------------------------------------------
@@ -405,11 +433,96 @@ pub fn classify(
     facts: &ExtFacts<'_>,
     now: i64,
 ) -> Outcome {
-    // RED stub: plans nothing.
-    let _ = (settings, routing, scope, facts, now);
-    Outcome::Skip(SkipReason::ExtOff)
-}
+    let skip = Outcome::Skip;
+    if settings.mode == Mode::Off {
+        return skip(SkipReason::ExtOff);
+    }
+    let kind = facts.kind;
+    if !settings.is_enabled(kind) {
+        return skip(SkipReason::KindNotEnabled);
+    }
 
+    // Malformed facts fail closed.
+    if facts.changed > MAX_CHANGED {
+        return skip(SkipReason::MalformedFacts);
+    }
+    let age = match now.checked_sub(facts.at) {
+        Some(age) => age,
+        None => return skip(SkipReason::MalformedFacts),
+    };
+    if age < -MAX_FUTURE_SKEW_SECS {
+        return skip(SkipReason::MalformedFacts);
+    }
+    let channel = match facts.channel {
+        Some(c) => {
+            if c.guild_id.is_none() || c.channel_id.is_none() {
+                return skip(SkipReason::MalformedFacts);
+            }
+            Some(c)
+        }
+        None if kind.requires_channel() => return skip(SkipReason::MalformedFacts),
+        None => None,
+    };
+
+    if age > MAX_EVENT_AGE_SECS {
+        return skip(SkipReason::StaleEvent);
+    }
+    if kind.needs_change() && facts.changed == 0 {
+        return skip(SkipReason::NoChange);
+    }
+
+    if let Some(c) = channel {
+        if unresolved(&c.parent_id)
+            || unresolved(&c.category_id)
+            || unresolved(&c.old_parent_id)
+            || unresolved(&c.new_parent_id)
+        {
+            return skip(SkipReason::UnknownLookup);
+        }
+        match privacy_scope::may_log(scope, c) {
+            LogDecision::Allow => {}
+            LogDecision::Skip(privacy_scope::SkipReason::UnknownLookup) => {
+                return skip(SkipReason::UnknownLookup)
+            }
+            LogDecision::Skip(_) => return skip(SkipReason::PrivacyExcluded),
+        }
+    }
+
+    // Delegate routing to LG2.
+    let event = kind.route_event();
+    let ctx = Context {
+        guild_is_home: facts.guild_is_home,
+        source_channel: channel.and_then(|c| c.channel_id),
+        category: channel.and_then(|c| resolved_id(&c.category_id)),
+        actor: facts.actor,
+        actor_roles: facts.actor_roles,
+        actor_is_bot: facts.actor_is_bot,
+        private_source: facts.private_source,
+    };
+    let (destination, router_shadow) = match decide(routing, event, &ctx) {
+        Decision::Send { channel, shadow } => (channel, shadow),
+        Decision::Drop(reason) => return skip(SkipReason::Route(reason)),
+    };
+    // The router only checks the source channel and category against its ignore lists; a
+    // thread's parent channel is checked by asking it again with the parent as the source.
+    if let Some(parent) = channel.and_then(|c| resolved_id(&c.parent_id)) {
+        let parent_ctx = Context {
+            source_channel: Some(parent),
+            ..ctx
+        };
+        if let Decision::Drop(reason) = decide(routing, event, &parent_ctx) {
+            return skip(SkipReason::Route(reason));
+        }
+    }
+
+    Outcome::Plan(LogPlan {
+        kind,
+        destination,
+        apply: settings.mode == Mode::Live && !router_shadow,
+        changed: facts.changed,
+        redaction: kind.redaction(),
+    })
+}
 // ---------------------------------------------------------------------------
 // Tests (RED first: literal expectations).
 // ---------------------------------------------------------------------------
