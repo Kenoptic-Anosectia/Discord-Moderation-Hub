@@ -136,12 +136,12 @@ impl FactSource for SerenityFacts {
         bot_user_id: u64,
         category_id: u64,
     ) -> Option<u64> {
+        // The id is turned into a serenity id before anything else happens, so a zero
+        // id can never reach serenity, which would panic on it, and no call is made.
+        let channel_id = channel_id_of(category_id)?;
         if !may_lookup(guild_id, bot_user_id, category_id) {
             return None;
         }
-        // The id is turned into a serenity id before any call is made, so a zero id
-        // can never reach serenity, which would panic on it.
-        let channel_id = channel_id_of(category_id)?;
         let (guild, member) = self.guild_and_member(guild_id, bot_user_id).await?;
         let channel = self.http.get_channel(channel_id).await.ok()?;
         let s::Channel::Guild(channel) = channel else {
