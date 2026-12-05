@@ -158,9 +158,11 @@ class BackupTests(unittest.TestCase):
             writer.execute('INSERT INTO sample VALUES (3, ?)', ('wal-only-marker',))
             writer.commit()
             expected = self.snapshot(self.source)
-            files = [self.source, Path(str(self.source) + '-wal'),
-                     Path(str(self.source) + '-shm')]
-            before = {p: p.read_bytes() for p in files}
+            wal = Path(str(self.source) + '-wal')
+            shm = Path(str(self.source) + '-shm')
+            immutable_files = [self.source, wal]
+            before = {p: p.read_bytes() for p in immutable_files}
+            self.assertTrue(shm.is_file() and not shm.is_symlink())
             result = self.cli('backup', self.source, self.destination)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.cli('verify', self.destination).returncode, 0)
@@ -168,7 +170,11 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(self.cli('restore', self.destination, restored).returncode, 0)
             self.assertEqual(self.snapshot(restored), expected)
             self.assertEqual(self.snapshot(self.destination), expected)
-            self.assertEqual({p: p.read_bytes() for p in files}, before)
+            self.assertEqual({p: p.read_bytes() for p in immutable_files}, before)
+            # tools/offline_sqlite_backup.py:36-38 uses SQLite's normal WAL
+            # reader, which legitimately updates the -shm WAL-index on Linux;
+            # SQLite rebuilds -shm from -wal, so assert only it remains a file.
+            self.assertTrue(shm.is_file() and not shm.is_symlink())
 
     def test_existing_same_path_hardlink_and_directory_denied(self):
         original = self.source.read_bytes()
