@@ -286,6 +286,7 @@ impl std::error::Error for VerifyError {}
 pub enum ReplayError {
     Replayed,
     UsedSetFull,
+    Expired,
 }
 
 impl ReplayError {
@@ -293,6 +294,7 @@ impl ReplayError {
         match self {
             ReplayError::Replayed => "replayed",
             ReplayError::UsedSetFull => "used_set_full",
+            ReplayError::Expired => "expired",
         }
     }
 }
@@ -358,11 +360,14 @@ impl std::error::Error for ConsumeError {}
 pub struct UsedNonces {
     entries: BTreeMap<(u64, [u8; 16]), i64>,
     by_expiry: BTreeSet<(i64, u64, [u8; 16])>,
+    high_water: Option<i64>,
 }
 
 impl UsedNonces {
     /// Hard capacity of unexpired entries tracked simultaneously.
     pub const CAPACITY: usize = 10_000;
+    /// Maximum unexpired entries for one subject, across both purposes.
+    pub const PER_SUBJECT_CAPACITY: usize = 100;
 
     pub fn new() -> Self {
         Self::default()
@@ -376,8 +381,11 @@ impl UsedNonces {
         self.entries.is_empty()
     }
 
-    /// Removes every recorded entry whose `expires_at <= now`.
+    /// Removes expired entries and advances the replay clock, never backwards.
+    /// Callers must supply a trusted timestamp even when the table is empty.
     pub fn sweep(&mut self, now: i64) {
+        let now = self.high_water.map_or(now, |last| last.max(now));
+        self.high_water = Some(now);
         while let Some(&(expires_at, subject, nonce)) = self.by_expiry.first() {
             if expires_at <= now {
                 self.by_expiry.pop_first();
@@ -390,22 +398,32 @@ impl UsedNonces {
 
     /// Records a token's `(subject, nonce)` until its `expires_at`.
     ///
-    /// Sweeps expired entries first. Fails closed with [`ReplayError::UsedSetFull`]
-    /// if the table is full of unexpired entries.
+    /// Refuses a backward clock as [`ReplayError::Replayed`]. Otherwise, sweeps
+    /// expired entries and refuses expired claims, duplicate nonces, and inserts
+    /// beyond either capacity limit.
     pub fn consume(&mut self, claims: &Claims, now: i64) -> Result<(), ReplayError> {
+        if self.high_water.is_some_and(|last| now < last) {
+            return Err(ReplayError::Replayed);
+        }
         self.sweep(now);
+        if claims.expires_at <= now {
+            return Err(ReplayError::Expired);
+        }
         let key = (claims.subject, claims.nonce);
         if self.entries.contains_key(&key) {
             return Err(ReplayError::Replayed);
         }
-        if self.entries.len() >= Self::CAPACITY {
+        // The ordered key groups live nonces by subject. Counting this bounded
+        // range avoids a third index and keeps quota recovery tied to sweeping.
+        let subject_keys = (claims.subject, [0; 16])..=(claims.subject, [u8::MAX; 16]);
+        if self.entries.len() >= Self::CAPACITY
+            || self.entries.range(subject_keys).count() >= Self::PER_SUBJECT_CAPACITY
+        {
             return Err(ReplayError::UsedSetFull);
         }
-        if claims.expires_at > now {
-            self.entries.insert(key, claims.expires_at);
-            self.by_expiry
-                .insert((claims.expires_at, claims.subject, claims.nonce));
-        }
+        self.entries.insert(key, claims.expires_at);
+        self.by_expiry
+            .insert((claims.expires_at, claims.subject, claims.nonce));
         Ok(())
     }
 }
@@ -559,7 +577,10 @@ pub fn verify(
     }
     let issued_at = read_i64_be(&payload[26..34]);
     let expires_at = read_i64_be(&payload[34..42]);
-    if expires_at <= issued_at {
+    let ttl = expires_at
+        .checked_sub(issued_at)
+        .ok_or(VerifyError::Malformed)?;
+    if !(MIN_TTL_SECS..=MAX_TTL_SECS).contains(&ttl) {
         return Err(VerifyError::Malformed);
     }
 
@@ -1308,21 +1329,19 @@ mod tests {
             ConsumeError::Replay(ReplayError::Replayed)
         );
 
-        // Same nonce for a different subject is distinct and succeeds.
+        // Same nonce for a different subject is distinct and succeeds at the current time.
         let tok_other = issue(&key, 78, Purpose::Verify, nonce, t0, 60).unwrap();
-        assert!(
-            verify_and_consume(
-                &key,
-                &tok_other,
-                &Expect {
-                    subject: Some(78),
-                    purpose: Purpose::Verify,
-                },
-                t0,
-                &mut used
-            )
-            .is_ok()
-        );
+        assert!(verify_and_consume(
+            &key,
+            &tok_other,
+            &Expect {
+                subject: Some(78),
+                purpose: Purpose::Verify,
+            },
+            t0 + 59,
+            &mut used
+        )
+        .is_ok());
         assert_eq!(used.len(), 2);
 
         // At expiry, old token fails with Expired, and a NEW token with the same nonce+subject succeeds after sweep.
@@ -1349,7 +1368,9 @@ mod tests {
             let mut nonce = [0u8; 16];
             nonce[0..8].copy_from_slice(&((i as u64) + 1).to_be_bytes());
             let ttl = if i == 0 { 30 } else { 600 };
-            let tok = issue(&key, 100, Purpose::Verify, nonce, t0, ttl).unwrap();
+            // Exercise the global limit without saturating any subject's quota.
+            let subject = 100 + i as u64;
+            let tok = issue(&key, subject, Purpose::Verify, nonce, t0, ttl).unwrap();
             let claims = verify(&key, &tok, &expect, t0).unwrap();
             used.consume(&claims, t0).unwrap();
         }
@@ -1492,8 +1513,8 @@ mod tests {
             );
 
             // 4. Consume-after-consume is always replayed until expiry; capacity never exceeded.
-            // Sweep by using an advancing clock on a sub-stream every 50 cases so capacity stays well-exercised.
-            let base_t = 10_000_000i64 + (case as i64) * 2;
+            // Start each case at or after the previous case's last consume time.
+            let base_t = 10_000_000i64 + (case as i64) * 30;
             let replay_tok = issue(&key_a, subject, purpose, nonce, base_t, 30).unwrap();
             let first = verify_and_consume(&key_a, &replay_tok, &expect, base_t, &mut used);
             assert!(first.is_ok());
