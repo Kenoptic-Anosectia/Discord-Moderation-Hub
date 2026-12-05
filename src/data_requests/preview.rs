@@ -465,7 +465,6 @@ mod tests {
             subject_is_bot: true,
             requester: OWNER,
             verifier: OWNER,
-            ..subject_export()
         };
         assert_eq!(
             preview(
