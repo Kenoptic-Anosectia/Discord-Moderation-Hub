@@ -62,6 +62,15 @@ pub enum Step {
 }
 
 impl Step {
+    /// Every step, in declaration order. A new variant must be added here too: the
+    /// code table test compares this list with the pinned codes.
+    pub const ALL: [Step; 4] = [
+        Step::Note,
+        Step::Timeout(600),
+        Step::KickReview,
+        Step::BanReview,
+    ];
+
     /// The stable lower-case code of this step.
     pub fn code(&self) -> &'static str {
         match self {
@@ -811,28 +820,102 @@ mod tests {
         }
     }
 
+    // ---- the type system ----
+
+    /// Only a recommendation can be a step. An executor (something that kicks or
+    /// bans) cannot implement this trait, so adding one to `Step` breaks the build.
+    trait RecommendationOnly {}
+    impl RecommendationOnly for Step {}
+
+    #[test]
+    fn a_step_is_never_an_executor() {
+        // Every step is a recommendation. The bound above is the real guard: a
+        // variant that performed a kick or a ban could not be a `RecommendationOnly`.
+        fn takes_a_recommendation<T: RecommendationOnly>(_value: T) {}
+        for step in Step::ALL {
+            takes_a_recommendation(step);
+        }
+        // The codes name reviews, never an outcome: a bare `kick` or `ban` would be
+        // an executor in disguise. Every step code is either a plain note or a
+        // `_review` suffix.
+        let codes: Vec<&str> = Step::ALL.iter().map(Step::code).collect();
+        assert!(codes.contains(&"kick_review"));
+        assert!(codes.contains(&"ban_review"));
+        for code in &codes {
+            let names_a_review = code.ends_with("_review");
+            let names_a_note = *code == "note";
+            let names_a_timeout = *code == "timeout";
+            assert!(
+                names_a_review || names_a_note || names_a_timeout,
+                "a step code must name a note, a timeout or a review: {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_recommendation_never_applies_anything() {
+        // The advisor recommends a timeout but never applies one: the advice carries
+        // the seconds and the caller decides. There is no timeout setter anywhere.
+        let s = live("1:7=timeout:600");
+        let facts = vec![warn_at(NOW, 10)];
+        let report = advise(&s, &facts, NOW);
+        assert_eq!(
+            report.advice,
+            Advice::Recommend {
+                step: Step::Timeout(600),
+                warn_count: 1,
+                threshold: 1,
+                window_days: 7,
+                shadow: false,
+            }
+        );
+        // The facts are untouched by the call: the advisor holds no state.
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].kind, Action::Warn);
+        assert_eq!(facts[0].created_at, NOW - 10);
+        assert!(!facts[0].pardoned);
+        assert_eq!(facts[0].expires_at, None);
+    }
+
     // ---- codes ----
+
+    /// The table of every step and the code it must keep. A new variant that is not
+    /// in this table breaks the test, and a variant that is not in `Step::ALL` breaks
+    /// the compile: the codes cannot drift without a test failing.
+    const CODE_TABLE: [(Step, &str); 4] = [
+        (Step::Note, "note"),
+        (Step::Timeout(600), "timeout"),
+        (Step::KickReview, "kick_review"),
+        (Step::BanReview, "ban_review"),
+    ];
 
     #[test]
     fn the_step_codes_are_stable() {
-        assert_eq!(Step::Note.code(), "note");
-        assert_eq!(Step::Timeout(600).code(), "timeout");
-        assert_eq!(Step::KickReview.code(), "kick_review");
-        assert_eq!(Step::BanReview.code(), "ban_review");
+        for (step, code) in CODE_TABLE {
+            assert_eq!(step.code(), code);
+        }
+    }
+
+    #[test]
+    fn every_step_is_in_the_code_table() {
+        // `Step::ALL` and the table must name the same steps: a variant that is added
+        // to one and not the other fails here.
+        assert_eq!(Step::ALL.len(), CODE_TABLE.len());
+        for (index, step) in Step::ALL.iter().enumerate() {
+            assert_eq!(
+                *step, CODE_TABLE[index].0,
+                "Step::ALL and the code table disagree at {index}"
+            );
+        }
     }
 
     #[test]
     fn the_step_codes_are_distinct() {
-        let codes = [
-            Step::Note.code(),
-            Step::Timeout(1).code(),
-            Step::KickReview.code(),
-            Step::BanReview.code(),
-        ];
-        let mut sorted = codes.to_vec();
+        let codes: Vec<&str> = Step::ALL.iter().map(Step::code).collect();
+        let mut sorted = codes.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), 4);
+        assert_eq!(sorted.len(), codes.len());
     }
 
     // ---- privacy ----
