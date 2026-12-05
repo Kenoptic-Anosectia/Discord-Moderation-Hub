@@ -173,11 +173,9 @@ impl SortSettings {
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, SettingsError> {
         // An unset key and a blank value both take the default.
         let get = |key: &str| lookup(key).filter(|value| !value.trim().is_empty());
+        // `parse_mode` never fails: an unset, blank or unknown token reads as off.
         let mode = match get(KEY_MODE) {
-            Some(raw) => match parse_mode(KEY_MODE, Some(raw.trim())) {
-                Ok(mode) => mode,
-                Err(_) => Mode::Off,
-            },
+            Some(raw) => parse_mode(KEY_MODE, Some(raw.trim())).unwrap_or(Mode::Off),
             None => Mode::Off,
         };
         let order = match get(KEY_ORDER) {
@@ -620,6 +618,28 @@ mod tests {
     }
 
     #[test]
+    fn blank_values_take_the_default() {
+        let s = settings(&[(KEY_MODE, ""), (KEY_ORDER, ""), (KEY_MAX_MOVES_PER_RUN, "")]);
+        assert_eq!(s.mode(), Mode::Off);
+        assert_eq!(s.order().len(), 4);
+        assert_eq!(s.max_moves_per_run(), 5);
+    }
+
+    /// A value of blanks only is blank too: it takes the default and is not a
+    /// half-written order.
+    #[test]
+    fn a_value_of_blanks_takes_the_default() {
+        let s = settings(&[
+            (KEY_MODE, "   "),
+            (KEY_ORDER, "   "),
+            (KEY_MAX_MOVES_PER_RUN, "   "),
+        ]);
+        assert_eq!(s.mode(), Mode::Off);
+        assert_eq!(s.order().len(), 4);
+        assert_eq!(s.max_moves_per_run(), 5);
+    }
+
+    #[test]
     fn mode_tokens_read_as_off_when_unknown() {
         for (value, mode) in [
             ("", Mode::Off),
@@ -662,14 +682,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn blank_values_take_the_default() {
-        let s = settings(&[(KEY_MODE, ""), (KEY_ORDER, ""), (KEY_MAX_MOVES_PER_RUN, "")]);
-        assert_eq!(s.mode(), Mode::Off);
-        assert_eq!(s.order().len(), 4);
-        assert_eq!(s.max_moves_per_run(), 5);
     }
 
     #[test]
@@ -885,6 +897,27 @@ mod tests {
         ]);
         let sorted = plan(&reordered, &rooms, 0, 1_000);
         assert_eq!(triples(&sorted), vec![(12, 3, 1), (13, 1, 3)]);
+    }
+
+    /// Two managed rooms that claim the same slot are contradictory facts: neither
+    /// of them is moved, because the sorter cannot say which one holds the slot.
+    #[test]
+    fn two_managed_rooms_on_one_slot_are_left_where_they_are() {
+        // Rooms 11 and 12 both claim slot 1, so neither of them may be moved.
+        // Room 14 is looking and must come before the open room 13.
+        let rooms = vec![
+            room(11, 1, 1, 100, flags(true, false, false)),
+            room(12, 1, 1, 100, flags(false, true, false)),
+            room(13, 2, 1, 100, flags(false, false, false)),
+            room(14, 3, 1, 100, flags(true, false, false)),
+        ];
+        let s = settings(&[(KEY_MODE, "live")]);
+        let sorted = plan(&s, &rooms, 0, 1_000);
+        // The two rooms on the free slots 2 and 3 swap, and nothing else moves.
+        assert_eq!(triples(&sorted), vec![(14, 3, 2), (13, 2, 3)]);
+        assert!(!sorted.moves().iter().any(|m| m.channel_id == 11));
+        assert!(!sorted.moves().iter().any(|m| m.channel_id == 12));
+        assert!(!sorted.moves().iter().any(|m| m.to_position == 1));
     }
 
     #[test]
