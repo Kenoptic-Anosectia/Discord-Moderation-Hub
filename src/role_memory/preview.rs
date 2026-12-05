@@ -434,4 +434,89 @@ mod tests {
             }
         }
     }
+
+    /// Every stable code of the block table is pinned: a renamed or dropped code
+    /// changes what a caller sees and must fail here.
+    #[test]
+    fn every_block_code_is_pinned() {
+        for (block, code) in [
+            (PreviewBlock::InvalidSettings, "invalid_settings"),
+            (PreviewBlock::HomeGuildUnknown, "home_guild_unknown"),
+            (PreviewBlock::WrongGuild, "wrong_guild"),
+            (PreviewBlock::WrongMember, "wrong_member"),
+            (PreviewBlock::MembershipUnknown, "membership_unknown"),
+            (PreviewBlock::NotMember, "not_member"),
+            (PreviewBlock::VerificationUnknown, "verification_unknown"),
+            (PreviewBlock::RoleFactsIncomplete, "role_facts_incomplete"),
+        ] {
+            assert_eq!(block.code(), code, "{block:?}");
+        }
+        for (reason, code) in [
+            (BlockReason::Off, "off"),
+            (BlockReason::Clock, "clock"),
+            (BlockReason::Expired, "expired"),
+            (BlockReason::VerificationPending, "verification_pending"),
+            (BlockReason::Bot, "bot"),
+            (BlockReason::Banned, "banned"),
+        ] {
+            assert_eq!(PreviewBlock::Policy(reason).code(), code, "{reason:?}");
+        }
+    }
+
+    /// The code of the block the caller actually gets is the code of the table:
+    /// a missing home guild, a foreign guild and a foreign member each answer
+    /// with their own code and not with a neighbour's.
+    #[test]
+    fn the_answered_block_carries_its_own_code() {
+        let settings = settings(&[(KEY_MODE, "shadow")]);
+        let record = record(vec![ROLE]);
+        let roles = [role(ROLE)];
+        let input = facts(&roles);
+        assert_eq!(
+            preview_restore(None, &record, &settings, input)
+                .unwrap_err()
+                .code(),
+            "home_guild_unknown"
+        );
+        let mut input = facts(&roles);
+        input.guild = GUILD + 1;
+        assert_eq!(
+            preview_restore(Some(GUILD), &record, &settings, input)
+                .unwrap_err()
+                .code(),
+            "wrong_guild"
+        );
+        let mut input = facts(&roles);
+        input.user = USER + 1;
+        assert_eq!(
+            preview_restore(Some(GUILD), &record, &settings, input)
+                .unwrap_err()
+                .code(),
+            "wrong_member"
+        );
+        let mut input = facts(&roles);
+        input.membership = Membership::Unknown;
+        assert_eq!(
+            preview_restore(Some(GUILD), &record, &settings, input)
+                .unwrap_err()
+                .code(),
+            "membership_unknown"
+        );
+        let mut input = facts(&roles);
+        input.membership = Membership::Absent;
+        assert_eq!(
+            preview_restore(Some(GUILD), &record, &settings, input)
+                .unwrap_err()
+                .code(),
+            "not_member"
+        );
+        let mut input = facts(&roles);
+        input.roles = None;
+        assert_eq!(
+            preview_restore(Some(GUILD), &record, &settings, input)
+                .unwrap_err()
+                .code(),
+            "role_facts_incomplete"
+        );
+    }
 }

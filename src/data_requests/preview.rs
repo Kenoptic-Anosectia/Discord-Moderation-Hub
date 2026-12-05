@@ -365,4 +365,127 @@ mod tests {
             );
         }
     }
+
+    /// A ban that was lifted inside the tail still keeps its evidence: the store
+    /// is retained as `ban_evidence`, not anonymized. The flag reaches the policy
+    /// unchanged, so dropping it on the way in must be visible here.
+    #[test]
+    fn a_ban_lifted_inside_the_tail_keeps_its_evidence() {
+        let lifted = [
+            PreviewStoreFacts {
+                ban_lifted_within_tail: true,
+                ..facts(DataStore::ModerationCases, 5)
+            },
+            PreviewStoreFacts {
+                ban_lifted_within_tail: true,
+                ..facts(DataStore::Tickets, 5)
+            },
+            PreviewStoreFacts {
+                ban_lifted_within_tail: true,
+                ..facts(DataStore::TicketArchives, 5)
+            },
+        ];
+        let erasure = || PreviewRequest {
+            kind: RequestKind::Erasure,
+            requester: OWNER,
+            verifier: OWNER,
+            ..subject_export()
+        };
+        assert_eq!(
+            preview(erasure(), &lifted, &settings(Mode::Shadow)),
+            Ok(Preview::Retention(RetentionCounts {
+                delete_stores: 0,
+                anonymize_stores: 0,
+                retain_stores_by_reason: BTreeMap::from([
+                    ("ban_evidence", 3),
+                    ("facts_missing", 8),
+                ]),
+            }))
+        );
+        // The same stores without the tail flag are anonymized instead.
+        let plain = [
+            facts(DataStore::ModerationCases, 5),
+            facts(DataStore::Tickets, 5),
+            facts(DataStore::TicketArchives, 5),
+        ];
+        assert_eq!(
+            preview(erasure(), &plain, &settings(Mode::Shadow)),
+            Ok(Preview::Retention(RetentionCounts {
+                delete_stores: 0,
+                anonymize_stores: 3,
+                retain_stores_by_reason: BTreeMap::from([("facts_missing", 8)]),
+            }))
+        );
+    }
+
+    /// Every flag of the store facts reaches the policy unchanged: a legal hold
+    /// retains, an open case retains, a bot subject is refused and the row count
+    /// is what the export counts. Each flag is checked on its own.
+    #[test]
+    fn every_store_flag_reaches_the_policy_unchanged() {
+        let erasure = || PreviewRequest {
+            kind: RequestKind::Erasure,
+            requester: OWNER,
+            verifier: OWNER,
+            ..subject_export()
+        };
+        // A legal hold outranks everything else on that store.
+        let held = [PreviewStoreFacts {
+            legal_hold: true,
+            ban_active: true,
+            open_moderation_case: true,
+            ..facts(DataStore::ModerationCases, 5)
+        }];
+        assert_eq!(
+            preview(erasure(), &held, &settings(Mode::Shadow)),
+            Ok(Preview::Retention(RetentionCounts {
+                delete_stores: 0,
+                anonymize_stores: 0,
+                retain_stores_by_reason: BTreeMap::from(
+                    [("facts_missing", 10), ("legal_hold", 1),]
+                ),
+            }))
+        );
+        // An open case alone keeps the store.
+        let open = [PreviewStoreFacts {
+            open_moderation_case: true,
+            ..facts(DataStore::ModerationCases, 5)
+        }];
+        assert_eq!(
+            preview(erasure(), &open, &settings(Mode::Shadow)),
+            Ok(Preview::Retention(RetentionCounts {
+                delete_stores: 0,
+                anonymize_stores: 0,
+                retain_stores_by_reason: BTreeMap::from([("facts_missing", 10), ("open_case", 1),]),
+            }))
+        );
+        // A bot subject is refused before any count is made.
+        let bot = PreviewRequest {
+            kind: RequestKind::Erasure,
+            subject_is_bot: true,
+            requester: OWNER,
+            verifier: OWNER,
+            ..subject_export()
+        };
+        assert_eq!(
+            preview(
+                bot,
+                &[facts(DataStore::Activity, 5)],
+                &settings(Mode::Shadow)
+            ),
+            Err(Refusal::BotSubject)
+        );
+        // The row count is what the export observes.
+        let export = preview(
+            subject_export(),
+            &[facts(DataStore::Activity, 12_345)],
+            &settings(Mode::Shadow),
+        )
+        .unwrap();
+        let Preview::Export(counts) = &export else {
+            panic!("expected export counts");
+        };
+        assert_eq!(counts.observed_rows, 12_345);
+        assert_eq!(counts.complete_stores, 1);
+    }
 }
