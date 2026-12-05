@@ -272,7 +272,7 @@ mod migration_inventory_tests {
         &declaration[equals + 1..end]
     }
 
-    fn migration_calls(source: &str) -> Vec<(&str, Option<usize>)> {
+    fn migration_calls(source: &str, _is_storage_file: bool) -> Vec<(&str, Option<usize>)> {
         const QUALIFY: &str = "keep storage::migrate calls qualified";
         let tokens = tokens(source);
         let mut calls = Vec::new();
@@ -351,7 +351,7 @@ mod migration_inventory_tests {
         source: &'a str,
         versions: &BTreeMap<&str, Option<usize>>,
     ) -> Result<(), (&'a str, Option<usize>)> {
-        for (key, latest) in migration_calls(source) {
+        for (key, latest) in migration_calls(source, false) {
             match versions.get(key) {
                 Some(expected) if latest.is_none() || *expected == latest => (),
                 _ => return Err((key, latest)),
@@ -375,7 +375,7 @@ mod migration_inventory_tests {
                 let source = std::fs::read_to_string(&path).expect("read Rust source");
                 assert_eq!(check_calls(&source, versions), Ok(()), "{}", path.display());
                 seen.extend(
-                    migration_calls(&source)
+                    migration_calls(&source, false)
                         .into_iter()
                         .filter_map(|(key, latest)| latest.map(|_| key.to_owned())),
                 );
@@ -487,6 +487,28 @@ mod migration_inventory_tests {
             run(conn, "missing", STEPS);
         "#;
         let _ = check_calls(source, &BTreeMap::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "keep storage::migrate calls qualified")]
+    fn migration_inventory_refuses_bare_storage_call() {
+        let source = r#"
+            fn open(conn: &mut Connection) {
+                migrate(conn, "missing", &[Migration { version: 1, sql: "" }]);
+            }
+        "#;
+        let _ = migration_calls(source, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "keep storage::migrate calls qualified")]
+    fn migration_inventory_refuses_self_qualified_storage_call() {
+        let source = r#"
+            fn open(conn: &mut Connection) {
+                self::migrate(conn, "missing", &[Migration { version: 1, sql: "" }]);
+            }
+        "#;
+        let _ = migration_calls(source, true);
     }
 
     #[test]
