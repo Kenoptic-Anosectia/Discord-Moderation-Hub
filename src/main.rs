@@ -1221,8 +1221,19 @@ mod tests {
     // a list.
 
     /// Paths ("bump reset") of every command or subcommand in `commands` that is not guild-only.
-    fn commands_missing_guild_only(_commands: &[poise::Command<Data, Error>]) -> Vec<String> {
-        Vec::new()
+    fn commands_missing_guild_only(commands: &[poise::Command<Data, Error>]) -> Vec<String> {
+        fn walk(commands: &[poise::Command<Data, Error>], prefix: &str, out: &mut Vec<String>) {
+            for command in commands {
+                let path = format!("{prefix}{}", command.name);
+                if !command.guild_only {
+                    out.push(path.clone());
+                }
+                walk(&command.subcommands, &format!("{path} "), out);
+            }
+        }
+        let mut missing = Vec::new();
+        walk(commands, "", &mut missing);
+        missing
     }
 
     /// Fails with the offending paths when any command or subcommand is not guild-only.
@@ -1269,7 +1280,12 @@ mod tests {
         top.extend(["safeword", "embed", "bump"].map(String::from));
         assert_eq!(command_names(&commands), top);
         let paths = command_paths(&commands, "");
-        for nested in ["reactionrole add", "bump reset", "safeword strike", "embed sync"] {
+        for nested in [
+            "reactionrole add",
+            "bump reset",
+            "safeword strike",
+            "embed sync",
+        ] {
             assert!(paths.iter().any(|p| p == nested), "{nested} not walked");
         }
         assert_all_guild_only(&commands);

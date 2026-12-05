@@ -634,3 +634,4 @@ name keys; they remove nothing.
   is about the tracked source at the inspected base
   `2b33e469570156b9f2254e4a1357705d8c4aed4d`, and the historical base
   `9cdaf86b406788e91eaa8123bdef046702d5295c` is quoted only as history.
+- Slash commands are guild-only (owner decision Q4): every registered command and subcommand carries `guild_only`, enforced by a test in `src/main.rs` that walks the real registered command list (`every_registered_slash_command_and_subcommand_is_guild_only`); registration scope (global vs guild) is unchanged and still open.
