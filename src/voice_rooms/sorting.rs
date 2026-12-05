@@ -387,8 +387,10 @@ fn map_setting_error(key: &'static str, err: SettingError) -> SettingsError {
 /// descending, then the creation time ascending, then the channel id ascending.
 ///
 /// A room whose facts are unknown or conflicting, a room the bot does not manage and
-/// the hub keep the position they hold: no move ever names them. A room is moved
-/// exactly once, and only when it does not already hold its target position.
+/// the hub keep the position they hold: no move ever names them. A room that sits on
+/// the hub's slot and a room that shares its slot with another managed room are left
+/// where they are as well, because the sorter cannot say who holds that slot. A room
+/// is moved exactly once, and only when it does not already hold its target position.
 pub fn plan(settings: &SortSettings, rooms: &[RoomFacts], hub_position: u32, now: i64) -> SortPlan {
     let order = settings.order();
     let shadow = settings.mode == Mode::Shadow;
