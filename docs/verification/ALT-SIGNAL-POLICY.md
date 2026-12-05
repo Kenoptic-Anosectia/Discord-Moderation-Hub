@@ -101,9 +101,18 @@ Card VP2, `src/alt_signal/{mod,policy}.rs`. Pure: no serenity type, I/O, clock o
   (its upper neighbour `240.0.0.0` is excluded now) and `::1` (its neighbour `::2` is in `::/96`), the
   `AuditRecord::new` call sites (fifth argument) and the cloned record in the append-only probe, and
   the seeded sweep's IPv6 generator (kept off `2002::/16`). No other assertion was edited.
-- Untouched, owner decisions: F1 (what counts as an independent signal) and F11 (key custody and
-  reversibility of the hashes). F2, F3, F6, F7, F8 belong to the challenge-token module, not here.
+- Owner decision F1 (what counts as an independent signal, 2026-12-05): KEEP current behaviour. Signals
+  are counted exactly as before; see "Known limit" below. F11 (key custody and reversibility of the
+  hashes) stays untouched, an open owner decision. F2, F3, F6, F7, F8 belong to the challenge-token
+  module, not here.
 - No `KEY_*` constant was added: the horizon and the skew are constants.
+
+## Known limit (F1, owner decision: keep current behaviour)
+The network (/24) signal and the `asn_ua` signal can match on the same shared network, so two different
+people on one network can be linked to a banned account by 2+ signals and reach Tier 3 (the 24 h
+pending waiting room). The safeguard is staff review: moderators can contact the member and ask for
+further verification. It is not automatic punishment. How signals are counted is NOT changed by this
+card.
 
 ## NOT done (no claim is made here)
 - NOT here: the HMAC key handling (where the key comes from and how it is rotated), the signal
