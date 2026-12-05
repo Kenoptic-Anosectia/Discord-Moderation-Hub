@@ -269,3 +269,168 @@
 # VOICE_ROOM_RENAME_BUDGET = "2"
 # Rename window in seconds; policy default 600; negative window refuses renames.
 # VOICE_ROOM_RENAME_WINDOW_SECS = "600"
+
+# Alt signals
+# Alt-signal policy mode: off (default), shadow, live; unknown is off.
+# ALTSIG_MODE = "off"
+# Leave signal retention in days (7–365); default 90; invalid refuses settings.
+# ALTSIG_LEAVE_DAYS = "90"
+# Ban signal retention in days (30–1095); default 365; invalid refuses settings.
+# ALTSIG_BAN_DAYS = "365"
+
+# Data requests
+# Data request mode: off (default), shadow, live; unknown is off.
+# DSR_MODE = "off"
+# Request deadline in days (7–90); default 30.
+# DSR_DEADLINE_DAYS = "30"
+# Remind this many days before the deadline (1–30, no greater than the deadline); default 7.
+# DSR_REMINDER_DAYS_BEFORE = "7"
+# Maximum export rows per store (100–10000000); default 100000.
+# DSR_EXPORT_MAX_ROWS_PER_STORE = "100000"
+# Default opt-out scope: stats, levels, or both (default).
+# DSR_OPT_OUT_DEFAULT_SCOPE = "both"
+
+# Levels XP retention
+# XP retention mode: off (default), shadow, live; unknown is off.
+# XP_RETENTION_MODE = "off"
+# Days to retain XP after a departure (30–1095); default 365; invalid refuses settings.
+# XP_RETENTION_DAYS = "365"
+
+# Lockdown
+# Lockdown mode: off (default), shadow, live; unknown is off.
+# LOCKDOWN_MODE = "off"
+# Automatic response: off (default), log, lock; unknown is off.
+# LOCKDOWN_AUTO = "off"
+# Distinct mentions in an offending message (3–100); default 10.
+# LOCKDOWN_AUTO_MENTIONS = "10"
+# Window in seconds for counting offending messages (3–300); default 10.
+# LOCKDOWN_AUTO_WINDOW_SECS = "10"
+# Offending messages needed in the window (1–20); default 2.
+# LOCKDOWN_AUTO_MESSAGES = "2"
+# Lock duration in seconds (60–86400); default 900.
+# LOCKDOWN_DURATION_SECS = "900"
+# Automatic lock scope: channel (default) or guild.
+# LOCKDOWN_AUTO_SCOPE = "channel"
+# Comma-separated exempt role IDs (up to 20 distinct IDs); default empty.
+# LOCKDOWN_EXEMPT_ROLE_IDS = ""
+# Maximum channels per lock (1–500); default 50.
+# LOCKDOWN_MAX_CHANNELS = "50"
+
+# Log routing
+# Routing mode: off (default), shadow, live; unknown is off.
+# LOGROUTE_MODE = "off"
+# Optional nonzero default destination channel ID; default unset.
+# LOGROUTE_DEFAULT_CHANNEL_ID = ""
+# Event preset: all (default), moderation, minimal, or off.
+# LOGROUTE_PRESET = "all"
+# Explicit routes as comma-separated event=channel ID pairs (one per event); default empty.
+# LOGROUTE_ROUTES = ""
+# Comma-separated event codes to suppress (up to 20 entries); default empty.
+# LOGROUTE_DISABLED_EVENTS = ""
+# Comma-separated channel or category IDs to ignore (up to 100 entries); default empty.
+# LOGROUTE_IGNORE_CHANNEL_IDS = ""
+# Comma-separated role IDs to ignore (up to 100 entries); default empty.
+# LOGROUTE_IGNORE_ROLE_IDS = ""
+# Comma-separated user IDs to ignore (up to 100 entries); default empty.
+# LOGROUTE_IGNORE_USER_IDS = ""
+# Ignore bot actors; default false.
+# LOGROUTE_IGNORE_BOTS = "false"
+
+# Permission policy
+# Comma-separated extra owner user IDs (up to 5); default empty.
+# PERM_OWNER_IDS = ""
+# Comma-separated trusted admin user IDs (up to 20); default empty.
+# PERM_TRUSTED_ADMIN_IDS = ""
+# Comma-separated staff role IDs (up to 20); default empty.
+# PERM_STAFF_ROLE_IDS = ""
+# Permits: comma-separated command assignments; each grant is user:ID or role:ID, joined by pipes.
+# Default empty; no whitespace; at most 50 commands, 20 grants per command and 4096 bytes.
+# PERM_COMMAND_PERMITS = ""
+# Comma-separated user IDs exempt from join gate (up to 50); default empty.
+# PERM_EXEMPT_JOIN_GATE_IDS = ""
+# Comma-separated user IDs exempt from raid checks (up to 50); default empty.
+# PERM_EXEMPT_RAID_IDS = ""
+# Comma-separated user IDs exempt from lockdown (up to 50); default empty.
+# PERM_EXEMPT_LOCKDOWN_IDS = ""
+# Comma-separated user IDs exempt from link filtering (up to 50); default empty.
+# PERM_EXEMPT_LINK_FILTER_IDS = ""
+# Comma-separated user IDs exempt from verification (up to 50); default empty.
+# PERM_EXEMPT_VERIFICATION_IDS = ""
+
+# Stat docks
+# Stat dock mode: off (default), shadow, live; unknown is off.
+# STATDOCK_MODE = "off"
+# Seconds between updates; default 900; below 600 clamps to 600, above 86400 is refused.
+# STATDOCK_INTERVAL_SECS = "900"
+# Pipe-separated dock definitions (up to 10), each with a channel ID, metric and name template; default empty.
+# STATDOCK_DOCKS = ""
+# Count formatting: exact (default) or compact.
+# STATDOCK_ROUNDING = "exact"
+# Global rename budget per hour (1–12); default 6.
+# STATDOCK_MAX_RENAMES_PER_HOUR = "6"
+
+# Stats history
+# Aggregate history mode: off (default), shadow, live; unknown is off.
+# STATSHIST_MODE = "off"
+# Days of retained history (30–1095); default 365.
+# STATSHIST_RETENTION_DAYS = "365"
+# Combined emoji and sticker cap (50–2000); default 500.
+# STATSHIST_EMOJI_CAP = "500"
+# Default chart span in days (1–365); default 30.
+# STATSHIST_DEFAULT_RANGE_DAYS = "30"
+
+# Suggestions
+# Suggestions mode: off (default), shadow, live; unknown is off.
+# SUGGEST_MODE = "off"
+# Open suggestions per user (1–20); default 3.
+# SUGGEST_MAX_OPEN_PER_USER = "3"
+# Cooldown between submissions in seconds (0–86400); default 300; zero disables the cooldown.
+# SUGGEST_COOLDOWN_SECS = "300"
+# Minimum suggestion length (1–200); default 10.
+# SUGGEST_MIN_LEN = "10"
+# Maximum suggestion length (50–2000); default 1000.
+# SUGGEST_MAX_LEN = "1000"
+# Auto-expiry in days (0–365); default 30; zero disables expiry.
+# SUGGEST_EXPIRE_DAYS = "30"
+# Allow voting on one's own suggestions; default false.
+# SUGGEST_ALLOW_SELF_VOTE = "false"
+# Require a reason for approve, deny (default), both, or none.
+# SUGGEST_REASON_REQUIRED_FOR = "deny"
+# Comma-separated staff role IDs (up to 20 entries); default empty.
+# SUGGEST_STAFF_ROLE_IDS = ""
+
+# Ticket retention
+# Retention mode: off (default), shadow, live; unknown is refused.
+# TICKET_RET_MODE = "off"
+# Age-verification retention in days (1–365); default 30.
+# TICKET_RET_AGE_DAYS = "30"
+# General retention in days (30–3650); default 365.
+# TICKET_RET_GENERAL_DAYS = "365"
+# Moderation retention in years (1–10); default 3.
+# TICKET_RET_MODERATION_YEARS = "3"
+# Moderation cap in years (1–15, at least the moderation period); default 5.
+# TICKET_RET_MODERATION_CAP_YEARS = "5"
+# Ban tail retention in years (1–15); default 5.
+# TICKET_RET_BAN_TAIL_YEARS = "5"
+# Sensitive ticket retention in days (7–730); default 90.
+# TICKET_RET_SENSITIVE_DAYS = "90"
+# Tiering threshold in days (30–3650); default 730; zero disables tiering.
+# TICKET_RET_TIER_DAYS = "730"
+
+# Verification
+# Verification mode: off (default), shadow, live; unknown is off.
+# VERIFY_MODE = "off"
+# Established account cutoff in days (7–3650); default 90.
+# VERIFY_ESTABLISHED_ACCOUNT_DAYS = "90"
+# Young account cutoff in days (1–365, below the established cutoff); default 30.
+# VERIFY_YOUNG_ACCOUNT_DAYS = "30"
+# Pending verification timeout in hours (1–168); default 24.
+# VERIFY_PENDING_TIMEOUT_HOURS = "24"
+# Maximum attempts per user per hour (1–60); default 5.
+# VERIFY_MAX_ATTEMPTS_PER_USER_HOUR = "5"
+# Maximum attempts per network per hour (1–500); default 20.
+# VERIFY_MAX_ATTEMPTS_PER_NETWORK_HOUR = "20"
+# Minimum interval between attempts in seconds (0–3600); default 120.
+# VERIFY_COOLDOWN_SECS = "120"
+# Minimum linked signals for an alert (1–3); default 2.
+# VERIFY_ALERT_MIN_LINKED_SIGNALS = "2"

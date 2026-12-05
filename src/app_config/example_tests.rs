@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
+use std::fmt::Write;
+use std::fs;
+use std::path::Path;
 
 use super::keys::KNOWN_KEYS;
-use super::loader::{is_secret_key, ConfigFile};
+use super::loader::{is_secret_key, ConfigFile, KEY_CONFIG_PATH};
 
 const CONFIG: &str = include_str!("../../config.example.toml");
 const DOTENV: &str = include_str!("../../.env.example");
@@ -21,6 +24,82 @@ fn documented_assignment(line: &str) -> Option<(&str, &str)> {
 
 fn assignments() -> impl Iterator<Item = (&'static str, &'static str)> {
     CONFIG.lines().filter_map(documented_assignment)
+}
+
+// Discover conventional public KEY_ string declarations rather than maintaining
+// a second list of policy modules. This is a declaration scan, not a Rust parser.
+fn collect_declared_keys(dir: &Path, keys: &mut BTreeSet<String>) {
+    for entry in fs::read_dir(dir).expect("read source directory") {
+        let entry = entry.expect("read source entry");
+        let kind = entry.file_type().expect("read source entry type");
+        let path = entry.path();
+        if kind.is_dir() {
+            collect_declared_keys(&path, keys);
+        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+            let source = fs::read_to_string(&path).expect("read Rust source");
+            for (start, keyword) in source.match_indices("pub") {
+                let after_pub = &source[start + keyword.len()..];
+                let Some(declaration) = after_pub
+                    .strip_prefix(char::is_whitespace)
+                    .and_then(|rest| rest.trim_start().strip_prefix("const"))
+                    .and_then(|rest| rest.strip_prefix(char::is_whitespace))
+                else {
+                    continue;
+                };
+                let declaration = declaration.trim_start();
+                if !declaration.starts_with("KEY_") {
+                    continue;
+                }
+                let Some((signature, value)) = declaration.split_once('=') else {
+                    continue;
+                };
+                let Some((_, ty)) = signature.split_once(':') else {
+                    continue;
+                };
+                if ty.trim() != "&str" {
+                    continue;
+                }
+                let key = value
+                    .split_once(';')
+                    .and_then(|(value, _)| value.trim().strip_prefix('"')?.strip_suffix('"'))
+                    .unwrap_or_else(|| panic!("expected a literal key in {}", path.display()));
+                // Bootstrap and secrets belong in the environment. The job queue
+                // fallback is a dedupe value; bump's guild label is diagnostic only.
+                if key != KEY_CONFIG_PATH
+                    && !is_secret_key(key)
+                    && !(path.ends_with("jobs/queue.rs") && key == "invalid_key")
+                    && !(path.ends_with("bump/policy.rs") && key == "BUMP_GUILD_ID")
+                {
+                    keys.insert(key.to_owned());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn declared_public_config_keys_are_recognized_and_documented() {
+    let mut declared = BTreeSet::new();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    collect_declared_keys(&src, &mut declared);
+    assert!(!declared.is_empty(), "no key declarations discovered");
+
+    let mut input = String::new();
+    for key in &declared {
+        writeln!(input, "{key} = \"\"").expect("write synthetic assignment");
+    }
+    let parsed = ConfigFile::parse(&input).expect("declared keys must be valid TOML settings");
+    assert_eq!(parsed.len(), declared.len());
+    let unknown = parsed.unknown_keys(KNOWN_KEYS);
+    let documented: BTreeSet<_> = assignments().map(|(key, _)| key).collect();
+    let missing: Vec<_> = declared
+        .iter()
+        .filter(|key| !documented.contains(key.as_str()))
+        .collect();
+    assert!(
+        unknown.is_empty() && missing.is_empty(),
+        "unknown declared keys: {unknown:?}; missing example assignments: {missing:?}"
+    );
 }
 
 #[test]
