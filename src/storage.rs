@@ -68,6 +68,189 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
+#[cfg(test)]
+mod migration_inventory_tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum MigrationFamily {
+        Core,
+        Ticket,
+        ReactionRole,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct MigrationInventoryEntry {
+        family: MigrationFamily,
+        feature: &'static str,
+        latest: Option<usize>,
+        destructive: bool,
+    }
+
+    const MIGRATION_INVENTORY: &[MigrationInventoryEntry] = &[];
+
+    // Match qualified calls independently of the inventory. Keep the supported source
+    // forms explicit: literal/local const key and a local const migration array.
+    fn const_value<'a>(source: &'a str, name: &str) -> &'a str {
+        let prefix = format!("const {name}:");
+        source
+            .match_indices(&prefix)
+            .find_map(|(index, _)| {
+                let rest = &source[index + prefix.len()..];
+                rest.split_once('=').map(|(_, value)| value.trim_start())
+            })
+            .unwrap_or_else(|| panic!("expected local const {name}"))
+    }
+
+    fn literal(value: &str) -> &str {
+        let key = value
+            .strip_prefix('"')
+            .and_then(|rest| rest.split_once('"'))
+            .map(|(key, _)| key)
+            .expect("expected literal migration key");
+        assert!(key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+        key
+    }
+
+    fn migration_calls(source: &str) -> impl Iterator<Item = (&str, Option<usize>)> {
+        source
+            .match_indices("migrate")
+            .filter_map(move |(index, _)| {
+                let qualifier = source[..index].trim_end().strip_suffix("::")?.trim_end();
+                let module = qualifier
+                    .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                    .next()?;
+                if module != "storage" {
+                    return None;
+                }
+                let args = source[index + "migrate".len()..]
+                    .trim_start()
+                    .strip_prefix('(')?;
+                let mut args = args.splitn(3, ',');
+                args.next();
+                let feature = args.next().expect("missing migration key").trim();
+                let array = args.next().expect("missing migration array").trim_start();
+                let key = if feature.starts_with('"') {
+                    literal(feature)
+                } else {
+                    literal(const_value(source, feature))
+                };
+                let array = array.strip_prefix('&').unwrap_or(array).trim_start();
+                // The bump v1 upgrade fixture passes an inline slice, not the latest array.
+                // Still check its feature key, but do not count fixture steps as production.
+                if array.starts_with('[') && key == "bump" {
+                    return Some((key, None));
+                }
+                let name = array
+                    .split([',', ')'])
+                    .next()
+                    .expect("migration array name")
+                    .trim();
+                let initializer = const_value(source, name)
+                    .strip_prefix('&')
+                    .unwrap_or_else(|| const_value(source, name));
+                assert!(
+                    initializer.trim_start().starts_with('['),
+                    "expected array: {name}"
+                );
+                let (body, _) = initializer
+                    .split_once("];")
+                    .expect("unclosed migration array");
+                Some((key, Some(body.matches("Migration {").count())))
+            })
+    }
+
+    fn check_calls<'a>(
+        source: &'a str,
+        versions: &BTreeMap<&str, Option<usize>>,
+    ) -> Result<(), (&'a str, Option<usize>)> {
+        for (key, latest) in migration_calls(source) {
+            match versions.get(key) {
+                Some(expected) if latest.is_none() || *expected == latest => (),
+                _ => return Err((key, latest)),
+            }
+        }
+        Ok(())
+    }
+
+    fn check_source_tree(dir: &Path, versions: &mut BTreeMap<&str, Option<usize>>) {
+        for entry in std::fs::read_dir(dir).expect("read migration source directory") {
+            let entry = entry.expect("source directory entry");
+            let path = entry.path();
+            let kind = entry.file_type().expect("source file type");
+            if kind.is_dir() {
+                check_source_tree(&path, versions);
+            } else if kind.is_file()
+                && path.extension().is_some_and(|ext| ext == "rs")
+                && path.file_name().is_some_and(|name| name != "storage.rs")
+            {
+                let source = std::fs::read_to_string(&path).expect("read Rust source");
+                assert_eq!(check_calls(&source, versions), Ok(()), "{}", path.display());
+            }
+        }
+    }
+
+    #[test]
+    fn migration_inventory_matches_core_calls() {
+        let mut versions: BTreeMap<_, _> = MIGRATION_INVENTORY
+            .iter()
+            .filter(|entry| entry.family == MigrationFamily::Core)
+            .map(|entry| (entry.feature, entry.latest))
+            .collect();
+        check_source_tree(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut versions,
+        );
+    }
+
+    #[test]
+    fn migration_inventory_rejects_unknown_feature() {
+        let source = r#"
+            const STEPS: &[Migration] = &[Migration { version: 1, sql: "" }];
+            storage::migrate(conn, "missing", STEPS);
+        "#;
+        assert_eq!(
+            check_calls(source, &BTreeMap::new()),
+            Err(("missing", Some(1)))
+        );
+    }
+
+    #[test]
+    fn migration_inventory_rejects_stale_version() {
+        let source = r#"
+            const FEATURE: &str = "known";
+            const STEPS: [Migration; 2] = [
+                Migration { version: 1, sql: "" },
+                Migration { version: 2, sql: "" },
+            ];
+            crate::storage::migrate(
+                conn, FEATURE, &STEPS,
+            );
+        "#;
+        assert_eq!(
+            check_calls(source, &BTreeMap::from([("known", Some(1))])),
+            Err(("known", Some(2)))
+        );
+    }
+
+    #[test]
+    fn migration_inventory_distinguishes_legacy_file_families() {
+        assert!(MIGRATION_INVENTORY.contains(&MigrationInventoryEntry {
+            family: MigrationFamily::Ticket,
+            feature: "ticket_schema",
+            latest: Some(2),
+            destructive: true,
+        }));
+        assert!(MIGRATION_INVENTORY.contains(&MigrationInventoryEntry {
+            family: MigrationFamily::ReactionRole,
+            feature: "reaction_roles",
+            latest: None,
+            destructive: false,
+        }));
+    }
+}
+
 /// Lexically normalise a path: absolute, no `.`/`..`, no trailing separator,
 /// symlinks/8.3 names resolved for the longest existing ancestor, and
 /// lower-cased on Windows. Used only for comparison, never for opening.
