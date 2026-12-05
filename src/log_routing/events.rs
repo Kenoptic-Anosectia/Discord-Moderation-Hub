@@ -785,6 +785,41 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // 4b. Every tri-state flag reaches the context unchanged.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn every_tri_state_flag_reaches_the_context_unchanged() {
+        // The bot flag is driven through all three states: a mapper that
+        // collapsed "unknown" into "no" would be inventing a fact.
+        for bot in [Tri::Yes, Tri::No, Tri::Unknown] {
+            let facts = EventFacts {
+                actor_is_bot: bot,
+                ..proven(EventKind::MemberBanned)
+            };
+            let outcome = super::map(&facts);
+            let ctx = outcome.context().expect("mapped");
+            assert_eq!(ctx.actor_is_bot, bot, "actor_is_bot {bot:?}");
+        }
+
+        // The home flag and the private flag are driven through all three
+        // states too, so no unknown is ever resolved into a known.
+        for home in [Tri::Yes, Tri::No, Tri::Unknown] {
+            for private in [Tri::Yes, Tri::No, Tri::Unknown] {
+                let facts = EventFacts {
+                    guild_is_home: home,
+                    private_source: private,
+                    ..proven(EventKind::MemberBanned)
+                };
+                let outcome = super::map(&facts);
+                let ctx = outcome.context().expect("mapped");
+                assert_eq!(ctx.guild_is_home, home, "home {home:?}");
+                assert_eq!(ctx.private_source, private, "private {private:?}");
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // 5. Unknown home or private scope: no send, and the unknown is preserved.
     // -----------------------------------------------------------------------
 
