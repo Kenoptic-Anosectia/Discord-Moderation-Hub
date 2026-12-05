@@ -272,13 +272,12 @@ impl StatroleSettings {
 /// than [`MAX_RULES`] entries are refused before their content is read.
 fn parse_rules(raw: &str) -> Result<Vec<Rule>, SettingsError> {
     let refuse = |kind| SettingsError::new(KEY_RULES, kind);
-    let raw = raw.trim();
     if raw.split('|').count() > MAX_RULES {
         return Err(refuse(SettingsErrorKind::TooMany));
     }
     let mut rules: Vec<Rule> = Vec::new();
     for entry in raw.split('|') {
-        let rule = parse_rule(entry.trim()).map_err(refuse)?;
+        let rule = parse_rule(entry).map_err(refuse)?;
         if rules.iter().any(|known| known.role == rule.role) {
             return Err(refuse(SettingsErrorKind::Duplicate));
         }
@@ -342,10 +341,10 @@ fn parse_single_id(raw: &str) -> Option<u64> {
     if !is_canonical_digits(trimmed) {
         return None;
     }
-    match parse_id_list(KEY_RULES, Some(trimmed)).ok()?[..] {
-        [id] => Some(id),
-        _ => None,
-    }
+    parse_id_list(KEY_RULES, Some(trimmed))
+        .ok()?
+        .first()
+        .copied()
 }
 
 /// True for a decimal number written without padding: ASCII digits, no leading zero unless
@@ -1887,6 +1886,40 @@ mod tests {
     }
 
     // ---- ordering and the per-run budget ----
+
+    #[test]
+    fn guards_apply_only_to_a_wanted_change_and_unknown_activity_comes_first() {
+        let privileged = RoleFacts {
+            privileged: true,
+            ..role(10)
+        };
+        // Nothing would change, so nothing is skipped either.
+        let p = one(talker(1, 99), privileged);
+        assert_eq!((p.changes, p.skipped), (vec![], vec![]));
+        let holder = MemberFacts {
+            held_roles: Some(vec![10]),
+            ..talker(1, 100)
+        };
+        let p = one(holder, privileged);
+        assert_eq!((p.changes, p.skipped), (vec![], vec![]));
+        // Unknown activity is reported before any role guard.
+        let unknown = MemberFacts {
+            windows: vec![],
+            ..member(1)
+        };
+        let p = one(unknown, privileged);
+        assert_eq!(
+            p.skipped,
+            vec![skip(1, Some(10), SkipReason::ActivityUnknown)]
+        );
+        // A missing role fact is not reported while nothing would change.
+        let p = plan(
+            &live("10=messages:100:7"),
+            &facts(vec![talker(1, 99)], vec![]),
+            NOW,
+        );
+        assert_eq!((p.changes, p.skipped), (vec![], vec![]));
+    }
 
     #[test]
     fn changes_are_ordered_by_member_then_role() {
