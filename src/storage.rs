@@ -136,138 +136,215 @@ mod migration_inventory_tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
 
-    // Match qualified calls independently of the inventory. Keep the supported source
-    // forms explicit: literal/local const key and a local const migration array.
-    fn const_value<'a>(source: &'a str, name: &str) -> &'a str {
-        let prefix = format!("const {name}:");
-        source
-            .match_indices(&prefix)
-            .find_map(|(index, _)| {
-                let rest = &source[index + prefix.len()..];
-                rest.split_once('=').map(|(_, value)| value.trim_start())
-            })
-            .unwrap_or_else(|| panic!("expected local const {name}"))
-    }
-
-    fn literal(value: &str) -> &str {
-        let (key, rest) = value
-            .strip_prefix('"')
-            .and_then(|rest| rest.split_once('"'))
-            .expect("expected literal migration key");
-        let rest = rest.trim_start();
-        assert!(rest.is_empty() || rest.starts_with(';'));
-        assert!(!key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-        key
-    }
-
-    // Count top-level elements, not version fields or occurrences of `Migration {` in SQL.
-    // Only this initializer is scanned: SQL strings (quoted or raw) and line comments are
-    // opaque to the delimiter counter.
-    fn array_len(mut body: &str) -> usize {
-        body = body.strip_prefix('[').expect("expected migration array");
-        let mut nesting = Vec::new();
-        let mut count = 0;
-        let mut has_entry = false;
-        while !body.is_empty() {
-            body = body.trim_start();
-            if let Some(comment) = body.strip_prefix("//") {
-                body = comment.split_once('\n').map_or("", |(_, rest)| rest);
-                continue;
+    fn quoted_len(source: &str, quote: u8) -> usize {
+        let mut escaped = false;
+        for (offset, byte) in source.bytes().enumerate().skip(1) {
+            if byte == quote && !escaped {
+                return offset + 1;
             }
-            let first = body.chars().next().expect("unclosed migration array");
-            if let Some(string) = body.strip_prefix('"') {
-                let mut escaped = false;
-                let end = string
-                    .char_indices()
-                    .find(|&(_, ch)| {
-                        let closes = ch == '"' && !escaped;
-                        escaped = ch == '\\' && !escaped;
-                        closes
-                    })
-                    .expect("unclosed migration string")
-                    .0;
-                body = &body[end + 2..];
-                continue;
-            }
-            if let Some(raw) = body.strip_prefix('r') {
-                let hashes = raw.len() - raw.trim_start_matches('#').len();
-                if let Some(string) = raw[hashes..].strip_prefix('"') {
-                    let end = format!("\"{}", &raw[..hashes]);
-                    body = string.split_once(&end).expect("unclosed raw SQL string").1;
-                    continue;
-                }
-            }
-            match first {
-                ']' if nesting.is_empty() => return count + usize::from(has_entry),
-                ';' if nesting.is_empty() => panic!("use an explicit migration array"),
-                ',' if nesting.is_empty() => {
-                    assert!(has_entry, "empty migration array element");
-                    count += 1;
-                    has_entry = false;
-                }
-                '[' | '{' | '(' => {
-                    nesting.push(first);
-                    has_entry = true;
-                }
-                ']' => assert_eq!(nesting.pop(), Some('[')),
-                '}' => assert_eq!(nesting.pop(), Some('{')),
-                ')' => assert_eq!(nesting.pop(), Some('(')),
-                _ => has_entry = true,
-            }
-            body = &body[first.len_utf8()..];
+            escaped = byte == b'\\' && !escaped;
         }
-        panic!("unclosed migration array");
+        panic!("unclosed Rust literal");
     }
 
-    fn migration_calls(source: &str) -> impl Iterator<Item = (&str, Option<usize>)> {
+    fn literal_len(source: &str) -> Option<usize> {
+        let body = source.strip_prefix(['b', 'c']).unwrap_or(source);
+        let prefix = source.len() - body.len();
+        if body.starts_with('"') {
+            return Some(prefix + quoted_len(body, b'"'));
+        }
+        if let Some(raw) = body.strip_prefix('r') {
+            let rest = raw.trim_start_matches('#');
+            if let Some(content) = rest.strip_prefix('"') {
+                let hashes = &raw[..raw.len() - rest.len()];
+                let end = format!("\"{hashes}");
+                let (value, _) = content.split_once(&end).expect("unclosed raw Rust literal");
+                return Some(prefix + 2 + hashes.len() + value.len() + end.len());
+            }
+        }
+        // A single quote can also start a lifetime or label, not a char literal.
+        if let Some(content) = body.strip_prefix('\'') {
+            if content.starts_with('\\') {
+                return Some(prefix + quoted_len(body, b'\''));
+            }
+            let first = content.chars().next()?.len_utf8();
+            if content[first..].starts_with('\'') {
+                return Some(prefix + first + 2);
+            }
+        }
+        None
+    }
+
+    fn after_block_comment(mut source: &str) -> &str {
+        let mut depth = 1;
+        while depth > 0 {
+            let next = source.find(['/', '*']).expect("unclosed block comment");
+            source = &source[next..];
+            if source.starts_with("/*") {
+                depth += 1;
+                source = &source[2..];
+            } else if source.starts_with("*/") {
+                depth -= 1;
+                source = &source[2..];
+            } else {
+                source = &source[1..];
+            }
+        }
         source
-            .match_indices("migrate")
-            .filter_map(move |(index, _)| {
-                let qualifier = source[..index].trim_end().strip_suffix("::")?.trim_end();
-                let module = qualifier
-                    .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
-                    .next()?;
-                if module != "storage" {
-                    return None;
+    }
+
+    // Keep literals opaque, even when they contain source examples or SQL punctuation.
+    // This is a lexical guard for repository conventions, not Rust name resolution.
+    fn tokens(mut source: &str) -> Vec<&str> {
+        let mut result = Vec::new();
+        while let Some(first) = source.trim_start().chars().next() {
+            source = source.trim_start();
+            if let Some(comment) = source.strip_prefix("//") {
+                source = comment.split_once('\n').map_or("", |(_, rest)| rest);
+            } else if let Some(comment) = source.strip_prefix("/*") {
+                source = after_block_comment(comment);
+            } else if let Some(len) = literal_len(source) {
+                result.push(&source[..len]);
+                source = &source[len..];
+            } else if let Some(rest) = source.strip_prefix("::") {
+                result.push("::");
+                source = rest;
+            } else if first.is_alphanumeric() || first == '_' {
+                let ident = source.strip_prefix("r#").unwrap_or(source);
+                let end = ident
+                    .find(|c: char| !c.is_alphanumeric() && c != '_')
+                    .unwrap_or(ident.len());
+                result.push(&ident[..end]);
+                source = &ident[end..];
+            } else {
+                result.push(&source[..first.len_utf8()]);
+                source = &source[first.len_utf8()..];
+            }
+        }
+        result
+    }
+
+    fn top_level(tokens: &[&str], stops: &[&str]) -> Option<usize> {
+        let mut depth = 0;
+        for (index, &token) in tokens.iter().enumerate() {
+            if depth == 0 && stops.contains(&token) {
+                return Some(index);
+            }
+            match token {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" if depth == 0 => return None,
+                ")" | "]" | "}" => depth -= 1,
+                _ => (),
+            }
+        }
+        None
+    }
+
+    fn comma_items<'t, 's>(mut tokens: &'t [&'s str]) -> impl Iterator<Item = &'t [&'s str]> {
+        std::iter::from_fn(move || {
+            if tokens.is_empty() {
+                return None;
+            }
+            let end = top_level(tokens, &[","]).unwrap_or(tokens.len());
+            let item = &tokens[..end];
+            assert!(
+                !item.is_empty(),
+                "empty migration argument or array element"
+            );
+            tokens = tokens.get(end + 1..).unwrap_or_default();
+            Some(item)
+        })
+    }
+
+    fn const_value<'t, 's>(tokens: &'t [&'s str], name: &str) -> &'t [&'s str] {
+        let mut declarations = tokens.windows(3).enumerate().filter_map(|(index, window)| {
+            (window == ["const", name, ":"]).then_some(&tokens[index + 3..])
+        });
+        let declaration = declarations
+            .next()
+            .unwrap_or_else(|| panic!("expected local const {name}"));
+        assert!(
+            declarations.next().is_none(),
+            "ambiguous local const {name}"
+        );
+        let end = top_level(declaration, &[";"]).expect("missing end of migration const");
+        let equals = top_level(&declaration[..end], &["="]).expect("missing migration initializer");
+        &declaration[equals + 1..end]
+    }
+
+    fn migration_calls(source: &str) -> Vec<(&str, Option<usize>)> {
+        const QUALIFY: &str = "keep storage::migrate calls qualified";
+        let tokens = tokens(source);
+        let mut calls = Vec::new();
+        let mut function = None;
+        for (index, tail) in (0..tokens.len()).map(|i| (i, &tokens[i..])) {
+            match tail {
+                ["fn", name, ..] => function = Some(*name),
+                ["storage", "as", ..] | ["storage", "::", "*", ..] => panic!("{QUALIFY}"),
+                ["storage", "::", "{", imports @ ..] => {
+                    let end = top_level(imports, &["}"]).expect("unclosed storage import");
+                    assert!(
+                        !imports[..end]
+                            .iter()
+                            .any(|token| matches!(*token, "migrate" | "*"))
+                            && !imports[..end].windows(2).any(|pair| pair == ["self", "as"]),
+                        "{QUALIFY}"
+                    );
                 }
-                let args = source[index + "migrate".len()..]
-                    .trim_start()
-                    .strip_prefix('(')?;
-                let mut args = args.splitn(3, ',');
-                args.next();
-                let feature = args.next().expect("missing migration key").trim();
-                let array = args.next().expect("missing migration array").trim_start();
-                let key = if feature.starts_with('"') {
-                    literal(feature)
-                } else {
-                    literal(const_value(source, feature))
-                };
-                let array = array.strip_prefix('&').unwrap_or(array).trim_start();
-                // The bump v1 upgrade fixture passes an inline slice, not the latest array.
-                // Still check its feature key, but do not count fixture steps as production.
-                if array.starts_with('[')
-                    && source[..index]
-                        .rsplit_once("fn ")
-                        .is_some_and(|(_, function)| {
-                            function.starts_with(
-                                "round3_upgrades_a_v1_row_without_losing_its_reminder_mark()",
-                            )
-                        })
-                {
-                    return Some((key, None));
+                ["storage", "::", "migrate", "(", args @ ..] => {
+                    let end = top_level(args, &[")"]).expect("unclosed migration call");
+                    let mut args = comma_items(&args[..end]);
+                    let (Some(_), Some([feature]), Some(array), None) =
+                        (args.next(), args.next(), args.next(), args.next())
+                    else {
+                        panic!("expected connection, key and array in migration call");
+                    };
+                    let key_token = if feature.starts_with('"') {
+                        feature
+                    } else {
+                        let [literal] = const_value(&tokens, feature) else {
+                            panic!("expected literal migration key");
+                        };
+                        literal
+                    };
+                    let key = key_token.trim_matches('"');
+                    assert!(
+                        key_token.starts_with('"')
+                            && !key.is_empty()
+                            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    );
+
+                    let array = array.strip_prefix(&["&"]).unwrap_or(array);
+                    // The bump v1 upgrade fixture intentionally supplies an old inline slice.
+                    let is_v1_fixture = array.first() == Some(&"[")
+                        && key == "bump"
+                        && function
+                            == Some("round3_upgrades_a_v1_row_without_losing_its_reminder_mark");
+                    let latest = if is_v1_fixture {
+                        None
+                    } else {
+                        let array = if let [name] = array {
+                            const_value(&tokens, name)
+                        } else {
+                            array
+                        };
+                        let array = array.strip_prefix(&["&"]).unwrap_or(array);
+                        let ["[", entries @ .., "]"] = array else {
+                            panic!("expected migration array")
+                        };
+                        assert!(
+                            top_level(entries, &[";"]).is_none(),
+                            "use an explicit migration array"
+                        );
+                        Some(comma_items(entries).count())
+                    };
+                    calls.push((key, latest));
                 }
-                if array.starts_with('[') {
-                    return Some((key, Some(array_len(array))));
-                }
-                let name = array
-                    .split([',', ')'])
-                    .next()
-                    .expect("migration array name")
-                    .trim();
-                let initializer = const_value(source, name);
-                let initializer = initializer.strip_prefix('&').unwrap_or(initializer);
-                Some((key, Some(array_len(initializer.trim_start()))))
-            })
+                ["storage", "::", "migrate", ..] => panic!("{QUALIFY} (token {index})"),
+                _ => (),
+            }
+        }
+        calls
     }
 
     fn check_calls<'a>(
@@ -294,14 +371,12 @@ mod migration_inventory_tests {
             let kind = entry.file_type().expect("source file type");
             if kind.is_dir() {
                 check_source_tree(&path, versions, seen);
-            } else if kind.is_file()
-                && path.extension().is_some_and(|ext| ext == "rs")
-                && path.file_name().is_some_and(|name| name != "storage.rs")
-            {
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
                 let source = std::fs::read_to_string(&path).expect("read Rust source");
                 assert_eq!(check_calls(&source, versions), Ok(()), "{}", path.display());
                 seen.extend(
                     migration_calls(&source)
+                        .into_iter()
                         .filter_map(|(key, latest)| latest.map(|_| key.to_owned())),
                 );
             }
