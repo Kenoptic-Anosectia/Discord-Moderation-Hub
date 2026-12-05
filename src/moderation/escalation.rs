@@ -190,6 +190,10 @@ pub fn parse_settings(
 /// ```
 ///
 /// One malformed entry refuses the whole key.
+///
+/// The whitespace that surrounds an entry is not part of it and is ignored, wherever
+/// the entry stands. The whitespace *inside* an entry is part of it and is not in the
+/// grammar, so it refuses the key.
 fn parse_ladder(raw: &str) -> Result<Vec<Rung>, ConfigError> {
     let mut rungs: Vec<Rung> = Vec::new();
     for entry in raw.split('|') {
@@ -198,6 +202,7 @@ fn parse_ladder(raw: &str) -> Result<Vec<Rung>, ConfigError> {
         }
         // The step may hold a colon (`timeout:600`), so the `=` is read first: everything
         // behind it is the step, everything before it is the two counts.
+        let entry = entry.trim();
         let (counts_text, step_text) = entry.split_once('=').ok_or(ConfigError(KEY_LADDER))?;
         let (count_text, window_text) =
             counts_text.split_once(':').ok_or(ConfigError(KEY_LADDER))?;
@@ -548,7 +553,6 @@ mod tests {
             "1:1=note | 2:1=note",
             "1:1=note| 2:1=note",
             "1:1=note| 2:1=note ",
-            " 1:1=note | 2:1=note | 3:1=note ",
         ] {
             let s = live(spaced);
             assert_eq!(s.rungs.len(), 2, "ladder {spaced:?}");
@@ -557,6 +561,12 @@ mod tests {
             assert_eq!(s.rungs[0].step, Step::Note, "ladder {spaced:?}");
             assert_eq!(s.rungs[1].step, Step::Note, "ladder {spaced:?}");
         }
+        // The same rule holds with three rungs: the outer whitespace of the whole
+        // value and the whitespace around each separator are ignored.
+        let s = live(" 1:1=note | 2:1=note | 3:1=note ");
+        assert_eq!(s.rungs.len(), 3);
+        assert_eq!(s.rungs[2].warn_count, 3);
+        assert_eq!(s.rungs[2].step, Step::Note);
         // Whitespace inside an entry is refused: it is not in the grammar.
         for bad in [
             "3:7 = note",
@@ -921,15 +931,19 @@ mod tests {
 
     // ---- the type system ----
 
-    /// Only a recommendation can be a step. An executor (something that kicks or
-    /// bans) cannot implement this trait, so adding one to `Step` breaks the build.
+    /// Only a recommendation can be a step. The trait carries no method, so it does
+    /// not by itself stop an executor: the guard that works is the code-shape
+    /// assertion in `a_step_is_never_an_executor` below, which fails the test run
+    /// when a step stops naming a note, a timeout or a review.
     trait RecommendationOnly {}
     impl RecommendationOnly for Step {}
 
     #[test]
     fn a_step_is_never_an_executor() {
-        // Every step is a recommendation. The bound above is the real guard: a
-        // variant that performed a kick or a ban could not be a `RecommendationOnly`.
+        // Every step is a recommendation. The guard is the code-shape assertion
+        // below: a variant that performed a kick or a ban would have to name
+        // something other than a note, a timeout or a review, and the assertion
+        // would fail the test run.
         fn takes_a_recommendation<T: RecommendationOnly>(_value: T) {}
         for step in Step::ALL {
             takes_a_recommendation(step);
