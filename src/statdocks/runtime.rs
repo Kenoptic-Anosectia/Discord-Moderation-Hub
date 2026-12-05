@@ -324,20 +324,40 @@ pub struct ShadowTickSummary {
 }
 
 impl From<&ShadowReport> for ShadowTickSummary {
-    fn from(_report: &ShadowReport) -> Self {
-        unimplemented!("ShadowTickSummary::from")
+    fn from(report: &ShadowReport) -> Self {
+        Self {
+            disposition: report.disposition,
+            configured_docks: report.docks_configured,
+            skipped_docks: report.docks_not_simulated,
+            simulated_renames: report.renames_simulated,
+            remaining_budget: report.budget_remaining,
+        }
     }
 }
 
 impl fmt::Debug for ShadowTickSummary {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        unimplemented!("ShadowTickSummary::Debug")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShadowTickSummary")
+            .field("disposition", &self.disposition)
+            .field("configured_docks", &self.configured_docks)
+            .field("skipped_docks", &self.skipped_docks)
+            .field("simulated_renames", &self.simulated_renames)
+            .field("remaining_budget", &self.remaining_budget)
+            .finish()
     }
 }
 
 impl fmt::Display for ShadowTickSummary {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        unimplemented!("ShadowTickSummary::Display")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "disposition={} configured_docks={} skipped_docks={} simulated_renames={} remaining_budget={}",
+            self.disposition,
+            self.configured_docks,
+            self.skipped_docks,
+            self.simulated_renames,
+            self.remaining_budget
+        )
     }
 }
 
@@ -356,17 +376,17 @@ pub struct ShadowSchedulerHandle {
 impl ShadowSchedulerHandle {
     /// Requests the scheduler task to stop.
     pub fn shutdown(&self) {
-        unimplemented!("ShadowSchedulerHandle::shutdown")
+        self.stop.send_replace(true);
     }
 
     /// True once the scheduler task has exited.
     pub fn is_finished(&self) -> bool {
-        unimplemented!("ShadowSchedulerHandle::is_finished")
+        self.task.is_finished()
     }
 
     /// Waits for the scheduler task to exit.
     pub async fn join(self) {
-        unimplemented!("ShadowSchedulerHandle::join")
+        let _ = self.task.await;
     }
 }
 
@@ -416,18 +436,72 @@ where
 {
     /// Spawns the held, cancellable scheduler task.
     pub fn spawn(self) -> ShadowSchedulerHandle {
-        unimplemented!("ShadowScheduler::spawn")
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(self.run(rx));
+        ShadowSchedulerHandle { stop, task }
     }
 
     /// Runs the scheduler loop until shutdown or non-shadow mode.
-    pub async fn run(self, _stop: watch::Receiver<bool>) {
-        unimplemented!("ShadowScheduler::run")
+    pub async fn run(mut self, mut stop: watch::Receiver<bool>) {
+        if self.settings.mode != Mode::Shadow || *stop.borrow_and_update() {
+            return;
+        }
+        let min_interval = i64::try_from(MIN_INTERVAL_SECS).unwrap_or(600);
+        let interval_secs = i64::try_from(self.settings.effective_interval_secs())
+            .unwrap_or(i64::MAX)
+            .max(min_interval);
+        let mut last_tick_at: Option<i64> = None;
+
+        loop {
+            if *stop.borrow_and_update() {
+                break;
+            }
+            let now = self.clock.now();
+            if let Some(last) = last_tick_at {
+                if now.saturating_sub(last) < interval_secs {
+                    let deadline = last.saturating_add(interval_secs);
+                    if !wait_or_stop(&*self.clock, &mut stop, deadline).await {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            let snapshot = self.source.snapshot();
+            let outcome = tick(&self.state, &snapshot, self.home, now, &self.settings);
+            self.state = outcome.shadow.state;
+            self.sink
+                .emit(ShadowTickSummary::from(&outcome.shadow.report));
+            last_tick_at = Some(now);
+
+            let deadline = now.saturating_add(interval_secs);
+            if !wait_or_stop(&*self.clock, &mut stop, deadline).await {
+                break;
+            }
+        }
+    }
+}
+
+async fn wait_or_stop<C: Clock>(
+    clock: &C,
+    stop: &mut watch::Receiver<bool>,
+    deadline: i64,
+) -> bool {
+    tokio::select! {
+        biased;
+        changed = stop.changed() => matches!(changed, Ok(()) if !*stop.borrow_and_update()),
+        () = clock.sleep_until(deadline) => true,
     }
 }
 
 impl<C, S, K> fmt::Debug for ShadowScheduler<C, S, K> {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        unimplemented!("ShadowScheduler::Debug")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShadowScheduler")
+            .field("home_set", &(self.home != 0))
+            .field("docks_configured", &self.settings.docks.len())
+            .field("tracked_docks", &self.state.tracked_docks())
+            .field("simulated_renames", &self.state.simulated_renames())
+            .finish()
     }
 }
 

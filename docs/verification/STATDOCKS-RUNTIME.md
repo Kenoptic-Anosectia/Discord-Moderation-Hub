@@ -1,16 +1,17 @@
 # STATDOCKS-RUNTIME - cache-only facts adapter and one pure shadow tick (uncalled)
 
-Card W8-SD-A, `src/statdocks/runtime.rs` (+ one `pub mod runtime;` line in
-`src/statdocks/mod.rs`). Data half of a later runtime: no caller, no wiring, no port.
+Cards W8-SD-A & W8-SD-TICK, `src/statdocks/runtime.rs`. Uncalled adapter + held shadow
+scheduler: no caller, no wiring, no Discord write interface.
 
 ## WHAT IT DOES
 
 - `home_facts(snapshot, home, now) -> HomeFacts` turns a plain `CacheSnapshot` (what a cache
   holds about its guilds) into the `policy::Facts` of ONE home guild: members, humans, bots,
   role counts, boosts, channels, plus the injected `now`.
-- `tick(state, snapshot, home, now, settings) -> TickOutcome` reads the home facts and threads
-  the `ShadowState` through `shadow::simulate`. It decides nothing itself: the interval, the
-  hourly budget, the backoff and the skip-unknown rule stay the policy's.
+- `tick(state, snapshot, home, now, settings) -> TickOutcome` threads `ShadowState` through
+  `shadow::simulate`; interval, hourly budget, backoff and skip-unknown stay the policy's.
+- `ShadowScheduler` + `ShadowSchedulerHandle` run a held, cancellable loop driven by an
+  injected `Clock`, `SnapshotSource`, and `ShadowSink` emitting `ShadowTickSummary`.
 
 ## RULES
 
@@ -29,18 +30,19 @@ Card W8-SD-A, `src/statdocks/runtime.rs` (+ one `pub mod runtime;` line in
   members is a stale cache and gives `None` for both, never a wrapped number.
 - ROLES. A role listed twice is `None`, even when both entries agree. The policy caps the map
   at 64 roles; the roles are taken in id order, so the survivors do not depend on input order.
-- OFF / LIVE. `tick` does not read the cache unless the mode is `shadow`. The memory is
-  handed back whole (not advanced), the report carries no counts, and `home` is `not_read`.
+- OFF / LIVE / SHUTDOWN. `tick` and `ShadowScheduler` do not read the cache in `off`/`live`
+  or after shutdown; shadow emits at most once per effective interval (>=600 s), no burst.
 - PURE. The memory passed in is never changed; the same inputs give the same outcome.
 - PRIVACY. `Debug`/`Display` of every type print stable codes, flags and item counts only: no
   id, no count value, no name, no template. The output of a tick is the policy's redacted
   `ShadowReport` plus the `HomeStatus` code (`complete`, `partial`, `unavailable`, `missing`,
-  `ambiguous`, `not_read`).
+  `ambiguous`, `not_read`); `ShadowTickSummary` allows only disposition, configured/skipped
+  docks, simulated renames, remaining budget.
 
 ## TESTED
 
-26 unit tests in `runtime.rs`, all against the REAL `policy` and `shadow` code with synthetic
-data only. RED `1f96e49` (26 of 26 failed, stubs panic) -> GREEN is the next commit.
+31 unit tests in `runtime.rs` (26 SD-A + 5 SD-TICK with fake clock & manual tokio runtime,
+no real sleep). SD-TICK RED `f5fc899` (5 failed) -> GREEN is the next commit.
 Fixtures: a two-guild cache (home and foreign, both orders), a partial cache (one member short,
 one over, member count unknown, bot count unknown), an unavailable guild, a missing and a
 doubly listed home, 65 roles in both orders, `u64::MAX` counts and `i64` extreme times. The
@@ -63,5 +65,5 @@ errors, 0 not applied.
 
 ## NOT DONE
 
-No runtime, scheduler, task, Discord call, command, persistence, key registration or
-`config.example.toml` / `keys.rs` change. Nothing calls this module.
+No Discord call, command, persistence, key registration, or `config.example.toml` / `keys.rs`
+change. Nothing calls this module yet.
