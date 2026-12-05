@@ -27,10 +27,17 @@
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::jobs::runner::Clock;
 use crate::settings::Mode;
-use crate::statdocks::policy::{Facts, RoleCounts, StatdockSettings};
-use crate::statdocks::shadow::{simulate, ShadowOutcome, ShadowState};
+use crate::statdocks::policy::{Facts, RoleCounts, StatdockSettings, MIN_INTERVAL_SECS};
+use crate::statdocks::shadow::{
+    simulate, ShadowDisposition, ShadowOutcome, ShadowReport, ShadowState,
+};
 
 /// One role of a cached guild.
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -289,6 +296,138 @@ pub fn tick(
     TickOutcome {
         shadow: simulate(state, &read.facts, settings),
         home: read.status,
+    }
+}
+
+/// Read-only source of cache snapshots for the shadow scheduler.
+pub trait SnapshotSource: Send + Sync + 'static {
+    /// Returns the current cache snapshot.
+    fn snapshot(&self) -> CacheSnapshot;
+}
+
+/// Redacted summary emitted by one scheduled shadow tick.
+///
+/// Allowlist only: disposition, configured and skipped docks, simulated renames,
+/// and remaining budget.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct ShadowTickSummary {
+    /// What the adapter did with the tick.
+    pub disposition: ShadowDisposition,
+    /// Number of configured docks.
+    pub configured_docks: usize,
+    /// Number of configured docks skipped in this tick.
+    pub skipped_docks: usize,
+    /// Number of renames simulated in this tick.
+    pub simulated_renames: usize,
+    /// Remaining hourly rename budget.
+    pub remaining_budget: usize,
+}
+
+impl From<&ShadowReport> for ShadowTickSummary {
+    fn from(_report: &ShadowReport) -> Self {
+        unimplemented!("ShadowTickSummary::from")
+    }
+}
+
+impl fmt::Debug for ShadowTickSummary {
+    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        unimplemented!("ShadowTickSummary::Debug")
+    }
+}
+
+impl fmt::Display for ShadowTickSummary {
+    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        unimplemented!("ShadowTickSummary::Display")
+    }
+}
+
+/// Read-only observer of redacted shadow tick summaries.
+pub trait ShadowSink: Send + Sync + 'static {
+    /// Records one redacted shadow tick summary.
+    fn emit(&self, summary: ShadowTickSummary);
+}
+
+/// Handle to a held, cancellable shadow scheduler task.
+pub struct ShadowSchedulerHandle {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl ShadowSchedulerHandle {
+    /// Requests the scheduler task to stop.
+    pub fn shutdown(&self) {
+        unimplemented!("ShadowSchedulerHandle::shutdown")
+    }
+
+    /// True once the scheduler task has exited.
+    pub fn is_finished(&self) -> bool {
+        unimplemented!("ShadowSchedulerHandle::is_finished")
+    }
+
+    /// Waits for the scheduler task to exit.
+    pub async fn join(self) {
+        unimplemented!("ShadowSchedulerHandle::join")
+    }
+}
+
+impl fmt::Debug for ShadowSchedulerHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShadowSchedulerHandle")
+            .field("finished", &self.task.is_finished())
+            .finish()
+    }
+}
+
+/// Held, cancellable shadow scheduler driven by an injected clock.
+pub struct ShadowScheduler<C, S, K> {
+    clock: Arc<C>,
+    source: Arc<S>,
+    sink: Arc<K>,
+    home: u64,
+    settings: StatdockSettings,
+    state: ShadowState,
+}
+
+impl<C, S, K> ShadowScheduler<C, S, K> {
+    /// Creates a new unspawned scheduler.
+    pub fn new(
+        clock: Arc<C>,
+        source: Arc<S>,
+        sink: Arc<K>,
+        home: u64,
+        settings: StatdockSettings,
+    ) -> Self {
+        Self {
+            clock,
+            source,
+            sink,
+            home,
+            settings,
+            state: ShadowState::new(),
+        }
+    }
+}
+
+impl<C, S, K> ShadowScheduler<C, S, K>
+where
+    C: Clock,
+    S: SnapshotSource,
+    K: ShadowSink,
+{
+    /// Spawns the held, cancellable scheduler task.
+    pub fn spawn(self) -> ShadowSchedulerHandle {
+        unimplemented!("ShadowScheduler::spawn")
+    }
+
+    /// Runs the scheduler loop until shutdown or non-shadow mode.
+    pub async fn run(self, _stop: watch::Receiver<bool>) {
+        unimplemented!("ShadowScheduler::run")
+    }
+}
+
+impl<C, S, K> fmt::Debug for ShadowScheduler<C, S, K> {
+    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        unimplemented!("ShadowScheduler::Debug")
     }
 }
 
@@ -849,5 +988,295 @@ mod tests {
         }
         // The shape stays readable: stable codes and flags.
         assert!(shown.contains("complete"), "{shown}");
+    }
+
+    // ------------------------------------------------------------------
+    // Scheduler (W8-SD-TICK).
+    // ------------------------------------------------------------------
+
+    use crate::jobs::runner::BoxFuture;
+    use crate::statdocks::policy::KEY_INTERVAL_SECS;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct FakeClock {
+        secs: watch::Sender<i64>,
+    }
+
+    impl FakeClock {
+        fn new(start: i64) -> Arc<Self> {
+            Arc::new(Self {
+                secs: watch::channel(start).0,
+            })
+        }
+
+        fn advance(&self, delta: i64) {
+            self.secs.send_modify(|t| *t = t.saturating_add(delta));
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now(&self) -> i64 {
+            *self.secs.borrow()
+        }
+
+        fn sleep(&self, d: Duration) -> BoxFuture<'_, ()> {
+            let delta = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+            self.sleep_until(self.now().saturating_add(delta))
+        }
+
+        fn sleep_until(&self, deadline: i64) -> BoxFuture<'_, ()> {
+            let mut rx = self.secs.subscribe();
+            Box::pin(async move {
+                loop {
+                    if *rx.borrow_and_update() >= deadline {
+                        return;
+                    }
+                    if rx.changed().await.is_err() {
+                        return;
+                    }
+                }
+            })
+        }
+    }
+
+    struct TestSource {
+        snapshot: CacheSnapshot,
+        reads: AtomicUsize,
+    }
+
+    impl TestSource {
+        fn new(snapshot: CacheSnapshot) -> Arc<Self> {
+            Arc::new(Self {
+                snapshot,
+                reads: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl SnapshotSource for TestSource {
+        fn snapshot(&self) -> CacheSnapshot {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.snapshot.clone()
+        }
+    }
+
+    struct TestSink {
+        emitted: Mutex<Vec<ShadowTickSummary>>,
+    }
+
+    impl TestSink {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                emitted: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn take(&self) -> Vec<ShadowTickSummary> {
+            self.emitted.lock().unwrap().clone()
+        }
+    }
+
+    impl ShadowSink for TestSink {
+        fn emit(&self, summary: ShadowTickSummary) {
+            self.emitted.lock().unwrap().push(summary);
+        }
+    }
+
+    fn test_rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("current-thread runtime")
+    }
+
+    async fn settle() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[test]
+    fn scheduler_does_not_tick_in_off_or_live_modes() {
+        let rt = test_rt();
+        rt.block_on(async {
+            for mode in ["off", "live"] {
+                let clock = FakeClock::new(NOW);
+                let source = TestSource::new(two_guilds());
+                let sink = TestSink::new();
+                let s = settings(mode, &[(KEY_DOCKS, DOCKS)]);
+                let handle =
+                    ShadowScheduler::new(clock.clone(), source.clone(), sink.clone(), HOME, s)
+                        .spawn();
+                settle().await;
+                clock.advance(1_200);
+                settle().await;
+                handle.shutdown();
+                handle.join().await;
+                assert_eq!(source.reads.load(Ordering::SeqCst), 0, "{mode}");
+                assert!(sink.take().is_empty(), "{mode}");
+            }
+        });
+    }
+
+    #[test]
+    fn scheduler_emits_at_most_once_per_effective_interval_and_clamps_floor() {
+        let rt = test_rt();
+        rt.block_on(async {
+            let clock = FakeClock::new(NOW);
+            let source = TestSource::new(two_guilds());
+            let sink = TestSink::new();
+            let mut s = settings(
+                "shadow",
+                &[(KEY_DOCKS, "111=members:M {n}"), (KEY_INTERVAL_SECS, "60")],
+            );
+            // Even a hand-built interval below 600s is clamped to >= 600s.
+            s.interval_secs = 10;
+            let handle =
+                ShadowScheduler::new(clock.clone(), source.clone(), sink.clone(), HOME, s).spawn();
+            settle().await;
+            assert_eq!(sink.take().len(), 1);
+            clock.advance(MIN_INTERVAL_SECS as i64 - 1);
+            settle().await;
+            assert_eq!(sink.take().len(), 1, "must not tick before 600s");
+            clock.advance(1);
+            settle().await;
+            assert_eq!(sink.take().len(), 2, "must tick at 600s");
+            handle.shutdown();
+            handle.join().await;
+        });
+    }
+
+    #[test]
+    fn scheduler_never_catches_up_in_a_burst_after_a_stall() {
+        let rt = test_rt();
+        rt.block_on(async {
+            let clock = FakeClock::new(NOW);
+            let source = TestSource::new(two_guilds());
+            let sink = TestSink::new();
+            let s = settings("shadow", &[(KEY_DOCKS, "111=members:M {n}")]);
+            let handle =
+                ShadowScheduler::new(clock.clone(), source.clone(), sink.clone(), HOME, s).spawn();
+            settle().await;
+            assert_eq!(sink.take().len(), 1);
+            // Stall across 6 intervals: must emit once, not 6 times.
+            clock.advance(5_400);
+            settle().await;
+            assert_eq!(sink.take().len(), 2, "no catch-up burst after stall");
+            clock.advance(899);
+            settle().await;
+            assert_eq!(sink.take().len(), 2);
+            clock.advance(1);
+            settle().await;
+            assert_eq!(sink.take().len(), 3);
+            handle.shutdown();
+            handle.join().await;
+        });
+    }
+
+    #[test]
+    fn scheduler_stops_on_shutdown_and_ignores_future_clock_advances() {
+        let rt = test_rt();
+        rt.block_on(async {
+            let clock = FakeClock::new(NOW);
+            let source = TestSource::new(two_guilds());
+            let sink = TestSink::new();
+            let s = settings("shadow", &[(KEY_DOCKS, "111=members:M {n}")]);
+            let handle =
+                ShadowScheduler::new(clock.clone(), source.clone(), sink.clone(), HOME, s).spawn();
+            settle().await;
+            assert_eq!(sink.take().len(), 1);
+            handle.shutdown();
+            handle.join().await;
+            clock.advance(3_600);
+            settle().await;
+            assert_eq!(sink.take().len(), 1, "no ticks after shutdown");
+
+            // Pre-cancelled before run starts.
+            let (tx, rx) = watch::channel(true);
+            drop(tx);
+            let sink2 = TestSink::new();
+            ShadowScheduler::new(
+                clock,
+                source,
+                sink2.clone(),
+                HOME,
+                settings("shadow", &[(KEY_DOCKS, "111=members:M {n}")]),
+            )
+            .run(rx)
+            .await;
+            assert!(sink2.take().is_empty());
+        });
+    }
+
+    #[test]
+    fn scheduler_summary_allowlist_and_privacy_redaction() {
+        let rt = test_rt();
+        rt.block_on(async {
+            let guild_id = 7_770_001_002_003_004u64;
+            let chan_a = 8_880_001_002_003_001u64;
+            let chan_b = 8_880_001_002_003_002u64;
+            let g = CachedGuild {
+                id: guild_id,
+                available: true,
+                member_count: Some(42_424),
+                cached_members: Some(42_424),
+                cached_bots: Some(1_000),
+                roles: vec![],
+                boost_count: Some(5),
+                channel_count: Some(12),
+            };
+            let s = settings(
+                "shadow",
+                &[
+                    (
+                        KEY_DOCKS,
+                        &format!(
+                            "{chan_a}=members:SecretDockA {{n}}|{chan_b}=bots:SecretDockB {{n}}"
+                        ),
+                    ),
+                    (KEY_MAX_RENAMES_PER_HOUR, "1"),
+                ],
+            );
+            let clock = FakeClock::new(NOW);
+            let source = TestSource::new(only(g));
+            let sink = TestSink::new();
+            let sched = ShadowScheduler::new(clock, source, sink.clone(), guild_id, s);
+            let sched_dbg = format!("{sched:?}");
+            let handle = sched.spawn();
+            let handle_dbg = format!("{handle:?}");
+            settle().await;
+            handle.shutdown();
+            handle.join().await;
+            let items = sink.take();
+            assert_eq!(items.len(), 1);
+            assert_eq!(
+                items[0],
+                ShadowTickSummary {
+                    disposition: ShadowDisposition::Simulated,
+                    configured_docks: 2,
+                    skipped_docks: 1,
+                    simulated_renames: 1,
+                    remaining_budget: 0,
+                }
+            );
+            let rendered = format!("{} {:?} {sched_dbg} {handle_dbg}", items[0], items[0]);
+            for secret in [
+                "7770001002003004",
+                "8880001002003001",
+                "8880001002003002",
+                "SecretDockA",
+                "SecretDockB",
+                "42424",
+            ] {
+                assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
+            }
+            assert!(rendered.contains("disposition=simulated"), "{rendered}");
+            assert!(rendered.contains("configured_docks=2"), "{rendered}");
+            assert!(rendered.contains("skipped_docks=1"), "{rendered}");
+            assert!(rendered.contains("simulated_renames=1"), "{rendered}");
+            assert!(rendered.contains("remaining_budget=0"), "{rendered}");
+        });
     }
 }
