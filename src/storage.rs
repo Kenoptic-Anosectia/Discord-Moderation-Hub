@@ -69,7 +69,7 @@ pub struct Migration {
 }
 
 /// Database family, not a path or a claim that the file exists.
-#[cfg_attr(not(test), allow(dead_code))] // Inventory only; the probe will be its first caller.
+#[cfg(test)] // Inventory only; the probe will be its first runtime caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MigrationFamily {
     Core,
@@ -78,7 +78,7 @@ pub enum MigrationFamily {
 }
 
 /// Static schema metadata. A destructive flag marks a family/key with a destructive step.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MigrationInventoryEntry {
     pub family: MigrationFamily,
@@ -88,6 +88,7 @@ pub struct MigrationInventoryEntry {
     pub destructive: bool,
 }
 
+#[cfg(test)]
 impl MigrationInventoryEntry {
     const fn core(feature: &'static str, latest: usize) -> Self {
         Self {
@@ -100,7 +101,7 @@ impl MigrationInventoryEntry {
 }
 
 /// Inventory for the planned gate. Does not probe or authorize a migration.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub const MIGRATION_INVENTORY: &[MigrationInventoryEntry] = &[
     MigrationInventoryEntry::core("activity", 1),
     MigrationInventoryEntry::core("bump", 2),
@@ -272,14 +273,32 @@ mod migration_inventory_tests {
         &declaration[equals + 1..end]
     }
 
-    fn migration_calls(source: &str, _is_storage_file: bool) -> Vec<(&str, Option<usize>)> {
+    fn migration_calls(source: &str, is_storage_file: bool) -> Vec<(&str, Option<usize>)> {
         const QUALIFY: &str = "keep storage::migrate calls qualified";
         let tokens = tokens(source);
         let mut calls = Vec::new();
         let mut function = None;
+        let mut fixture_end = 0;
         for (index, tail) in (0..tokens.len()).map(|i| (i, &tokens[i..])) {
             match tail {
+                ["#", "[", "cfg", "(", "test", ")", "]", "mod", "tests", "{", body @ ..]
+                    if is_storage_file =>
+                {
+                    // The existing storage unit tests use synthetic keys and arrays.
+                    fixture_end = tokens.len() - body.len()
+                        + top_level(body, &["}"]).expect("unclosed storage test module");
+                }
                 ["fn", name, ..] => function = Some(*name),
+                ["self", "::", "migrate", "(", ..] if is_storage_file && index >= fixture_end => {
+                    panic!("{QUALIFY} (token {index})");
+                }
+                ["migrate", "(", ..]
+                    if is_storage_file
+                        && index >= fixture_end
+                        && !matches!(tokens[..index].last(), Some(&("::" | "fn" | "."))) =>
+                {
+                    panic!("{QUALIFY} (token {index})");
+                }
                 ["storage", "as", ..] | ["storage", "::", "*", ..] => panic!("{QUALIFY}"),
                 ["storage", "::", "{", imports @ ..] => {
                     let end = top_level(imports, &["}"]).expect("unclosed storage import");
@@ -351,7 +370,14 @@ mod migration_inventory_tests {
         source: &'a str,
         versions: &BTreeMap<&str, Option<usize>>,
     ) -> Result<(), (&'a str, Option<usize>)> {
-        for (key, latest) in migration_calls(source, false) {
+        check_versions(&migration_calls(source, false), versions)
+    }
+
+    fn check_versions<'a>(
+        calls: &[(&'a str, Option<usize>)],
+        versions: &BTreeMap<&str, Option<usize>>,
+    ) -> Result<(), (&'a str, Option<usize>)> {
+        for &(key, latest) in calls {
             match versions.get(key) {
                 Some(expected) if latest.is_none() || *expected == latest => (),
                 _ => return Err((key, latest)),
@@ -362,6 +388,7 @@ mod migration_inventory_tests {
 
     fn check_source_tree(
         dir: &Path,
+        storage_file: &Path,
         versions: &BTreeMap<&str, Option<usize>>,
         seen: &mut BTreeSet<String>,
     ) {
@@ -370,12 +397,18 @@ mod migration_inventory_tests {
             let path = entry.path();
             let kind = entry.file_type().expect("source file type");
             if kind.is_dir() {
-                check_source_tree(&path, versions, seen);
+                check_source_tree(&path, storage_file, versions, seen);
             } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
                 let source = std::fs::read_to_string(&path).expect("read Rust source");
-                assert_eq!(check_calls(&source, versions), Ok(()), "{}", path.display());
+                let calls = migration_calls(&source, path == storage_file);
+                assert_eq!(
+                    check_versions(&calls, versions),
+                    Ok(()),
+                    "{}",
+                    path.display()
+                );
                 seen.extend(
-                    migration_calls(&source, false)
+                    calls
                         .into_iter()
                         .filter_map(|(key, latest)| latest.map(|_| key.to_owned())),
                 );
@@ -399,11 +432,8 @@ mod migration_inventory_tests {
             "duplicate core inventory key"
         );
         let mut seen = BTreeSet::new();
-        check_source_tree(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &versions,
-            &mut seen,
-        );
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        check_source_tree(&src, &src.join("storage.rs"), &versions, &mut seen);
         assert_eq!(
             seen.iter().map(String::as_str).collect::<BTreeSet<_>>(),
             versions.keys().copied().collect(),

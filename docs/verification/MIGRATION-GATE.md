@@ -35,10 +35,11 @@ its inventory row is not a placement decision for a live store. Ticket v1 to v2 
 
 Find ordinary core callers with `rg -n -U '\bstorage\s*::\s*migrate\s*\(' src`. The test scans
 Rust source tokens so comments and strings cannot hide or imitate calls or arrays. Keep calls
-qualified: the guard rejects direct function imports and storage aliases rather than resolving
-names. Use literal keys or local key constants and explicit migration arrays. Extend the guard
-if the call or array conventions change; it does not resolve arbitrary Rust or expand macros.
-Update both the inventory and this table when adding a key or step.
+qualified: the guard rejects direct function imports, storage aliases, and bare or `self::` calls
+in `storage.rs` outside its existing synthetic unit tests. Use literal keys or local key constants
+and explicit migration arrays. The guard does not resolve arbitrary Rust or expand macros.
+The inventory is compiled only for tests until the probe needs it. Update both the inventory and
+this table when adding a key or step.
 
 ## Planned approval grammar (roadmap section 4)
 
