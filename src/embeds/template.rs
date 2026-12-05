@@ -1057,4 +1057,90 @@ mod tests {
             TemplateErrorKind::ControlCharacter,
         );
     }
+
+    /// The brand that every user-visible footer of this bot carries.
+    ///
+    /// The project was renamed to DISCORD // MODERATION_HUB; the old brand is
+    /// retired and must never come back in a footer a member or a staff member
+    /// can read.
+    #[test]
+    fn the_footer_brand_is_the_new_project_name() {
+        assert_eq!(FOOTER_BRAND, "DISCORD // MODERATION HUB");
+    }
+
+    /// The sample template's footer carries the new brand, not the retired one.
+    #[test]
+    fn the_sample_template_footer_carries_the_new_brand() {
+        let template = expect_ok(GENERAL_RULES);
+        assert_eq!(template.footer.as_deref(), Some(FOOTER_BRAND));
+    }
+
+    /// The guard bites: a footer that still names the retired project is caught.
+    ///
+    /// This is the deliberately failing synthetic example. It proves that
+    /// [`footer_uses_retired_brand`] is a real check and not a tautology: if the
+    /// guard stopped detecting the retired brand, this test would fail.
+    #[test]
+    fn the_retired_brand_guard_bites_on_a_synthetic_footer() {
+        // The synthetic footer deliberately uses the retired name.
+        const RETIRED: &str = "SKYNET // NETWORK CORE";
+        assert!(
+            footer_uses_retired_brand(RETIRED),
+            "the guard must catch a footer that still names the retired project"
+        );
+        // And the current brand is not caught.
+        assert!(!footer_uses_retired_brand(FOOTER_BRAND));
+    }
+
+    /// The guard catches the retired brand in every spelling that could reach a
+    /// footer, and leaves every other footer alone.
+    #[test]
+    fn the_retired_brand_guard_catches_every_spelling() {
+        for retired in RETIRED_FOOTER_BRANDS {
+            assert!(
+                footer_uses_retired_brand(retired),
+                "the guard must catch {retired:?}"
+            );
+            // A footer that only mentions the retired brand inside a longer text
+            // is caught too: a footer is read on its own, but the brand could be
+            // pasted into a longer sentence.
+            let longer = format!("{retired} • Logger");
+            assert!(
+                footer_uses_retired_brand(&longer),
+                "the guard must catch {longer:?}"
+            );
+        }
+        // Footers that do not name the retired project are left alone.
+        for clean in [
+            FOOTER_BRAND,
+            "DISCORD // MODERATION HUB • Logger",
+            "Some other footer",
+            "",
+        ] {
+            assert!(
+                !footer_uses_retired_brand(clean),
+                "the guard must not catch {clean:?}"
+            );
+        }
+    }
+
+    /// No footer constant in this crate carries the retired brand.
+    ///
+    /// The list below is the set of user-visible footer texts the crate builds.
+    /// A footer added later must be added to this list, so that a retired brand
+    /// cannot slip in unnoticed.
+    #[test]
+    fn no_user_visible_footer_constant_carries_the_retired_brand() {
+        const USER_VISIBLE_FOOTERS: &[&str] = &[FOOTER_BRAND, LOG_FOOTER_TEXT];
+        for footer in USER_VISIBLE_FOOTERS {
+            assert!(
+                !footer_uses_retired_brand(footer),
+                "a user-visible footer still names the retired project: {footer:?}"
+            );
+            assert!(
+                footer.contains("DISCORD // MODERATION HUB"),
+                "a user-visible footer does not carry the new brand: {footer:?}"
+            );
+        }
+    }
 }
