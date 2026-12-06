@@ -19,11 +19,15 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
-    - name: Install pinned Rust toolchain and rustfmt
-      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+    - name: Install pinned Rust toolchain, rustfmt, and clippy
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
     - name: Check formatting
       run: cargo fmt --all -- --check
+    - name: Run strict clippy
+      run: cargo clippy --locked --all-targets -- -D warnings -D deprecated -D clippy::result_large_err -D clippy::type_complexity
     - name: Build locked dependencies
       run: cargo build --locked --verbose
     - name: Run offline helper tests with locked dependencies
       run: cargo test --locked --offline --verbose
+    - name: Run Python ops tests
+      run: python3 -B -m unittest discover -s tests/ops
