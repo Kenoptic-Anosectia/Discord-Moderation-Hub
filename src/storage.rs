@@ -68,6 +68,540 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
+/// Database family, not a path or a claim that the file exists.
+#[cfg(test)] // Inventory only; the probe will be its first runtime caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationFamily {
+    Core,
+    Ticket,
+    ReactionRole,
+}
+
+/// Static schema metadata. A destructive flag marks a family/key with a destructive step.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MigrationInventoryEntry {
+    pub family: MigrationFamily,
+    pub feature: &'static str,
+    /// `None` means unversioned DDL, not version zero.
+    pub latest: Option<usize>,
+    pub destructive: bool,
+}
+
+#[cfg(test)]
+impl MigrationInventoryEntry {
+    const fn core(feature: &'static str, latest: usize) -> Self {
+        Self {
+            family: MigrationFamily::Core,
+            feature,
+            latest: Some(latest),
+            destructive: false,
+        }
+    }
+}
+
+/// Inventory for the planned gate. Does not probe or authorize a migration.
+#[cfg(test)]
+pub const MIGRATION_INVENTORY: &[MigrationInventoryEntry] = &[
+    MigrationInventoryEntry::core("activity", 1),
+    MigrationInventoryEntry::core("bump", 2),
+    MigrationInventoryEntry::core("embeds", 1),
+    MigrationInventoryEntry::core("jobs", 1),
+    MigrationInventoryEntry::core("levels", 1),
+    MigrationInventoryEntry::core("levels_retention", 1),
+    MigrationInventoryEntry::core("log_outbox", 1),
+    MigrationInventoryEntry::core("moderation", 1),
+    MigrationInventoryEntry::core("role_memory", 1),
+    MigrationInventoryEntry::core("role_menus", 2),
+    MigrationInventoryEntry::core("safeword", 1),
+    MigrationInventoryEntry::core("starboard", 1),
+    MigrationInventoryEntry::core("ticket_retention", 1),
+    MigrationInventoryEntry::core("voice_rooms", 2),
+    MigrationInventoryEntry {
+        family: MigrationFamily::Ticket,
+        feature: "ticket_schema",
+        latest: Some(2),
+        destructive: true, // v1 -> v2 rebuilds the tickets table.
+    },
+    MigrationInventoryEntry {
+        family: MigrationFamily::ReactionRole,
+        feature: "reaction_roles",
+        latest: None,
+        destructive: false,
+    },
+];
+
+#[cfg(test)]
+mod migration_inventory_tests {
+    use super::{MigrationFamily, MigrationInventoryEntry, MIGRATION_INVENTORY};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    fn quoted_len(source: &str, quote: u8) -> usize {
+        let mut escaped = false;
+        for (offset, byte) in source.bytes().enumerate().skip(1) {
+            if byte == quote && !escaped {
+                return offset + 1;
+            }
+            escaped = byte == b'\\' && !escaped;
+        }
+        panic!("unclosed Rust literal");
+    }
+
+    fn literal_len(source: &str) -> Option<usize> {
+        let body = source.strip_prefix(['b', 'c']).unwrap_or(source);
+        let prefix = source.len() - body.len();
+        if body.starts_with('"') {
+            return Some(prefix + quoted_len(body, b'"'));
+        }
+        if let Some(raw) = body.strip_prefix('r') {
+            let rest = raw.trim_start_matches('#');
+            if let Some(content) = rest.strip_prefix('"') {
+                let hashes = &raw[..raw.len() - rest.len()];
+                let end = format!("\"{hashes}");
+                let (value, _) = content.split_once(&end).expect("unclosed raw Rust literal");
+                return Some(prefix + 2 + hashes.len() + value.len() + end.len());
+            }
+        }
+        // A single quote can also start a lifetime or label, not a char literal.
+        if let Some(content) = body.strip_prefix('\'') {
+            if content.starts_with('\\') {
+                return Some(prefix + quoted_len(body, b'\''));
+            }
+            let first = content.chars().next()?.len_utf8();
+            if content[first..].starts_with('\'') {
+                return Some(prefix + first + 2);
+            }
+        }
+        None
+    }
+
+    fn after_block_comment(mut source: &str) -> &str {
+        let mut depth = 1;
+        while depth > 0 {
+            let next = source.find(['/', '*']).expect("unclosed block comment");
+            source = &source[next..];
+            if source.starts_with("/*") {
+                depth += 1;
+                source = &source[2..];
+            } else if source.starts_with("*/") {
+                depth -= 1;
+                source = &source[2..];
+            } else {
+                source = &source[1..];
+            }
+        }
+        source
+    }
+
+    // Keep literals opaque, even when they contain source examples or SQL punctuation.
+    // This is a lexical guard for repository conventions, not Rust name resolution.
+    fn tokens(mut source: &str) -> Vec<&str> {
+        let mut result = Vec::new();
+        while let Some(first) = source.trim_start().chars().next() {
+            source = source.trim_start();
+            if let Some(comment) = source.strip_prefix("//") {
+                source = comment.split_once('\n').map_or("", |(_, rest)| rest);
+            } else if let Some(comment) = source.strip_prefix("/*") {
+                source = after_block_comment(comment);
+            } else if let Some(len) = literal_len(source) {
+                result.push(&source[..len]);
+                source = &source[len..];
+            } else if let Some(rest) = source.strip_prefix("::") {
+                result.push("::");
+                source = rest;
+            } else if first.is_alphanumeric() || first == '_' {
+                let ident = source.strip_prefix("r#").unwrap_or(source);
+                let end = ident
+                    .find(|c: char| !c.is_alphanumeric() && c != '_')
+                    .unwrap_or(ident.len());
+                result.push(&ident[..end]);
+                source = &ident[end..];
+            } else {
+                result.push(&source[..first.len_utf8()]);
+                source = &source[first.len_utf8()..];
+            }
+        }
+        result
+    }
+
+    fn top_level(tokens: &[&str], stops: &[&str]) -> Option<usize> {
+        let mut depth = 0;
+        for (index, &token) in tokens.iter().enumerate() {
+            if depth == 0 && stops.contains(&token) {
+                return Some(index);
+            }
+            match token {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" if depth == 0 => return None,
+                ")" | "]" | "}" => depth -= 1,
+                _ => (),
+            }
+        }
+        None
+    }
+
+    fn comma_items<'t, 's>(mut tokens: &'t [&'s str]) -> impl Iterator<Item = &'t [&'s str]> {
+        std::iter::from_fn(move || {
+            if tokens.is_empty() {
+                return None;
+            }
+            let end = top_level(tokens, &[","]).unwrap_or(tokens.len());
+            let item = &tokens[..end];
+            assert!(
+                !item.is_empty(),
+                "empty migration argument or array element"
+            );
+            tokens = tokens.get(end + 1..).unwrap_or_default();
+            Some(item)
+        })
+    }
+
+    fn const_value<'t, 's>(tokens: &'t [&'s str], name: &str) -> &'t [&'s str] {
+        let mut declarations = tokens.windows(3).enumerate().filter_map(|(index, window)| {
+            (window == ["const", name, ":"]).then_some(&tokens[index + 3..])
+        });
+        let declaration = declarations
+            .next()
+            .unwrap_or_else(|| panic!("expected local const {name}"));
+        assert!(
+            declarations.next().is_none(),
+            "ambiguous local const {name}"
+        );
+        let end = top_level(declaration, &[";"]).expect("missing end of migration const");
+        let equals = top_level(&declaration[..end], &["="]).expect("missing migration initializer");
+        &declaration[equals + 1..end]
+    }
+
+    fn migration_calls(source: &str, is_storage_file: bool) -> Vec<(&str, Option<usize>)> {
+        const QUALIFY: &str = "keep storage::migrate calls qualified";
+        let tokens = tokens(source);
+        let mut calls = Vec::new();
+        let mut function = None;
+        let mut fixture_end = 0;
+        for (index, tail) in (0..tokens.len()).map(|i| (i, &tokens[i..])) {
+            match tail {
+                ["#", "[", "cfg", "(", "test", ")", "]", "mod", "tests", "{", body @ ..]
+                    if is_storage_file =>
+                {
+                    // The existing storage unit tests use synthetic keys and arrays.
+                    fixture_end = tokens.len() - body.len()
+                        + top_level(body, &["}"]).expect("unclosed storage test module");
+                }
+                ["fn", name, ..] => function = Some(*name),
+                // In storage.rs require the same spelling as at external call sites.
+                // Check the final identifier so local paths and imports cannot bypass it.
+                ["migrate", ..]
+                    if is_storage_file
+                        && index >= fixture_end
+                        && !tokens[..index].ends_with(&["fn"])
+                        && !tokens[..index].ends_with(&["storage", "::"]) =>
+                {
+                    panic!("{QUALIFY} (token {index})");
+                }
+                ["storage", "as", ..] | ["storage", "::", "*", ..] => panic!("{QUALIFY}"),
+                ["storage", "::", "{", imports @ ..] => {
+                    let end = top_level(imports, &["}"]).expect("unclosed storage import");
+                    assert!(
+                        !imports[..end]
+                            .iter()
+                            .any(|token| matches!(*token, "migrate" | "*"))
+                            && !imports[..end].windows(2).any(|pair| pair == ["self", "as"]),
+                        "{QUALIFY}"
+                    );
+                }
+                ["storage", "::", "migrate", "(", args @ ..] => {
+                    let end = top_level(args, &[")"]).expect("unclosed migration call");
+                    let mut args = comma_items(&args[..end]);
+                    let (Some(_), Some([feature]), Some(array), None) =
+                        (args.next(), args.next(), args.next(), args.next())
+                    else {
+                        panic!("expected connection, key and array in migration call");
+                    };
+                    let key_token = if feature.starts_with('"') {
+                        feature
+                    } else {
+                        let [literal] = const_value(&tokens, feature) else {
+                            panic!("expected literal migration key");
+                        };
+                        literal
+                    };
+                    let key = key_token.trim_matches('"');
+                    assert!(
+                        key_token.starts_with('"')
+                            && !key.is_empty()
+                            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    );
+
+                    let array = array.strip_prefix(&["&"]).unwrap_or(array);
+                    // The bump v1 upgrade fixture intentionally supplies an old inline slice.
+                    let is_v1_fixture = array.first() == Some(&"[")
+                        && key == "bump"
+                        && function
+                            == Some("round3_upgrades_a_v1_row_without_losing_its_reminder_mark");
+                    let latest = if is_v1_fixture {
+                        None
+                    } else {
+                        let array = if let [name] = array {
+                            const_value(&tokens, name)
+                        } else {
+                            array
+                        };
+                        let array = array.strip_prefix(&["&"]).unwrap_or(array);
+                        let ["[", entries @ .., "]"] = array else {
+                            panic!("expected migration array")
+                        };
+                        assert!(
+                            top_level(entries, &[";"]).is_none(),
+                            "use an explicit migration array"
+                        );
+                        Some(comma_items(entries).count())
+                    };
+                    calls.push((key, latest));
+                }
+                ["storage", "::", "migrate", ..] => panic!("{QUALIFY} (token {index})"),
+                _ => (),
+            }
+        }
+        calls
+    }
+
+    fn check_calls<'a>(
+        source: &'a str,
+        versions: &BTreeMap<&str, Option<usize>>,
+    ) -> Result<(), (&'a str, Option<usize>)> {
+        check_versions(&migration_calls(source, false), versions)
+    }
+
+    fn check_versions<'a>(
+        calls: &[(&'a str, Option<usize>)],
+        versions: &BTreeMap<&str, Option<usize>>,
+    ) -> Result<(), (&'a str, Option<usize>)> {
+        for &(key, latest) in calls {
+            match versions.get(key) {
+                Some(expected) if latest.is_none() || *expected == latest => (),
+                _ => return Err((key, latest)),
+            }
+        }
+        Ok(())
+    }
+
+    fn check_source_tree(
+        dir: &Path,
+        storage_file: &Path,
+        versions: &BTreeMap<&str, Option<usize>>,
+        seen: &mut BTreeSet<String>,
+    ) {
+        for entry in std::fs::read_dir(dir).expect("read migration source directory") {
+            let entry = entry.expect("source directory entry");
+            let path = entry.path();
+            let kind = entry.file_type().expect("source file type");
+            if kind.is_dir() {
+                check_source_tree(&path, storage_file, versions, seen);
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                let source = std::fs::read_to_string(&path).expect("read Rust source");
+                let calls = migration_calls(&source, path == storage_file);
+                assert_eq!(
+                    check_versions(&calls, versions),
+                    Ok(()),
+                    "{}",
+                    path.display()
+                );
+                seen.extend(
+                    calls
+                        .into_iter()
+                        .filter_map(|(key, latest)| latest.map(|_| key.to_owned())),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn migration_inventory_matches_core_calls() {
+        let versions: BTreeMap<_, _> = MIGRATION_INVENTORY
+            .iter()
+            .filter(|entry| entry.family == MigrationFamily::Core)
+            .map(|entry| (entry.feature, entry.latest))
+            .collect();
+        assert_eq!(
+            versions.len(),
+            MIGRATION_INVENTORY
+                .iter()
+                .filter(|entry| entry.family == MigrationFamily::Core)
+                .count(),
+            "duplicate core inventory key"
+        );
+        let mut seen = BTreeSet::new();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        check_source_tree(&src, &src.join("storage.rs"), &versions, &mut seen);
+        assert_eq!(
+            seen.iter().map(String::as_str).collect::<BTreeSet<_>>(),
+            versions.keys().copied().collect(),
+            "each core inventory row must have a tracked migration array"
+        );
+    }
+
+    #[test]
+    fn migration_inventory_rejects_unknown_feature() {
+        let source = r#"
+            const STEPS: &[Migration] = &[Migration { version: 1, sql: "" }];
+            storage::migrate(conn, "missing", STEPS);
+        "#;
+        assert_eq!(
+            check_calls(source, &BTreeMap::new()),
+            Err(("missing", Some(1)))
+        );
+    }
+
+    #[test]
+    fn migration_inventory_rejects_stale_version() {
+        let source = r##"
+            const FEATURE: &str = "known";
+            const SECOND: Migration = Migration { version: 2, sql: "" };
+            const STEPS: [Migration; 2] = [
+                Migration { version: 1, sql: r#"a ];, Migration {"# },
+                SECOND,
+            ];
+            crate::storage::migrate(
+                conn, FEATURE, &STEPS,
+            );
+        "##;
+        assert_eq!(
+            check_calls(source, &BTreeMap::from([("known", Some(1))])),
+            Err(("known", Some(2)))
+        );
+    }
+
+    #[test]
+    fn migration_inventory_ignores_commented_const_before_real_array() {
+        let source = r#"
+            // Previous const STEPS: &[Migration] = &[FIRST];
+            const STEPS: &[Migration] = &[FIRST, SECOND];
+            storage::migrate(conn, "known", STEPS);
+        "#;
+        assert_eq!(
+            check_calls(source, &BTreeMap::from([("known", Some(1))])),
+            Err(("known", Some(2)))
+        );
+    }
+
+    #[test]
+    fn migration_inventory_checks_call_with_interleaved_comments() {
+        let source = r#"
+            const STEPS: &[Migration] = &[FIRST];
+            storage /* explanation /* nested */ */ ::migrate(conn, "missing", STEPS);
+        "#;
+        assert_eq!(
+            check_calls(source, &BTreeMap::new()),
+            Err(("missing", Some(1)))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "keep storage::migrate calls qualified")]
+    fn migration_inventory_refuses_direct_function_import() {
+        let source = r#"
+            use crate::storage::migrate;
+            const STEPS: &[Migration] = &[FIRST];
+            migrate(conn, "missing", STEPS);
+        "#;
+        let _ = check_calls(source, &BTreeMap::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "keep storage::migrate calls qualified")]
+    fn migration_inventory_refuses_grouped_function_alias() {
+        let source = r#"
+            use crate::{storage::{Migration, migrate as run}};
+            const STEPS: &[Migration] = &[FIRST];
+            run(conn, "missing", STEPS);
+        "#;
+        let _ = check_calls(source, &BTreeMap::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "keep storage::migrate calls qualified")]
+    fn migration_inventory_refuses_bare_storage_call() {
+        let source = r#"
+            fn open(conn: &mut Connection) {
+                migrate(conn, "missing", &[Migration { version: 1, sql: "" }]);
+            }
+        "#;
+        let _ = migration_calls(source, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "keep storage::migrate calls qualified")]
+    fn migration_inventory_refuses_self_qualified_storage_call() {
+        let source = r#"
+            fn open(conn: &mut Connection) {
+                self::migrate(conn, "missing", &[Migration { version: 1, sql: "" }]);
+            }
+        "#;
+        let _ = migration_calls(source, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "keep storage::migrate calls qualified")]
+    fn migration_inventory_refuses_parent_qualified_storage_call() {
+        let source = r#"
+            mod child {
+                use super::{Connection, Migration};
+                fn open(conn: &mut Connection) {
+                    super::migrate(conn, "missing", &[Migration { version: 1, sql: "" }]);
+                }
+            }
+        "#;
+        let _ = migration_calls(source, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "keep storage::migrate calls qualified")]
+    fn migration_inventory_refuses_local_function_alias() {
+        let source = r#"
+            mod child {
+                use super::{Connection, Migration, migrate as run};
+                fn open(conn: &mut Connection) {
+                    run(conn, "missing", &[Migration { version: 1, sql: "" }]);
+                }
+            }
+        "#;
+        let _ = migration_calls(source, true);
+    }
+
+    #[test]
+    fn migration_inventory_ignores_non_code_calls() {
+        let source = r##"
+            const STEPS: &[Migration] = &[FIRST];
+            // See storage::migrate(conn, "missing", STEPS)
+            /* See storage::migrate(conn, "missing", STEPS) */
+            let _ = r#"See storage::migrate(conn, "missing", STEPS)"#;
+            let _ = "See storage::migrate(conn, \"missing\", STEPS)";
+            storage::migrate(conn, "known", STEPS);
+        "##;
+        assert_eq!(
+            check_calls(source, &BTreeMap::from([("known", Some(1))])),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn migration_inventory_distinguishes_legacy_file_families() {
+        assert!(MIGRATION_INVENTORY.contains(&MigrationInventoryEntry {
+            family: MigrationFamily::Ticket,
+            feature: "ticket_schema",
+            latest: Some(2),
+            destructive: true,
+        }));
+        assert!(MIGRATION_INVENTORY.contains(&MigrationInventoryEntry {
+            family: MigrationFamily::ReactionRole,
+            feature: "reaction_roles",
+            latest: None,
+            destructive: false,
+        }));
+    }
+}
+
 /// Lexically normalise a path: absolute, no `.`/`..`, no trailing separator,
 /// symlinks/8.3 names resolved for the longest existing ancestor, and
 /// lower-cased on Windows. Used only for comparison, never for opening.
