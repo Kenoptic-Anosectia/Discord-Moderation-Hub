@@ -58,6 +58,50 @@ pub const MAX_AUTHOR_NAME_CHARS: usize = 256;
 /// values, footer text and author name.
 pub const MAX_TOTAL_CHARS: usize = 6000;
 
+/// The brand that every user-visible footer of this bot carries.
+///
+/// The project was renamed to DISCORD // MODERATION_HUB. The old brand is retired:
+/// the bot has never run online, so no member or staff member has ever seen it and
+/// it must never appear in a footer again.
+pub const FOOTER_BRAND: &str = "DISCORD // MODERATION HUB";
+
+/// The footer text of the guild log channel.
+///
+/// The guild log channel is a staff channel: this text is read by moderators and
+/// by the owner, so it is user-visible display text and it carries the current
+/// brand.
+pub const LOG_FOOTER_TEXT: &str = "DISCORD // MODERATION HUB • Logger";
+
+/// The brand names that were retired and must never reach a user-visible footer.
+///
+/// The spellings cover the forms that were in the code and in the sample template
+/// JSON. This list is a guard, not a registry of live text: no code should produce
+/// any of these strings.
+pub const RETIRED_FOOTER_BRANDS: &[&str] = &[
+    "SKYNET // NETWORK CORE",
+    "SKYNET // NETWORK_CORE",
+    "SKYNET NETWORK CORE",
+    "SKYNET NETWORK_CORE",
+];
+
+/// Reports whether a footer text still names the retired project.
+///
+/// The check is case-insensitive and looks for the retired brand anywhere in the
+/// text, because a footer may carry the brand as a prefix (`SKYNET // NETWORK
+/// CORE • Logger`) or inside a longer sentence.
+///
+/// This is a predicate, not an enforcement point: it has no production caller
+/// and nothing here refuses a footer. The template validator only enforces
+/// [`MAX_FOOTER_CHARS`]. The predicate is used by the tests to detect the
+/// retired brand, so a footer constant that reintroduces the old name makes
+/// those tests fail.
+pub fn footer_uses_retired_brand(footer: &str) -> bool {
+    let haystack = footer.to_lowercase();
+    RETIRED_FOOTER_BRANDS
+        .iter()
+        .any(|retired| haystack.contains(&retired.to_lowercase()))
+}
+
 /// Stable reason codes for a template that was refused.
 ///
 /// The codes never carry template text.
@@ -515,7 +559,7 @@ mod tests {
                 "inline": false
             }
         ],
-        "footer": { "text": "SKYNET // NETWORK CORE" }
+        "footer": { "text": "DISCORD // MODERATION HUB" }
     }"#;
 
     /// The Extended Rules embed of the old YAGPDB bot, rebuilt from `YAG:199-248`.
@@ -597,7 +641,10 @@ mod tests {
         assert_eq!(template.fields.len(), 1);
         assert_eq!(template.fields[0].name, "📌 Key Points");
         assert!(!template.fields[0].inline);
-        assert_eq!(template.footer.as_deref(), Some("SKYNET // NETWORK CORE"));
+        assert_eq!(
+            template.footer.as_deref(),
+            Some("DISCORD // MODERATION HUB")
+        );
         assert_eq!(template.color, Some(5793266));
         assert!(template.total_chars() < MAX_TOTAL_CHARS);
     }
@@ -1056,5 +1103,91 @@ mod tests {
             "{\"title\":\"a\\u000db\"}",
             TemplateErrorKind::ControlCharacter,
         );
+    }
+
+    /// The brand that every user-visible footer of this bot carries.
+    ///
+    /// The project was renamed to DISCORD // MODERATION_HUB; the old brand is
+    /// retired and must never come back in a footer a member or a staff member
+    /// can read.
+    #[test]
+    fn the_footer_brand_is_the_new_project_name() {
+        assert_eq!(FOOTER_BRAND, "DISCORD // MODERATION HUB");
+    }
+
+    /// The sample template's footer carries the new brand, not the retired one.
+    #[test]
+    fn the_sample_template_footer_carries_the_new_brand() {
+        let template = expect_ok(GENERAL_RULES);
+        assert_eq!(template.footer.as_deref(), Some(FOOTER_BRAND));
+    }
+
+    /// The guard bites: a footer that still names the retired project is caught.
+    ///
+    /// This is the deliberately failing synthetic example. It proves that
+    /// [`footer_uses_retired_brand`] is a real check and not a tautology: if the
+    /// guard stopped detecting the retired brand, this test would fail.
+    #[test]
+    fn the_retired_brand_guard_bites_on_a_synthetic_footer() {
+        // The synthetic footer deliberately uses the retired name.
+        const RETIRED: &str = "SKYNET // NETWORK CORE";
+        assert!(
+            footer_uses_retired_brand(RETIRED),
+            "the guard must catch a footer that still names the retired project"
+        );
+        // And the current brand is not caught.
+        assert!(!footer_uses_retired_brand(FOOTER_BRAND));
+    }
+
+    /// The guard catches the retired brand in every spelling that could reach a
+    /// footer, and leaves every other footer alone.
+    #[test]
+    fn the_retired_brand_guard_catches_every_spelling() {
+        for retired in RETIRED_FOOTER_BRANDS {
+            assert!(
+                footer_uses_retired_brand(retired),
+                "the guard must catch {retired:?}"
+            );
+            // A footer that only mentions the retired brand inside a longer text
+            // is caught too: a footer is read on its own, but the brand could be
+            // pasted into a longer sentence.
+            let longer = format!("{retired} • Logger");
+            assert!(
+                footer_uses_retired_brand(&longer),
+                "the guard must catch {longer:?}"
+            );
+        }
+        // Footers that do not name the retired project are left alone.
+        for clean in [
+            FOOTER_BRAND,
+            "DISCORD // MODERATION HUB • Logger",
+            "Some other footer",
+            "",
+        ] {
+            assert!(
+                !footer_uses_retired_brand(clean),
+                "the guard must not catch {clean:?}"
+            );
+        }
+    }
+
+    /// No footer constant in this crate carries the retired brand.
+    ///
+    /// The list below is the set of user-visible footer texts the crate builds.
+    /// A footer added later must be added to this list, so that a retired brand
+    /// cannot slip in unnoticed.
+    #[test]
+    fn no_user_visible_footer_constant_carries_the_retired_brand() {
+        const USER_VISIBLE_FOOTERS: &[&str] = &[FOOTER_BRAND, LOG_FOOTER_TEXT];
+        for footer in USER_VISIBLE_FOOTERS {
+            assert!(
+                !footer_uses_retired_brand(footer),
+                "a user-visible footer still names the retired project: {footer:?}"
+            );
+            assert!(
+                footer.contains("DISCORD // MODERATION HUB"),
+                "a user-visible footer does not carry the new brand: {footer:?}"
+            );
+        }
     }
 }

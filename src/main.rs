@@ -1784,10 +1784,29 @@ mod tests {
         // Not a message event: still logged.
         assert_eq!(w1b_route(&data, &synthetic_voice(Some(W1_GUILD))).await, 1);
     }
+
+    /// The guild log footer that staff read carries the current project name and
+    /// no longer carries the retired one.
+    ///
+    /// The footer is rendered into the embed that the log channel actually shows,
+    /// so this test reads the text a moderator would see, not a copy of it.
+    #[test]
+    fn the_log_footer_carries_the_current_brand() {
+        let embed = CreateEmbed::new().footer(build_log_footer());
+        let json = serde_json::to_value(&embed).expect("the log embed must serialise");
+        let footer = json["footer"]["text"]
+            .as_str()
+            .expect("the log embed must carry a footer text");
+        assert_eq!(footer, "DISCORD // MODERATION HUB • Logger");
+        assert!(
+            !embeds::template::footer_uses_retired_brand(footer),
+            "the log footer still names the retired project: {footer:?}"
+        );
+    }
 }
 
 fn build_log_footer() -> CreateEmbedFooter {
-    CreateEmbedFooter::new("SKYNET // NETWORK CORE • Logger")
+    CreateEmbedFooter::new(embeds::template::LOG_FOOTER_TEXT)
 }
 
 /// Guild scope of an event, for the guild log channel.
