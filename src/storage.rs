@@ -69,7 +69,7 @@ pub struct Migration {
 }
 
 /// Database family, not a path or a claim that the file exists.
-#[cfg(test)] // Inventory only; the probe will be its first runtime caller.
+#[allow(dead_code)] // Read by the probe only; no startup caller yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MigrationFamily {
     Core,
@@ -78,7 +78,7 @@ pub enum MigrationFamily {
 }
 
 /// Static schema metadata. A destructive flag marks a family/key with a destructive step.
-#[cfg(test)]
+#[allow(dead_code)] // Read by the probe only; no startup caller yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MigrationInventoryEntry {
     pub family: MigrationFamily,
@@ -88,7 +88,6 @@ pub struct MigrationInventoryEntry {
     pub destructive: bool,
 }
 
-#[cfg(test)]
 impl MigrationInventoryEntry {
     const fn core(feature: &'static str, latest: usize) -> Self {
         Self {
@@ -101,7 +100,7 @@ impl MigrationInventoryEntry {
 }
 
 /// Inventory for the planned gate. Does not probe or authorize a migration.
-#[cfg(test)]
+#[allow(dead_code)] // Read by the probe only; no startup caller yet.
 pub const MIGRATION_INVENTORY: &[MigrationInventoryEntry] = &[
     MigrationInventoryEntry::core("activity", 1),
     MigrationInventoryEntry::core("bump", 2),
@@ -810,6 +809,60 @@ pub fn migrate(
     Ok(latest)
 }
 
+/// Why a store could not be classified. Stable codes; never paths, SQL or row data.
+#[allow(dead_code)] // No startup caller yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeRefusal {
+    Unreadable,
+    CorruptStore,
+    UnversionedSchema,
+    UnknownLayout,
+    CorruptVersion,
+    NewerVersion,
+    AmbiguousWal,
+    ChangedDuringProbe,
+}
+
+/// Outcome for one inventory row.
+#[allow(dead_code)] // No startup caller yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeStatus {
+    Absent,
+    Current,
+    Pending,
+    Refused(ProbeRefusal),
+}
+
+/// What the probe saw for one `(family, feature)`. Carries no path or stored value.
+#[allow(dead_code)] // No startup caller yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeReport {
+    pub family: MigrationFamily,
+    pub feature: &'static str,
+    pub status: ProbeStatus,
+    pub from: Option<u32>,
+    pub to: Option<u32>,
+    pub destructive: bool,
+}
+
+/// Classify the store at `path` without writing to it (stub).
+#[allow(dead_code)] // No startup caller yet.
+pub fn probe(family: MigrationFamily, path: &Path) -> Vec<ProbeReport> {
+    let _ = path;
+    MIGRATION_INVENTORY
+        .iter()
+        .filter(|entry| entry.family == family)
+        .map(|entry| ProbeReport {
+            family,
+            feature: entry.feature,
+            status: ProbeStatus::Refused(ProbeRefusal::Unreadable),
+            from: None,
+            to: None,
+            destructive: false,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1473,5 +1526,632 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+}
+
+/// Read-only probe tests. Every database is a synthetic file in a disposable directory; no
+/// real store is opened. Fixtures use raw SQL so no call here goes through the core runner.
+#[cfg(test)]
+mod probe_tests {
+    use super::{
+        probe, Connection, MigrationFamily, ProbeRefusal, ProbeReport, ProbeStatus,
+        MIGRATION_INVENTORY,
+    };
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::SystemTime;
+
+    const CORE_SCHEMA: &str = "CREATE TABLE schema_versions \
+        (feature TEXT PRIMARY KEY, version INTEGER NOT NULL);";
+    const TICKET_V1: &str = "CREATE TABLE ticket_schema(version INTEGER NOT NULL); \
+        INSERT INTO ticket_schema VALUES(1); \
+        CREATE TABLE tickets(id INTEGER PRIMARY KEY AUTOINCREMENT, \
+        operation TEXT NOT NULL UNIQUE, guild TEXT NOT NULL, opener TEXT NOT NULL, \
+        kind TEXT NOT NULL, status TEXT NOT NULL, channel TEXT UNIQUE, \
+        greeting TEXT NOT NULL DEFAULT 'pending'); \
+        INSERT INTO tickets(operation,guild,opener,kind,status,greeting) \
+        VALUES('op1','1','2','support','active','sent');";
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "mig-probe-{tag}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn db(&self) -> PathBuf {
+            self.0.join("store.sqlite")
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn build(path: &Path, sql: &str) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(sql).unwrap();
+    }
+
+    fn build_wal(path: &Path, sql: &str) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(&format!("PRAGMA journal_mode = WAL; {sql}"))
+            .unwrap();
+    }
+
+    fn versions(rows: &[(&str, i64)]) -> String {
+        let mut sql = String::from(CORE_SCHEMA);
+        for (feature, version) in rows {
+            sql.push_str(&format!(
+                "INSERT INTO schema_versions VALUES('{feature}', {version});"
+            ));
+        }
+        sql
+    }
+
+    /// Name, length and modified time of every entry, so a new sidecar or a touched file shows.
+    fn listing(dir: &Path) -> Vec<(String, u64, SystemTime)> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let meta = entry.metadata().unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    meta.len(),
+                    meta.modified().unwrap(),
+                )
+            })
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        listing(dir).into_iter().map(|(name, ..)| name).collect()
+    }
+
+    fn report<'a>(reports: &'a [ProbeReport], feature: &str) -> &'a ProbeReport {
+        let found: Vec<_> = reports.iter().filter(|r| r.feature == feature).collect();
+        assert_eq!(found.len(), 1, "one report for {feature}");
+        found[0]
+    }
+
+    fn only(reports: &[ProbeReport]) -> &ProbeReport {
+        assert_eq!(reports.len(), 1);
+        &reports[0]
+    }
+
+    fn refused(reason: ProbeRefusal) -> ProbeStatus {
+        ProbeStatus::Refused(reason)
+    }
+
+    fn all_refused(reports: &[ProbeReport], reason: ProbeRefusal) {
+        assert!(!reports.is_empty());
+        for r in reports {
+            assert_eq!(r.status, refused(reason), "{}", r.feature);
+            assert!(!r.destructive, "{}", r.feature);
+        }
+    }
+
+    /// The probe must neither change the file nor add or touch a sidecar.
+    fn assert_untouched(dir: &Path, family: MigrationFamily, path: &Path) -> Vec<ProbeReport> {
+        let bytes = std::fs::read(path).unwrap();
+        let before = listing(dir);
+        let reports = probe(family, path);
+        assert_eq!(std::fs::read(path).unwrap(), bytes, "file bytes changed");
+        assert_eq!(listing(dir), before, "directory entries or mtimes changed");
+        reports
+    }
+
+    #[test]
+    fn missing_file_is_absent_for_every_family_and_stays_missing() {
+        let dir = Scratch::new("absent");
+        for family in [
+            MigrationFamily::Core,
+            MigrationFamily::Ticket,
+            MigrationFamily::ReactionRole,
+        ] {
+            let reports = probe(family, &dir.db());
+            let expected: Vec<_> = MIGRATION_INVENTORY
+                .iter()
+                .filter(|e| e.family == family)
+                .collect();
+            assert_eq!(reports.len(), expected.len());
+            for (r, e) in reports.iter().zip(expected) {
+                assert_eq!((r.family, r.feature), (family, e.feature));
+                assert_eq!(r.status, ProbeStatus::Absent);
+                assert_eq!(r.from, None);
+                assert_eq!(r.to, e.latest.map(|v| v as u32));
+                assert!(!r.destructive);
+            }
+        }
+        assert!(names(&dir.0).is_empty(), "probe must not create a file");
+    }
+
+    #[test]
+    fn core_empty_existing_file_is_pending_from_zero() {
+        let dir = Scratch::new("core-empty");
+        std::fs::File::create(dir.db()).unwrap();
+        let reports = assert_untouched(&dir.0, MigrationFamily::Core, &dir.db());
+        assert_eq!(
+            reports.len(),
+            MIGRATION_INVENTORY
+                .iter()
+                .filter(|e| e.family == MigrationFamily::Core)
+                .count()
+        );
+        for r in &reports {
+            assert_eq!(r.status, ProbeStatus::Pending, "{}", r.feature);
+            assert_eq!(r.from, Some(0));
+            assert!(r.to.unwrap() >= 1 && !r.destructive);
+        }
+        assert_eq!(report(&reports, "bump").to, Some(2));
+    }
+
+    #[test]
+    fn core_reports_each_feature_independently() {
+        let dir = Scratch::new("core-mixed");
+        build(
+            &dir.db(),
+            &versions(&[
+                ("activity", 1),
+                ("bump", 1),
+                ("voice_rooms", 3),
+                ("retired_feature", 9),
+            ]),
+        );
+        let reports = assert_untouched(&dir.0, MigrationFamily::Core, &dir.db());
+        let activity = report(&reports, "activity");
+        assert_eq!(activity.status, ProbeStatus::Current);
+        assert_eq!((activity.from, activity.to), (Some(1), Some(1)));
+        let bump = report(&reports, "bump");
+        assert_eq!(bump.status, ProbeStatus::Pending);
+        assert_eq!(
+            (bump.from, bump.to, bump.destructive),
+            (Some(1), Some(2), false)
+        );
+        let jobs = report(&reports, "jobs");
+        assert_eq!(jobs.status, ProbeStatus::Pending);
+        assert_eq!((jobs.from, jobs.to), (Some(0), Some(1)));
+        let voice = report(&reports, "voice_rooms");
+        assert_eq!(voice.status, refused(ProbeRefusal::NewerVersion));
+        assert_eq!((voice.from, voice.to), (Some(3), Some(2)));
+        assert!(reports.iter().all(|r| r.family == MigrationFamily::Core));
+        assert!(
+            reports.iter().all(|r| r.feature != "retired_feature"),
+            "unknown rows are not reported"
+        );
+    }
+
+    #[test]
+    fn core_unusable_stored_versions_refuse_only_that_feature() {
+        let dir = Scratch::new("core-corrupt");
+        // Loose typing lets a text, a real and a negative value reach an INTEGER column.
+        build(
+            &dir.db(),
+            &format!(
+                "{CORE_SCHEMA} INSERT INTO schema_versions VALUES('activity','x'), \
+                 ('bump', 1.5), ('jobs', -1), ('embeds', 99999999999), ('levels', 1);"
+            ),
+        );
+        let reports = probe(MigrationFamily::Core, &dir.db());
+        for feature in ["activity", "bump", "jobs"] {
+            assert_eq!(
+                report(&reports, feature).status,
+                refused(ProbeRefusal::CorruptVersion),
+                "{feature}"
+            );
+            assert_eq!(report(&reports, feature).from, None);
+        }
+        assert_eq!(
+            report(&reports, "embeds").status,
+            refused(ProbeRefusal::CorruptVersion)
+        );
+        assert_eq!(report(&reports, "levels").status, ProbeStatus::Current);
+    }
+
+    #[test]
+    fn core_unversioned_existing_schema_is_refused() {
+        let dir = Scratch::new("core-unversioned");
+        build(&dir.db(), "CREATE TABLE some_table(id INTEGER);");
+        let reports = assert_untouched(&dir.0, MigrationFamily::Core, &dir.db());
+        all_refused(&reports, ProbeRefusal::UnversionedSchema);
+    }
+
+    #[test]
+    fn core_version_table_with_unknown_shape_is_refused() {
+        let dir = Scratch::new("core-shape");
+        build(
+            &dir.db(),
+            "CREATE TABLE schema_versions(feature TEXT, version TEXT, note TEXT); \
+             INSERT INTO schema_versions VALUES('activity','1','n');",
+        );
+        let reports = probe(MigrationFamily::Core, &dir.db());
+        all_refused(&reports, ProbeRefusal::UnknownLayout);
+    }
+
+    #[test]
+    fn non_database_and_non_file_are_refused() {
+        let dir = Scratch::new("garbage");
+        std::fs::write(dir.db(), vec![b'x'; 4096]).unwrap();
+        for family in [
+            MigrationFamily::Core,
+            MigrationFamily::Ticket,
+            MigrationFamily::ReactionRole,
+        ] {
+            all_refused(&probe(family, &dir.db()), ProbeRefusal::CorruptStore);
+        }
+        std::fs::write(dir.db(), b"short").unwrap();
+        all_refused(
+            &probe(MigrationFamily::Core, &dir.db()),
+            ProbeRefusal::CorruptStore,
+        );
+        let folder = dir.0.join("a_directory");
+        std::fs::create_dir(&folder).unwrap();
+        all_refused(
+            &probe(MigrationFamily::Core, &folder),
+            ProbeRefusal::Unreadable,
+        );
+    }
+
+    #[test]
+    fn ticket_fresh_existing_file_is_pending_creation_not_destructive() {
+        let dir = Scratch::new("ticket-empty");
+        std::fs::File::create(dir.db()).unwrap();
+        let reports = assert_untouched(&dir.0, MigrationFamily::Ticket, &dir.db());
+        let r = only(&reports);
+        assert_eq!(
+            (r.family, r.feature),
+            (MigrationFamily::Ticket, "ticket_schema")
+        );
+        assert_eq!(r.status, ProbeStatus::Pending);
+        assert_eq!((r.from, r.to, r.destructive), (None, Some(2), false));
+    }
+
+    #[test]
+    fn ticket_v1_is_pending_and_destructive_until_the_real_migration_runs() {
+        let dir = Scratch::new("ticket-v1");
+        build(&dir.db(), TICKET_V1);
+        let reports = assert_untouched(&dir.0, MigrationFamily::Ticket, &dir.db());
+        let r = only(&reports);
+        assert_eq!(r.status, ProbeStatus::Pending);
+        assert_eq!((r.from, r.to, r.destructive), (Some(1), Some(2), true));
+    }
+
+    #[tokio::test]
+    async fn ticket_probe_agrees_with_the_real_repository_schema() {
+        let dir = Scratch::new("ticket-real");
+        build(&dir.db(), TICKET_V1);
+        let path = dir.db();
+        let repo = crate::tickets::repository::Repository::open(path.to_str().unwrap())
+            .await
+            .unwrap();
+        drop(repo);
+        let migrated = probe(MigrationFamily::Ticket, &path);
+        assert_eq!(only(&migrated).status, ProbeStatus::Current);
+
+        let fresh = Scratch::new("ticket-fresh");
+        let path = fresh.db();
+        let repo = crate::tickets::repository::Repository::open(path.to_str().unwrap())
+            .await
+            .unwrap();
+        drop(repo);
+        let created = assert_untouched(&fresh.0, MigrationFamily::Ticket, &path);
+        let r = only(&created);
+        assert_eq!(r.status, ProbeStatus::Current);
+        assert_eq!((r.from, r.to, r.destructive), (Some(2), Some(2), false));
+    }
+
+    #[test]
+    fn ticket_newer_or_unusable_versions_are_refused() {
+        let cases: [(&str, ProbeRefusal, Option<u32>); 6] = [
+            (
+                "UPDATE ticket_schema SET version=3;",
+                ProbeRefusal::NewerVersion,
+                Some(3),
+            ),
+            (
+                "UPDATE ticket_schema SET version=0;",
+                ProbeRefusal::CorruptVersion,
+                None,
+            ),
+            (
+                "UPDATE ticket_schema SET version=-2;",
+                ProbeRefusal::CorruptVersion,
+                None,
+            ),
+            (
+                "UPDATE ticket_schema SET version='two';",
+                ProbeRefusal::CorruptVersion,
+                None,
+            ),
+            (
+                "UPDATE ticket_schema SET version=2.5;",
+                ProbeRefusal::CorruptVersion,
+                None,
+            ),
+            (
+                "INSERT INTO ticket_schema VALUES(2);",
+                ProbeRefusal::CorruptVersion,
+                None,
+            ),
+        ];
+        for (index, (sql, reason, from)) in cases.into_iter().enumerate() {
+            let dir = Scratch::new(&format!("ticket-version-{index}"));
+            build(&dir.db(), &format!("{TICKET_V1} {sql}"));
+            let reports = probe(MigrationFamily::Ticket, &dir.db());
+            let r = only(&reports);
+            assert_eq!(r.status, refused(reason), "{sql}");
+            assert_eq!((r.from, r.destructive), (from, false), "{sql}");
+        }
+    }
+
+    #[test]
+    fn ticket_unversioned_or_unknown_layouts_are_refused() {
+        let unversioned = Scratch::new("ticket-unversioned");
+        build(
+            &unversioned.db(),
+            "CREATE TABLE tickets(id INTEGER PRIMARY KEY, guild TEXT);",
+        );
+        let reports = probe(MigrationFamily::Ticket, &unversioned.db());
+        assert_eq!(
+            only(&reports).status,
+            refused(ProbeRefusal::UnversionedSchema)
+        );
+
+        let empty_version = Scratch::new("ticket-empty-version");
+        build(
+            &empty_version.db(),
+            "CREATE TABLE ticket_schema(version INTEGER NOT NULL); \
+             CREATE TABLE tickets(id INTEGER PRIMARY KEY);",
+        );
+        let reports = probe(MigrationFamily::Ticket, &empty_version.db());
+        assert_eq!(
+            only(&reports).status,
+            refused(ProbeRefusal::UnversionedSchema)
+        );
+
+        // A v1 table with a column the rebuild does not copy would lose that column.
+        let extra = Scratch::new("ticket-extra-column");
+        build(
+            &extra.db(),
+            &format!("{TICKET_V1} ALTER TABLE tickets ADD COLUMN note TEXT;"),
+        );
+        let reports = probe(MigrationFamily::Ticket, &extra.db());
+        let r = only(&reports);
+        assert_eq!(r.status, refused(ProbeRefusal::UnknownLayout));
+        assert!(!r.destructive);
+
+        let missing = Scratch::new("ticket-missing-table");
+        build(
+            &missing.db(),
+            "CREATE TABLE ticket_schema(version INTEGER NOT NULL); \
+             INSERT INTO ticket_schema VALUES(2);",
+        );
+        let reports = probe(MigrationFamily::Ticket, &missing.db());
+        assert_eq!(only(&reports).status, refused(ProbeRefusal::UnknownLayout));
+
+        let shape = Scratch::new("ticket-version-shape");
+        build(
+            &shape.db(),
+            "CREATE TABLE ticket_schema(version INTEGER NOT NULL, extra TEXT); \
+             INSERT INTO ticket_schema VALUES(2, 'x');",
+        );
+        let reports = probe(MigrationFamily::Ticket, &shape.db());
+        assert_eq!(only(&reports).status, refused(ProbeRefusal::UnknownLayout));
+    }
+
+    #[test]
+    fn reaction_roles_current_when_layout_matches_the_real_schema() {
+        let dir = Scratch::new("rr-current");
+        {
+            let conn = Connection::open(dir.db()).unwrap();
+            crate::role_menus::reactions::init_schema(&conn).unwrap();
+        }
+        let reports = assert_untouched(&dir.0, MigrationFamily::ReactionRole, &dir.db());
+        let r = only(&reports);
+        assert_eq!(
+            (r.family, r.feature),
+            (MigrationFamily::ReactionRole, "reaction_roles")
+        );
+        assert_eq!(r.status, ProbeStatus::Current);
+        assert_eq!((r.from, r.to, r.destructive), (None, None, false));
+    }
+
+    #[test]
+    fn reaction_roles_empty_file_is_pending_and_unknown_layouts_are_refused() {
+        let empty = Scratch::new("rr-empty");
+        std::fs::File::create(empty.db()).unwrap();
+        let reports = probe(MigrationFamily::ReactionRole, &empty.db());
+        assert_eq!(only(&reports).status, ProbeStatus::Pending);
+
+        let good = "guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, message_id TEXT NOT NULL, \
+                    emoji_key TEXT NOT NULL, role_id TEXT NOT NULL, created_by TEXT NOT NULL, \
+                    created_at INTEGER NOT NULL";
+        let key = "PRIMARY KEY (message_id, emoji_key, role_id)";
+        let layouts = [
+            // Missing column.
+            "CREATE TABLE reaction_roles(guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, \
+             message_id TEXT NOT NULL, emoji_key TEXT NOT NULL, role_id TEXT NOT NULL, \
+             created_at INTEGER NOT NULL, PRIMARY KEY (message_id, emoji_key, role_id));"
+                .to_string(),
+            // Extra column.
+            format!("CREATE TABLE reaction_roles({good}, note TEXT, {key});"),
+            // Different key.
+            format!("CREATE TABLE reaction_roles({good}, PRIMARY KEY (message_id, emoji_key));"),
+            // Different type.
+            format!(
+                "CREATE TABLE reaction_roles({}, {key});",
+                good.replace("created_at INTEGER", "created_at TEXT")
+            ),
+            // Different nullability.
+            format!(
+                "CREATE TABLE reaction_roles({}, {key});",
+                good.replace("created_by TEXT NOT NULL", "created_by TEXT")
+            ),
+            // Foreign table only.
+            "CREATE TABLE something_else(id INTEGER);".to_string(),
+        ];
+        for (index, sql) in layouts.iter().enumerate() {
+            let dir = Scratch::new(&format!("rr-layout-{index}"));
+            build(&dir.db(), sql);
+            let reports = probe(MigrationFamily::ReactionRole, &dir.db());
+            assert_eq!(
+                only(&reports).status,
+                refused(ProbeRefusal::UnknownLayout),
+                "layout {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_store_of_another_family_is_not_misidentified() {
+        let core = Scratch::new("wrong-core");
+        build(&core.db(), &versions(&[("activity", 1)]));
+        let reports = probe(MigrationFamily::Ticket, &core.db());
+        assert_eq!(
+            only(&reports).status,
+            refused(ProbeRefusal::UnversionedSchema)
+        );
+        let reports = probe(MigrationFamily::ReactionRole, &core.db());
+        assert_eq!(only(&reports).status, refused(ProbeRefusal::UnknownLayout));
+
+        let ticket = Scratch::new("wrong-ticket");
+        build(&ticket.db(), TICKET_V1);
+        all_refused(
+            &probe(MigrationFamily::Core, &ticket.db()),
+            ProbeRefusal::UnversionedSchema,
+        );
+    }
+
+    #[test]
+    fn quiescent_wal_fixture_is_read_without_creating_sidecars() {
+        let dir = Scratch::new("wal-quiet");
+        build_wal(&dir.db(), &versions(&[("activity", 1), ("bump", 1)]));
+        assert_eq!(names(&dir.0), ["store.sqlite"], "fixture must be quiescent");
+        let reports = assert_untouched(&dir.0, MigrationFamily::Core, &dir.db());
+        assert_eq!(report(&reports, "bump").status, ProbeStatus::Pending);
+        assert_eq!(report(&reports, "activity").status, ProbeStatus::Current);
+        assert_eq!(names(&dir.0), ["store.sqlite"]);
+
+        let ticket = Scratch::new("wal-ticket");
+        build_wal(&ticket.db(), TICKET_V1);
+        assert_eq!(names(&ticket.0), ["store.sqlite"]);
+        let reports = assert_untouched(&ticket.0, MigrationFamily::Ticket, &ticket.db());
+        assert_eq!(only(&reports).status, ProbeStatus::Pending);
+        assert!(only(&reports).destructive);
+        assert_eq!(names(&ticket.0), ["store.sqlite"]);
+    }
+
+    #[test]
+    fn quiescent_rollback_journal_fixture_is_read_without_sidecars() {
+        let dir = Scratch::new("journal-quiet");
+        build(&dir.db(), &versions(&[("activity", 1)]));
+        assert_eq!(names(&dir.0), ["store.sqlite"]);
+        let reports = assert_untouched(&dir.0, MigrationFamily::Core, &dir.db());
+        assert_eq!(report(&reports, "activity").status, ProbeStatus::Current);
+        assert_eq!(names(&dir.0), ["store.sqlite"]);
+    }
+
+    /// Open a writer that holds `BEGIN IMMEDIATE` with an uncommitted version bump.
+    fn writer_with_uncommitted_bump(path: &Path, wal: bool) -> Connection {
+        let writer = Connection::open(path).unwrap();
+        if wal {
+            writer
+                .execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+                .unwrap();
+        }
+        writer.execute_batch(&versions(&[("activity", 1)])).unwrap();
+        writer
+            .execute_batch(
+                "BEGIN IMMEDIATE; UPDATE schema_versions SET version = 2 WHERE feature = 'activity';",
+            )
+            .unwrap();
+        writer
+    }
+
+    #[test]
+    fn competing_immediate_writer_does_not_block_or_leak_uncommitted_version() {
+        for wal in [false, true] {
+            let dir = Scratch::new(if wal { "writer-wal" } else { "writer-journal" });
+            let writer = writer_with_uncommitted_bump(&dir.db(), wal);
+            let reports = probe(MigrationFamily::Core, &dir.db());
+            let activity = report(&reports, "activity");
+            assert_eq!(activity.status, ProbeStatus::Current, "wal={wal}");
+            assert_eq!(activity.from, Some(1), "wal={wal}");
+            // The writer still owns the lock: the probe never took or released it.
+            writer.execute_batch("COMMIT").unwrap();
+            let after = probe(MigrationFamily::Core, &dir.db());
+            let activity = report(&after, "activity");
+            assert_eq!(
+                activity.status,
+                refused(ProbeRefusal::NewerVersion),
+                "wal={wal}"
+            );
+            assert_eq!(activity.from, Some(2), "wal={wal}");
+        }
+    }
+
+    #[test]
+    fn leftover_wal_without_shared_memory_is_ambiguous_and_stays_untouched() {
+        let live = Scratch::new("wal-live");
+        let writer = Connection::open(live.db()).unwrap();
+        writer
+            .execute_batch(&format!(
+                "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; {}",
+                versions(&[("activity", 1)])
+            ))
+            .unwrap();
+        // Copy the main file and the log as a crash would leave them, without the -shm file.
+        let crashed = Scratch::new("wal-crashed");
+        std::fs::copy(live.db(), crashed.db()).unwrap();
+        let mut wal = live.db().into_os_string();
+        wal.push("-wal");
+        let mut copy = crashed.db().into_os_string();
+        copy.push("-wal");
+        std::fs::copy(&wal, &copy).unwrap();
+        assert!(
+            std::fs::metadata(&copy).unwrap().len() > 0,
+            "log must hold commits"
+        );
+        let before = listing(&crashed.0);
+        let reports = probe(MigrationFamily::Core, &crashed.db());
+        all_refused(&reports, ProbeRefusal::AmbiguousWal);
+        assert_eq!(listing(&crashed.0), before, "no sidecar may be created");
+        drop(writer);
+    }
+
+    #[test]
+    fn output_never_carries_paths_or_stored_values() {
+        let dir = Scratch::new("LEAKCHECK-path");
+        build(
+            &dir.db(),
+            &format!(
+                "{} INSERT INTO schema_versions VALUES('sentinel_feature_zzz', 5);",
+                versions(&[("activity", 1)])
+            ),
+        );
+        let mut text = String::new();
+        for family in [
+            MigrationFamily::Core,
+            MigrationFamily::Ticket,
+            MigrationFamily::ReactionRole,
+        ] {
+            text.push_str(&format!("{:?}", probe(family, &dir.db())));
+        }
+        assert!(!text.contains("LEAKCHECK"));
+        assert!(!text.contains("sentinel_feature_zzz"));
+        assert!(!text.contains(dir.0.to_str().unwrap()));
     }
 }
