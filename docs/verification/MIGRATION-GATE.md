@@ -1,8 +1,9 @@
-# Migration gate: inventory only
+# Migration gate: inventory and read-only probe
 
-The owner approved the design for **all stores**. This card adds metadata and a source drift
-check only; startup, store opens and `storage::migrate` are unchanged. No gate, approval setting,
-read-only probe or migration runner is active.
+The owner approved the design for **all stores**. The inventory and its source drift check are
+landed, and `storage::probe` now reports a store's state without writing. Nothing calls the
+probe: startup, store opens and `storage::migrate` are unchanged, and no gate, approval setting
+or migration runner is active.
 
 ## Inventory
 
@@ -39,8 +40,64 @@ qualified: the guard rejects direct function imports and storage aliases. In `st
 `crate::storage::migrate` rather than bare, `self::`, or `super::` references outside the existing
 synthetic unit tests. Use literal keys or local key constants and explicit migration arrays.
 The guard does not resolve arbitrary Rust or expand macros.
-The inventory is compiled only for tests until the probe needs it. Update both the inventory and
-this table when adding a key or step.
+The inventory is now compiled into the binary because the probe reads it. Update both the
+inventory and this table when adding a key or step.
+
+## Read-only probe
+
+`storage::probe(family, path)` returns one `ProbeReport` per inventory row of that family:
+`family`, `feature`, `status`, `from`, `to` and `destructive`. It has no startup caller and is for
+disposable copies; the report holds no path, SQL or stored value.
+
+| Status | Meaning |
+| --- | --- |
+| `Absent` | The file does not exist. Nothing is created. |
+| `Current` | Stored version equals the latest, or the unversioned layout matches exactly. |
+| `Pending` | Steps or first-time creation are needed before the feature may run. |
+| `Refused(code)` | Identity or state is uncertain; no version is invented. |
+
+`from` is the stored version. `Some(0)` means a core feature with no row in a usable file; `None`
+means nothing is recorded (absent file, fresh ticket file, unversioned layout, unusable value).
+`to` is the latest known version, `None` for the unversioned reaction-role layout. `destructive`
+is true only for a pending transition that rebuilds existing data (ticket v1 to v2), never for
+first creation, a current store or a refusal.
+
+| Refusal code | Cause |
+| --- | --- |
+| `unreadable` | Path is a directory or cannot be read. |
+| `corrupt_store` | Not a SQLite file, truncated header or SQLite reports damage. |
+| `unversioned_schema` | Tables exist but no marker (`schema_versions` or `ticket_schema`) names them. |
+| `unknown_layout` | Marker or table shape differs from the code (columns, types, key, extra ticket column). |
+| `corrupt_stored_version` | Version is not a whole number in range, or is duplicated. |
+| `stored_version_newer` | Stored version is above the latest the code knows. |
+| `ambiguous_wal` | Leftover log or journal that cannot be read without recovery (which writes). |
+| `busy` | A competing writer's lock blocked the read. |
+| `changed_during_probe` | An unlocked read saw the file or a sidecar change. |
+
+A whole-file refusal is repeated on every row of the family. Core rows are judged one by one: a
+corrupt or newer value refuses only its feature. Rows in `schema_versions` for features outside the
+inventory are ignored. A ticket v1 table must have exactly the eight columns the rebuild copies,
+and v2 exactly its eleven; otherwise the layout is unknown, because an extra column would be lost.
+
+How it stays read-only:
+
+- A missing file reports `Absent`; the file is opened without the create flag and with read-only
+  access, so nothing is created.
+- The probe never runs DDL, never takes a write lock and never creates `schema_versions`. Reads
+  run in one read transaction; a competing `BEGIN IMMEDIATE` writer does not block it and its
+  uncommitted work is not seen.
+- A WAL file with no log data and no `-shm` is read as an immutable view (SQLite's own read-only
+  handle would create `-wal` and `-shm`). The file and sidecar sizes and times are compared after
+  the read, and any change refuses with `changed_during_probe`.
+- A non-empty `-wal` with no `-shm`, a journal beside a WAL header, or a log beside a rollback or
+  empty file refuses with `ambiguous_wal`. Otherwise SQLite's own reader decides, and an error from
+  it refuses.
+
+Honest limits: the probe cannot tell that a core feature's tables exist without a version row, and
+it does not run an integrity check. When a `-shm` exists, whether live or left by a crash, SQLite's
+own reader runs and may update that index; no test covers a crash leftover pair. Tests prove byte,
+mtime and directory equality only on quiescent synthetic fixtures. A real store must be probed as a
+restored copy, never in place.
 
 ## Planned approval grammar (roadmap section 4)
 
@@ -54,9 +111,7 @@ approval applies to one pending transition on startup and is inert once the stor
 
 ## Follow-up cards
 
-1. **Probe:** before writable open, report absent/current/pending/refused without creating any
-   file or taking a write lock. Read the appropriate version marker or verify the unversioned
-   layout. Refuse unknown, newer, corrupt or ambiguous schemas. Use only disposable fixtures.
+1. **Probe (landed, unwired):** see above. A later startup card calls it before writable open.
 2. **Parser:** define and test exact scope, transition, destructive acknowledgement and backup
    attestation; absent, malformed or mismatched approval authorizes nothing. Log no raw tokens,
    paths, values or row data. Register a config key only on the later config card.

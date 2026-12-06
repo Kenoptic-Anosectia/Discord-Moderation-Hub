@@ -810,30 +810,67 @@ pub fn migrate(
 }
 
 /// Why a store could not be classified. Stable codes; never paths, SQL or row data.
+/// A refusal means "do not proceed": it never authorizes or implies a migration.
 #[allow(dead_code)] // No startup caller yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeRefusal {
+    /// The path exists but cannot be read as a database file (directory, permissions).
     Unreadable,
+    /// Not a SQLite database, or SQLite reports it as damaged.
     CorruptStore,
+    /// Tables exist but no version marker identifies the schema.
     UnversionedSchema,
+    /// A marker or table has a shape the code does not know.
     UnknownLayout,
+    /// A stored version is not a usable whole number, or is duplicated.
     CorruptVersion,
+    /// The stored version is newer than this code knows.
     NewerVersion,
+    /// A write-ahead log or rollback journal is left in a state the probe cannot read safely.
     AmbiguousWal,
+    /// A competing writer holds a lock that blocks a read.
+    Busy,
+    /// The file or its sidecars changed while the probe read an immutable view.
     ChangedDuringProbe,
+}
+
+#[allow(dead_code)] // No startup caller yet.
+impl ProbeRefusal {
+    pub fn code(&self) -> &'static str {
+        match self {
+            ProbeRefusal::Unreadable => "unreadable",
+            ProbeRefusal::CorruptStore => "corrupt_store",
+            ProbeRefusal::UnversionedSchema => "unversioned_schema",
+            ProbeRefusal::UnknownLayout => "unknown_layout",
+            ProbeRefusal::CorruptVersion => "corrupt_stored_version",
+            ProbeRefusal::NewerVersion => "stored_version_newer",
+            ProbeRefusal::AmbiguousWal => "ambiguous_wal",
+            ProbeRefusal::Busy => "busy",
+            ProbeRefusal::ChangedDuringProbe => "changed_during_probe",
+        }
+    }
 }
 
 /// Outcome for one inventory row.
 #[allow(dead_code)] // No startup caller yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeStatus {
+    /// The file does not exist. Nothing was created.
     Absent,
+    /// Stored version equals the latest (or the unversioned layout matches).
     Current,
+    /// The store needs steps (or first-time creation) before the feature may run.
     Pending,
     Refused(ProbeRefusal),
 }
 
 /// What the probe saw for one `(family, feature)`. Carries no path or stored value.
+///
+/// `from` is the stored version, `Some(0)` for a core feature with no row in a usable
+/// file, and `None` when nothing is recorded (absent, fresh ticket file, unversioned
+/// layout, unusable value). `to` is the latest known version. `destructive` is set only
+/// for a pending transition that rebuilds existing data (ticket v1 to v2), never for first
+/// creation, a current store or a refusal.
 #[allow(dead_code)] // No startup caller yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeReport {
@@ -845,20 +882,516 @@ pub struct ProbeReport {
     pub destructive: bool,
 }
 
-/// Classify the store at `path` without writing to it (stub).
+/// One row's result before the inventory entry is attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Verdict {
+    status: ProbeStatus,
+    from: Option<u32>,
+    to: Option<u32>,
+    destructive: bool,
+}
+
+impl Verdict {
+    fn new(status: ProbeStatus, from: Option<u32>, to: Option<u32>) -> Self {
+        Self {
+            status,
+            from,
+            to,
+            destructive: false,
+        }
+    }
+
+    fn refused(reason: ProbeRefusal, from: Option<u32>, to: Option<u32>) -> Self {
+        Self::new(ProbeStatus::Refused(reason), from, to)
+    }
+}
+
+fn latest_u32(entry: &MigrationInventoryEntry) -> Option<u32> {
+    entry.latest.and_then(|v| u32::try_from(v).ok())
+}
+
+/// Compare a stored whole-number version with the latest known one.
+fn compare_version(stored: u32, latest: Option<u32>, entry: &MigrationInventoryEntry) -> Verdict {
+    let Some(latest) = latest else {
+        return Verdict::refused(ProbeRefusal::UnknownLayout, Some(stored), None);
+    };
+    if stored > latest {
+        return Verdict::refused(ProbeRefusal::NewerVersion, Some(stored), Some(latest));
+    }
+    if stored == latest {
+        return Verdict::new(ProbeStatus::Current, Some(stored), Some(latest));
+    }
+    let mut verdict = Verdict::new(ProbeStatus::Pending, Some(stored), Some(latest));
+    // The inventory flag marks the key; only rebuilding an existing version is destructive.
+    verdict.destructive = entry.destructive && stored >= 1;
+    verdict
+}
+
+/// Table-info of one column, normalised: lower-case name, upper-case declared type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Column {
+    name: String,
+    declared: String,
+    not_null: bool,
+    key_position: i64,
+}
+
+fn column(name: &str, declared: &str, not_null: bool, key_position: i64) -> Column {
+    Column {
+        name: name.to_owned(),
+        declared: declared.to_owned(),
+        not_null,
+        key_position,
+    }
+}
+
+/// Version table written by the core runner (`storage::migrate`).
+fn core_version_columns() -> Vec<Column> {
+    vec![
+        column("feature", "TEXT", false, 1),
+        column("version", "INTEGER", true, 0),
+    ]
+}
+
+/// Version table of the ticket file (`tickets/repository_close.rs`).
+fn ticket_version_columns() -> Vec<Column> {
+    vec![column("version", "INTEGER", true, 0)]
+}
+
+/// Columns the v1 ticket rebuild copies. Any other column would be lost by the rebuild.
+const TICKET_V1_COLUMNS: &[&str] = &[
+    "channel",
+    "greeting",
+    "guild",
+    "id",
+    "kind",
+    "opener",
+    "operation",
+    "status",
+];
+
+/// Columns of the current ticket table (`V2_TICKETS` in `tickets/repository_close.rs`).
+const TICKET_V2_COLUMNS: &[&str] = &[
+    "channel",
+    "close_actor",
+    "close_token",
+    "greeting",
+    "guild",
+    "id",
+    "kind",
+    "lease_until",
+    "opener",
+    "operation",
+    "status",
+];
+
+/// Layout of the legacy reaction-role table (`SCHEMA_SQL` in `role_menus/reactions.rs`).
+fn reaction_role_columns() -> Vec<Column> {
+    vec![
+        column("guild_id", "TEXT", true, 0),
+        column("channel_id", "TEXT", true, 0),
+        column("message_id", "TEXT", true, 1),
+        column("emoji_key", "TEXT", true, 2),
+        column("role_id", "TEXT", true, 3),
+        column("created_by", "TEXT", true, 0),
+        column("created_at", "INTEGER", true, 0),
+    ]
+}
+
+fn refusal_for(error: &rusqlite::Error) -> ProbeRefusal {
+    use rusqlite::ErrorCode;
+    match error {
+        rusqlite::Error::SqliteFailure(failure, _) => match failure.code {
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => ProbeRefusal::Busy,
+            ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt => ProbeRefusal::CorruptStore,
+            // A read-only handle cannot recover a hot journal or a leftover log.
+            ErrorCode::ReadOnly => ProbeRefusal::AmbiguousWal,
+            _ => ProbeRefusal::Unreadable,
+        },
+        _ => ProbeRefusal::Unreadable,
+    }
+}
+
+type Probed<T> = Result<T, ProbeRefusal>;
+
+fn table_names(conn: &Connection) -> Probed<Vec<String>> {
+    let read = || -> rusqlite::Result<Vec<String>> {
+        let mut stmt = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        )?;
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(names)
+    };
+    read().map_err(|e| refusal_for(&e))
+}
+
+fn has_table(tables: &[String], name: &str) -> bool {
+    tables.iter().any(|t| t.eq_ignore_ascii_case(name))
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Probed<Vec<Column>> {
+    let read = || -> rusqlite::Result<Vec<Column>> {
+        let mut stmt = conn.prepare(
+            "SELECT name, type, \"notnull\", pk FROM pragma_table_info(?1) ORDER BY cid",
+        )?;
+        let columns = stmt
+            .query_map([table], |row| {
+                Ok(Column {
+                    name: row.get::<_, String>(0)?.to_lowercase(),
+                    declared: row.get::<_, String>(1)?.to_uppercase(),
+                    not_null: row.get::<_, i64>(2)? != 0,
+                    key_position: row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(columns)
+    };
+    read().map_err(|e| refusal_for(&e))
+}
+
+fn column_names_match(columns: &[Column], expected: &[&str]) -> bool {
+    let mut names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+    names.sort_unstable();
+    names == expected
+}
+
+fn read_values(
+    conn: &Connection,
+    sql: &str,
+    width: usize,
+) -> Probed<Vec<Vec<rusqlite::types::Value>>> {
+    let read = || -> rusqlite::Result<Vec<Vec<rusqlite::types::Value>>> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt
+            .query_map([], |row| (0..width).map(|i| row.get(i)).collect())?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    };
+    read().map_err(|e| refusal_for(&e))
+}
+
+fn core_verdicts(conn: &Connection, entries: &[&MigrationInventoryEntry]) -> Probed<Vec<Verdict>> {
+    use rusqlite::types::Value;
+    let tables = table_names(conn)?;
+    if !has_table(&tables, "schema_versions") {
+        if !tables.is_empty() {
+            return Err(ProbeRefusal::UnversionedSchema);
+        }
+        // An existing file with no tables: every feature still has to be created.
+        return Ok(entries
+            .iter()
+            .map(|e| Verdict::new(ProbeStatus::Pending, Some(0), latest_u32(e)))
+            .collect());
+    }
+    if table_columns(conn, "schema_versions")? != core_version_columns() {
+        return Err(ProbeRefusal::UnknownLayout);
+    }
+    let rows = read_values(conn, "SELECT feature, version FROM schema_versions", 2)?;
+    Ok(entries
+        .iter()
+        .map(|entry| {
+            let latest = latest_u32(entry);
+            let stored: Vec<&Value> = rows
+                .iter()
+                .filter(|row| matches!(&row[0], Value::Text(f) if f == entry.feature))
+                .map(|row| &row[1])
+                .collect();
+            match stored.as_slice() {
+                [] => Verdict::new(ProbeStatus::Pending, Some(0), latest),
+                [Value::Integer(v)] => match u32::try_from(*v) {
+                    Ok(v) => compare_version(v, latest, entry),
+                    Err(_) => Verdict::refused(ProbeRefusal::CorruptVersion, None, latest),
+                },
+                _ => Verdict::refused(ProbeRefusal::CorruptVersion, None, latest),
+            }
+        })
+        .collect())
+}
+
+fn ticket_verdict(conn: &Connection, entry: &MigrationInventoryEntry) -> Probed<Verdict> {
+    use rusqlite::types::Value;
+    let latest = latest_u32(entry);
+    let tables = table_names(conn)?;
+    let creation = Verdict::new(ProbeStatus::Pending, None, latest);
+    if !has_table(&tables, "ticket_schema") {
+        // Only a file with no tables at all is the fresh case the ticket opener creates.
+        return if tables.is_empty() {
+            Ok(creation)
+        } else {
+            Err(ProbeRefusal::UnversionedSchema)
+        };
+    }
+    if table_columns(conn, "ticket_schema")? != ticket_version_columns() {
+        return Err(ProbeRefusal::UnknownLayout);
+    }
+    let rows = read_values(conn, "SELECT version FROM ticket_schema", 1)?;
+    let (stored, expected_columns): (u32, &[&str]) = match rows.as_slice() {
+        [] if tables.len() == 1 => return Ok(creation),
+        [] => return Err(ProbeRefusal::UnversionedSchema),
+        [row] => match &row[0] {
+            Value::Integer(1) => (1, TICKET_V1_COLUMNS),
+            Value::Integer(2) => (2, TICKET_V2_COLUMNS),
+            Value::Integer(v) if *v > 2 => {
+                return Ok(Verdict::refused(
+                    ProbeRefusal::NewerVersion,
+                    u32::try_from(*v).ok(),
+                    latest,
+                ));
+            }
+            _ => return Err(ProbeRefusal::CorruptVersion),
+        },
+        _ => return Err(ProbeRefusal::CorruptVersion),
+    };
+    // Identity check: the table the rebuild copies from must be the one this code knows.
+    if !has_table(&tables, "tickets")
+        || !column_names_match(&table_columns(conn, "tickets")?, expected_columns)
+    {
+        return Err(ProbeRefusal::UnknownLayout);
+    }
+    Ok(compare_version(stored, latest, entry))
+}
+
+fn reaction_role_verdict(conn: &Connection) -> Probed<Verdict> {
+    let tables = table_names(conn)?;
+    if !has_table(&tables, "reaction_roles") {
+        // Unversioned DDL: creating the table in an empty file is the only pending case.
+        return if tables.is_empty() {
+            Ok(Verdict::new(ProbeStatus::Pending, None, None))
+        } else {
+            Err(ProbeRefusal::UnknownLayout)
+        };
+    }
+    if table_columns(conn, "reaction_roles")? == reaction_role_columns() {
+        Ok(Verdict::new(ProbeStatus::Current, None, None))
+    } else {
+        Err(ProbeRefusal::UnknownLayout)
+    }
+}
+
+fn read_verdicts(
+    conn: &Connection,
+    family: MigrationFamily,
+    entries: &[&MigrationInventoryEntry],
+) -> Probed<Vec<Verdict>> {
+    conn.busy_timeout(std::time::Duration::from_millis(PROBE_BUSY_MS))
+        .map_err(|e| refusal_for(&e))?;
+    // One read transaction, so every query sees the same committed snapshot.
+    conn.execute_batch("PRAGMA query_only = ON; BEGIN")
+        .map_err(|e| refusal_for(&e))?;
+    let verdicts = match family {
+        MigrationFamily::Core => core_verdicts(conn, entries),
+        MigrationFamily::Ticket => entries
+            .iter()
+            .map(|entry| ticket_verdict(conn, entry))
+            .collect(),
+        MigrationFamily::ReactionRole => reaction_role_verdict(conn).map(|v| vec![v]),
+    };
+    // Closing the read transaction writes nothing; a failure here changes no verdict.
+    let _ = conn.execute_batch("ROLLBACK");
+    verdicts
+}
+
+const PROBE_BUSY_MS: u64 = 1000;
+const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
+const SQLITE_HEADER_LEN: usize = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Journal {
+    /// Zero-length file: an empty database with no header yet.
+    Empty,
+    Rollback,
+    Wal,
+}
+
+/// Length and modification time of the file and of each sidecar, never their contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Snapshot {
+    files: [Option<(u64, Option<std::time::SystemTime>)>; 4],
+}
+
+impl Snapshot {
+    const MAIN: usize = 0;
+    const WAL: usize = 1;
+    const SHM: usize = 2;
+    const JOURNAL: usize = 3;
+
+    fn len(&self, which: usize) -> Option<u64> {
+        self.files[which].map(|(len, _)| len)
+    }
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// `Ok(None)` when the file is missing. A directory or an unreadable entry is a refusal.
+fn snapshot(path: &Path) -> Probed<Option<Snapshot>> {
+    let stat = |p: &Path| -> Probed<Option<(u64, Option<std::time::SystemTime>)>> {
+        match std::fs::metadata(p) {
+            Ok(meta) if meta.is_file() => Ok(Some((meta.len(), meta.modified().ok()))),
+            Ok(_) => Err(ProbeRefusal::Unreadable),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(ProbeRefusal::Unreadable),
+        }
+    };
+    let Some(main) = stat(path)? else {
+        return Ok(None);
+    };
+    Ok(Some(Snapshot {
+        files: [
+            Some(main),
+            stat(&sidecar(path, "-wal"))?,
+            stat(&sidecar(path, "-shm"))?,
+            stat(&sidecar(path, "-journal"))?,
+        ],
+    }))
+}
+
+fn read_journal_mode(path: &Path, len: u64) -> Probed<Journal> {
+    use std::io::Read;
+    if len == 0 {
+        return Ok(Journal::Empty);
+    }
+    let mut header = Vec::with_capacity(SQLITE_HEADER_LEN);
+    std::fs::File::open(path)
+        .and_then(|file| file.take(SQLITE_HEADER_LEN as u64).read_to_end(&mut header))
+        .map_err(|_| ProbeRefusal::Unreadable)?;
+    if header.len() < SQLITE_HEADER_LEN || !header.starts_with(SQLITE_MAGIC) {
+        return Err(ProbeRefusal::CorruptStore);
+    }
+    match (header[18], header[19]) {
+        (1, 1) => Ok(Journal::Rollback),
+        (2, 2) => Ok(Journal::Wal),
+        _ => Err(ProbeRefusal::CorruptStore),
+    }
+}
+
+/// Connection that can neither create the file nor write it. With `immutable`, SQLite takes
+/// no locks and never touches a sidecar: a read-only handle on a WAL file would otherwise
+/// create `-wal` and `-shm`. Only use that when no log or index exists to be ignored.
+fn open_read_only(path: &Path, immutable: bool) -> Probed<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if !immutable {
+        return Connection::open_with_flags(path, flags).map_err(|e| refusal_for(&e));
+    }
+    let uri = immutable_uri(path)?;
+    Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)
+        .map_err(|e| refusal_for(&e))
+}
+
+/// `file:` URI for an absolute path, percent-encoding everything but unreserved characters.
+/// Network and device spellings are refused rather than guessed.
+fn immutable_uri(path: &Path) -> Probed<String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|_| ProbeRefusal::Unreadable)?
+            .join(path)
+    };
+    let text = absolute
+        .to_str()
+        .ok_or(ProbeRefusal::Unreadable)?
+        .replace('\\', "/");
+    if text.starts_with("//") {
+        return Err(ProbeRefusal::Unreadable);
+    }
+    let mut uri = String::from("file://");
+    if !text.starts_with('/') {
+        uri.push('/'); // Drive letter: `file:///C:/...`.
+    }
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                uri.push(char::from(byte));
+            }
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri.push_str("?immutable=1");
+    Ok(uri)
+}
+
+/// Read every inventory row of `family` from the file, or `None` when it is missing.
+fn read_store(
+    family: MigrationFamily,
+    path: &Path,
+    entries: &[&MigrationInventoryEntry],
+) -> Probed<Option<Vec<Verdict>>> {
+    let Some(before) = snapshot(path)? else {
+        return Ok(None);
+    };
+    let mode = read_journal_mode(path, before.len(Snapshot::MAIN).unwrap_or(0))?;
+    let wal = before.len(Snapshot::WAL);
+    let shm = before.len(Snapshot::SHM);
+    let journal = before.len(Snapshot::JOURNAL);
+    let log_has_data = wal.is_some_and(|n| n > 0);
+    let ambiguous = match mode {
+        // A leftover log with no shared-memory index cannot be read without recovery,
+        // and recovery writes. A journal beside a WAL header is not a state we know.
+        Journal::Wal => (log_has_data && shm.is_none()) || journal.is_some_and(|n| n > 0),
+        // A log or index beside a rollback header, or beside no header at all.
+        Journal::Rollback | Journal::Empty => log_has_data || shm.is_some(),
+    };
+    if ambiguous {
+        return Err(ProbeRefusal::AmbiguousWal);
+    }
+    // A WAL file with no log data and no index is quiescent: reading it as immutable
+    // creates nothing. Anything else goes through SQLite's own WAL reader, which creates
+    // nothing new because the sidecars already exist.
+    let immutable = mode == Journal::Wal && shm.is_none() && !log_has_data;
+    let conn = open_read_only(path, immutable)?;
+    let verdicts = read_verdicts(&conn, family, entries)?;
+    drop(conn);
+    if immutable && snapshot(path)?.as_ref() != Some(&before) {
+        // Without locks a writer could have raced the read; do not trust it.
+        return Err(ProbeRefusal::ChangedDuringProbe);
+    }
+    Ok(Some(verdicts))
+}
+
+/// Classify the store at `path` as absent, current, pending or refused, per inventory row.
+///
+/// Read-only: the file is opened without the create flag and without write access, a
+/// missing file stays missing, and the probe takes no write lock and runs no DDL. A
+/// competing writer's uncommitted work is not seen. It reports only family, feature,
+/// versions and the destructive bit, never the path or a stored value. A refusal for the
+/// whole file is repeated on each row; it never invents a version. Intended for disposable
+/// copies; no startup caller exists yet.
 #[allow(dead_code)] // No startup caller yet.
 pub fn probe(family: MigrationFamily, path: &Path) -> Vec<ProbeReport> {
-    let _ = path;
-    MIGRATION_INVENTORY
+    let entries: Vec<&MigrationInventoryEntry> = MIGRATION_INVENTORY
         .iter()
         .filter(|entry| entry.family == family)
-        .map(|entry| ProbeReport {
+        .collect();
+    let verdicts = match read_store(family, path, &entries) {
+        Ok(Some(verdicts)) if verdicts.len() == entries.len() => verdicts,
+        Ok(Some(_)) => {
+            vec![Verdict::refused(ProbeRefusal::UnknownLayout, None, None); entries.len()]
+        }
+        Ok(None) => entries
+            .iter()
+            .map(|e| Verdict::new(ProbeStatus::Absent, None, latest_u32(e)))
+            .collect(),
+        Err(reason) => entries
+            .iter()
+            .map(|e| Verdict::refused(reason, None, latest_u32(e)))
+            .collect(),
+    };
+    entries
+        .iter()
+        .zip(verdicts)
+        .map(|(entry, verdict)| ProbeReport {
             family,
             feature: entry.feature,
-            status: ProbeStatus::Refused(ProbeRefusal::Unreadable),
-            from: None,
-            to: None,
-            destructive: false,
+            status: verdict.status,
+            from: verdict.from,
+            to: verdict.to,
+            destructive: verdict.destructive,
         })
         .collect()
 }
@@ -2130,6 +2663,73 @@ mod probe_tests {
         all_refused(&reports, ProbeRefusal::AmbiguousWal);
         assert_eq!(listing(&crashed.0), before, "no sidecar may be created");
         drop(writer);
+    }
+
+    #[test]
+    fn awkward_directory_names_still_read_a_quiescent_wal_file_untouched() {
+        let dir = Scratch::new("odd #1 100%");
+        build_wal(&dir.db(), &versions(&[("activity", 1)]));
+        assert_eq!(names(&dir.0), ["store.sqlite"]);
+        let reports = assert_untouched(&dir.0, MigrationFamily::Core, &dir.db());
+        assert_eq!(report(&reports, "activity").status, ProbeStatus::Current);
+        assert_eq!(names(&dir.0), ["store.sqlite"]);
+    }
+
+    #[test]
+    fn logs_or_journals_that_do_not_match_the_header_are_ambiguous() {
+        let rollback = Scratch::new("rollback-with-log");
+        build(&rollback.db(), &versions(&[("activity", 1)]));
+        let mut log = rollback.db().into_os_string();
+        log.push("-wal");
+        std::fs::write(&log, b"log without a matching header").unwrap();
+        let before = listing(&rollback.0);
+        all_refused(
+            &probe(MigrationFamily::Core, &rollback.db()),
+            ProbeRefusal::AmbiguousWal,
+        );
+        assert_eq!(listing(&rollback.0), before);
+
+        let wal = Scratch::new("wal-with-journal");
+        build_wal(&wal.db(), &versions(&[("activity", 1)]));
+        let mut journal = wal.db().into_os_string();
+        journal.push("-journal");
+        std::fs::write(&journal, b"journal beside a WAL header").unwrap();
+        let before = listing(&wal.0);
+        all_refused(
+            &probe(MigrationFamily::Core, &wal.db()),
+            ProbeRefusal::AmbiguousWal,
+        );
+        assert_eq!(listing(&wal.0), before);
+
+        let empty = Scratch::new("empty-with-log");
+        std::fs::File::create(empty.db()).unwrap();
+        let mut log = empty.db().into_os_string();
+        log.push("-wal");
+        std::fs::write(&log, b"orphan log").unwrap();
+        all_refused(
+            &probe(MigrationFamily::ReactionRole, &empty.db()),
+            ProbeRefusal::AmbiguousWal,
+        );
+    }
+
+    #[test]
+    fn refusal_codes_are_stable_and_distinct() {
+        let reasons = [
+            ProbeRefusal::Unreadable,
+            ProbeRefusal::CorruptStore,
+            ProbeRefusal::UnversionedSchema,
+            ProbeRefusal::UnknownLayout,
+            ProbeRefusal::CorruptVersion,
+            ProbeRefusal::NewerVersion,
+            ProbeRefusal::AmbiguousWal,
+            ProbeRefusal::Busy,
+            ProbeRefusal::ChangedDuringProbe,
+        ];
+        let codes: std::collections::BTreeSet<_> = reasons.iter().map(|r| r.code()).collect();
+        assert_eq!(codes.len(), reasons.len());
+        assert!(codes
+            .iter()
+            .all(|c| c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')));
     }
 
     #[test]
