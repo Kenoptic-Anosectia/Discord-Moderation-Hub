@@ -63,7 +63,8 @@ limit and one past it, the precedence rules and the refusal codes. A seeded swee
 code. A sentinel case proves that no channel id and no text appears in any `Debug`,
 `Display` or error.
 
-The keys are not registered in `KNOWN_KEYS`; a wiring card does that. There is no
+The three `VC_SORT_*` keys are registered in `KNOWN_KEYS` and keep their names (the other
+voice-room keys were brought under the same `VC_` prefix; see `VOICE-ROOMS.md`). There is no
 Discord call, no storage, no runtime wiring and no startup migration: a later card reads
 the settings, calls `plan`, applies the moves in the order given and removes the
 `dead_code` allow. Discord enforcement, the real position rate limit and effect failure

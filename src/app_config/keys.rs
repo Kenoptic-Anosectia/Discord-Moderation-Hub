@@ -158,10 +158,17 @@ pub const KNOWN_KEYS: &[&str] = &[
     "TICKET_RET_TIER_DAYS",
     "VC_CATEGORY_ID",
     "VC_CREATE_COOLDOWN_SECS",
+    "VC_DEFAULT_NAME",
     "VC_EMPTY_GRACE_SECS",
     "VC_HUB_CHANNEL_IDS",
+    "VC_JOIN_REQUEST_COOLDOWN_SECS",
     "VC_MAX_ROOMS",
     "VC_MODE",
+    "VC_OVERRIDE_ROLE_IDS",
+    "VC_PER_USER_CAP",
+    "VC_RENAME_BUDGET",
+    "VC_RENAME_WINDOW_SECS",
+    "VC_SETUP_TIMEOUT_SECS",
     "VC_SORT_MAX_MOVES_PER_RUN",
     "VC_SORT_MODE",
     "VC_SORT_ORDER",
@@ -173,16 +180,6 @@ pub const KNOWN_KEYS: &[&str] = &[
     "VERIFY_MODE",
     "VERIFY_PENDING_TIMEOUT_HOURS",
     "VERIFY_YOUNG_ACCOUNT_DAYS",
-    "VOICE_ROOMS_MODE",
-    "VOICE_ROOM_CATEGORY_ID",
-    "VOICE_ROOM_CREATE_COOLDOWN_SECS",
-    "VOICE_ROOM_DEFAULT_NAME",
-    "VOICE_ROOM_EMPTY_GRACE_SECS",
-    "VOICE_ROOM_GLOBAL_CAP",
-    "VOICE_ROOM_HUB_CHANNEL_ID",
-    "VOICE_ROOM_PER_USER_CAP",
-    "VOICE_ROOM_RENAME_BUDGET",
-    "VOICE_ROOM_RENAME_WINDOW_SECS",
     "WELCOME_CHANNEL_ID",
     "WELCOME_CHANNEL_LINKS",
     "WELCOME_MODE",
@@ -206,6 +203,212 @@ mod tests {
         assert!(KNOWN_KEYS
             .iter()
             .all(|key| !is_secret_key(key) && *key != KEY_CONFIG_PATH));
+    }
+
+    const EXAMPLE: &str = include_str!("../../config.example.toml");
+    const DOC_ROOMS: &str = include_str!("../../docs/verification/VOICE-ROOMS.md");
+    const DOC_STATES: &str = include_str!("../../docs/verification/VOICE-ROOM-STATES.md");
+    const DOC_SORTING: &str = include_str!("../../docs/verification/VOICE-ROOM-SORTING.md");
+
+    /// Owner decision Q5: `VC_*` is the only voice-room key family. (retired name, replacement).
+    /// `VOICE_ROOM_GLOBAL_CAP` and `VC_MAX_ROOMS` are the same concept (the cap on rooms that
+    /// exist at once), so the two merge into `VC_MAX_ROOMS`.
+    const VOICE_KEY_MAP: &[(&str, &str)] = &[
+        ("VOICE_ROOMS_MODE", "VC_MODE"),
+        ("VOICE_ROOM_CATEGORY_ID", "VC_CATEGORY_ID"),
+        ("VOICE_ROOM_CREATE_COOLDOWN_SECS", "VC_CREATE_COOLDOWN_SECS"),
+        ("VOICE_ROOM_EMPTY_GRACE_SECS", "VC_EMPTY_GRACE_SECS"),
+        ("VOICE_ROOM_HUB_CHANNEL_ID", "VC_HUB_CHANNEL_IDS"),
+        ("VOICE_ROOM_PER_USER_CAP", "VC_PER_USER_CAP"),
+        ("VOICE_ROOM_GLOBAL_CAP", "VC_MAX_ROOMS"),
+        ("VOICE_ROOM_DEFAULT_NAME", "VC_DEFAULT_NAME"),
+        ("VOICE_ROOM_RENAME_BUDGET", "VC_RENAME_BUDGET"),
+        ("VOICE_ROOM_RENAME_WINDOW_SECS", "VC_RENAME_WINDOW_SECS"),
+        ("SETUP_TIMEOUT_SECS", "VC_SETUP_TIMEOUT_SECS"),
+        (
+            "JOIN_REQUEST_COOLDOWN_SECS",
+            "VC_JOIN_REQUEST_COOLDOWN_SECS",
+        ),
+        ("VOICE_OVERRIDE_ROLE_IDS", "VC_OVERRIDE_ROLE_IDS"),
+    ];
+
+    /// The voice-room keys that were already `VC_*` and are not renamed.
+    const VC_KEYS_ALREADY_PREFIXED: &[&str] =
+        &["VC_SORT_MAX_MOVES_PER_RUN", "VC_SORT_MODE", "VC_SORT_ORDER"];
+
+    /// Every `VC_*` key there must be, sorted.
+    const EXPECTED_VC_KEYS: &[&str] = &[
+        "VC_CATEGORY_ID",
+        "VC_CREATE_COOLDOWN_SECS",
+        "VC_DEFAULT_NAME",
+        "VC_EMPTY_GRACE_SECS",
+        "VC_HUB_CHANNEL_IDS",
+        "VC_JOIN_REQUEST_COOLDOWN_SECS",
+        "VC_MAX_ROOMS",
+        "VC_MODE",
+        "VC_OVERRIDE_ROLE_IDS",
+        "VC_PER_USER_CAP",
+        "VC_RENAME_BUDGET",
+        "VC_RENAME_WINDOW_SECS",
+        "VC_SETUP_TIMEOUT_SECS",
+        "VC_SORT_MAX_MOVES_PER_RUN",
+        "VC_SORT_MODE",
+        "VC_SORT_ORDER",
+    ];
+
+    /// The `KEY = ` assignments of the example, commented out or not.
+    fn example_assignment_keys() -> Vec<&'static str> {
+        EXAMPLE
+            .lines()
+            .filter_map(|line| {
+                line.trim_start()
+                    .trim_start_matches('#')
+                    .trim_start()
+                    .split_once('=')
+            })
+            .map(|(key, _)| key.trim())
+            .collect()
+    }
+
+    /// True when `doc` names `key` in backticks inside a table row (`| `KEY` | ...`).
+    fn doc_has_table_row(doc: &str, key: &str) -> bool {
+        let cell = format!("`{key}`");
+        doc.lines()
+            .any(|line| line.trim_start().starts_with('|') && line.contains(&cell))
+    }
+
+    #[test]
+    fn retired_voice_names_are_gone_from_registry_and_example() {
+        let example = example_assignment_keys();
+        for (old, _) in VOICE_KEY_MAP {
+            assert!(
+                KNOWN_KEYS.binary_search(old).is_err(),
+                "{old} is still registered"
+            );
+            assert!(!example.contains(old), "{old} is still in the example");
+        }
+        assert!(
+            KNOWN_KEYS.iter().all(|key| !key.starts_with("VOICE_")),
+            "a VOICE_* key is still registered"
+        );
+    }
+
+    #[test]
+    fn replacement_voice_names_are_registered_documented_and_inert() {
+        let example = example_assignment_keys();
+        for (old, new) in VOICE_KEY_MAP {
+            assert!(
+                KNOWN_KEYS.binary_search(new).is_ok(),
+                "{old} -> {new}: not registered"
+            );
+            assert!(
+                doc_has_table_row(DOC_ROOMS, new),
+                "{old} -> {new}: missing from the VOICE-ROOMS.md before/after table"
+            );
+            assert!(
+                doc_has_table_row(DOC_ROOMS, old),
+                "{old} -> {new}: the retired name is missing from the before/after table"
+            );
+            assert_eq!(
+                example.iter().filter(|key| *key == new).count(),
+                1,
+                "{old} -> {new}: needs exactly one example assignment"
+            );
+            // Inert: the example line is a comment, so copying the file changes nothing.
+            let line = EXAMPLE
+                .lines()
+                .find(|line| {
+                    line.trim_start_matches('#')
+                        .trim_start()
+                        .split_once('=')
+                        .is_some_and(|(key, _)| key.trim() == *new)
+                })
+                .expect("example line");
+            assert!(
+                line.starts_with("# "),
+                "{new}: example line is not commented"
+            );
+        }
+        for key in VC_KEYS_ALREADY_PREFIXED {
+            assert!(
+                KNOWN_KEYS.binary_search(key).is_ok(),
+                "{key}: not registered"
+            );
+            assert!(
+                doc_has_table_row(DOC_SORTING, key),
+                "{key}: missing from VOICE-ROOM-SORTING.md"
+            );
+            assert_eq!(example.iter().filter(|k| *k == key).count(), 1, "{key}");
+        }
+        for key in [
+            "VC_SETUP_TIMEOUT_SECS",
+            "VC_JOIN_REQUEST_COOLDOWN_SECS",
+            "VC_OVERRIDE_ROLE_IDS",
+        ] {
+            assert!(
+                doc_has_table_row(DOC_STATES, key),
+                "{key}: missing from VOICE-ROOM-STATES.md"
+            );
+        }
+    }
+
+    #[test]
+    fn vc_is_the_only_voice_key_family() {
+        let registered: Vec<&str> = KNOWN_KEYS
+            .iter()
+            .copied()
+            .filter(|key| key.starts_with("VC_"))
+            .collect();
+        assert_eq!(registered, EXPECTED_VC_KEYS);
+        // Every replacement is a different key (the global cap merges into the existing
+        // `VC_MAX_ROOMS`, not into another retired name), so the table has no duplicate target.
+        let mut targets: Vec<&str> = VOICE_KEY_MAP.iter().map(|(_, new)| *new).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        assert_eq!(targets.len(), VOICE_KEY_MAP.len(), "duplicate target");
+        for new in targets.iter().chain(VC_KEYS_ALREADY_PREFIXED) {
+            assert!(
+                EXPECTED_VC_KEYS.contains(new),
+                "{new} is not an expected VC_ key"
+            );
+        }
+        assert_eq!(
+            targets.len() + VC_KEYS_ALREADY_PREFIXED.len(),
+            EXPECTED_VC_KEYS.len()
+        );
+        assert!(VOICE_KEY_MAP.iter().all(|(old, new)| old != new));
+    }
+
+    #[test]
+    fn every_voice_room_module_key_is_registered() {
+        use crate::voice_rooms::{config, policy, sorting};
+        for key in [
+            config::KEY_MODE,
+            config::KEY_HUB_CHANNEL_IDS,
+            config::KEY_CATEGORY_ID,
+            config::KEY_CREATE_COOLDOWN_SECS,
+            config::KEY_MAX_ROOMS,
+            config::KEY_EMPTY_GRACE_SECS,
+            policy::KEY_MODE,
+            policy::KEY_HUB_CHANNEL_IDS,
+            policy::KEY_CATEGORY_ID,
+            policy::KEY_PER_USER_CAP,
+            policy::KEY_MAX_ROOMS,
+            policy::KEY_CREATE_COOLDOWN_SECS,
+            policy::KEY_EMPTY_GRACE_SECS,
+            policy::KEY_DEFAULT_NAME,
+            policy::KEY_RENAME_BUDGET,
+            policy::KEY_RENAME_WINDOW_SECS,
+            sorting::KEY_MODE,
+            sorting::KEY_ORDER,
+            sorting::KEY_MAX_MOVES_PER_RUN,
+        ] {
+            assert!(
+                KNOWN_KEYS.binary_search(&key).is_ok(),
+                "{key}: not registered"
+            );
+            assert!(EXPECTED_VC_KEYS.contains(&key), "{key}: not a VC_ key");
+        }
     }
 
     #[test]
