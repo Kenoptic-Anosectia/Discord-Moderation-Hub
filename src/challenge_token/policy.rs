@@ -33,7 +33,7 @@ pub const PAYLOAD_LEN: usize = 42;
 /// HMAC-SHA256 tag length in bytes.
 pub const MAC_LEN: usize = 32;
 /// Domain separation prefix hashed immediately before the binary payload.
-pub const DOMAIN_SEPARATOR: &[u8] = b"skynet-challenge-v1\0";
+pub const DOMAIN_SEPARATOR: &[u8] = b"dmh-challenge-v1\0";
 
 /// Stable reason a challenge key was refused.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -629,8 +629,8 @@ pub fn verify_and_consume(
 mod tests {
     use super::*;
 
-    const GOLDEN_VERIFY_TOKEN: &str = "v1.0101b69b4ba630f34e01101112131415161718191a1b1c1d1e1f000000006553f100000000006553f22c.ab8c16dddf53c599e3bfa71bada492d11e9c277bb8c8d4984fa21e3a9859f27e";
-    const GOLDEN_APPEAL_TOKEN: &str = "v1.0101b69b4ba630f34e02101112131415161718191a1b1c1d1e1f000000006553f100000000006553f22c.2f9495f5d62b25a6bec79d2a0397df6885926ff50df2d3af995dbc97085c28bf";
+    const GOLDEN_VERIFY_TOKEN: &str = "v1.0101b69b4ba630f34e01101112131415161718191a1b1c1d1e1f000000006553f100000000006553f22c.fd89c564ab756e340c3568c77c7eb0cf909346e077df6df450ae836d17b0321c";
+    const GOLDEN_APPEAL_TOKEN: &str = "v1.0101b69b4ba630f34e02101112131415161718191a1b1c1d1e1f000000006553f100000000006553f22c.f60ffd30d2cd360b92b797b4e63833a34246149a4f3055731ac7dd196f5acabc";
 
     fn golden_key_bytes() -> [u8; 32] {
         let mut k = [0u8; 32];
@@ -727,6 +727,11 @@ mod tests {
 
         assert_eq!(format!("{k32:?}"), "ChallengeKey(redacted)");
         assert_eq!(format!("{k128:?}"), "ChallengeKey(redacted)");
+    }
+
+    #[test]
+    fn challenge_label_ends_with_nul() {
+        assert_eq!(DOMAIN_SEPARATOR.last(), Some(&0));
     }
 
     #[test]

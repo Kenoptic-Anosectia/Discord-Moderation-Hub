@@ -26,7 +26,7 @@ impl ArchiveId {
 /// id = "arc-" + first 32 hex chars of the versioned, NUL-separated digest.
 pub fn archive_id(guild: u64, ticket: i64, seq: i64, manifest_sha256: &str) -> ArchiveId {
     let digest = sha256_hex(
-        format!("skynet-archive-id-v1\0{guild}\0{ticket}\0{seq}\0{manifest_sha256}").as_bytes(),
+        format!("dmh-archive-id-v1\0{guild}\0{ticket}\0{seq}\0{manifest_sha256}").as_bytes(),
     );
     ArchiveId(format!("arc-{}", &digest[..32]))
 }
@@ -352,10 +352,10 @@ mod tests {
 
     #[test]
     fn id_fixed_vector() {
-        // sha256 of "skynet-archive-id-v1\0100\07\02\0abc123", computed independently with sha256sum.
+        // Python hashlib SHA-256 of the label, 100, 7, 2 and abc123 joined by NULs.
         assert_eq!(
             archive_id(100, 7, 2, "abc123").as_str(),
-            "arc-f2904db292557ed5ae741f8bf775a5c3"
+            "arc-d0a54728be9ee799dc5aecc936c59539"
         );
     }
 

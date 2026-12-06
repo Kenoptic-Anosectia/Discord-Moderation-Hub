@@ -13,7 +13,7 @@ The check is repeated on every call.
 
 ## Archive id
 `arc-` + first 32 lowercase hex chars of
-`sha256("skynet-archive-id-v1\0{guild}\0{ticket}\0{seq}\0{manifest_sha256}")`.
+`sha256("dmh-archive-id-v1\0{guild}\0{ticket}\0{seq}\0{manifest_sha256}")`. The label carries the project prefix `dmh-`.
 `ArchiveId::parse` is strict (exact prefix, exactly 32 `[0-9a-f]`). The id is opaque: it
 carries no path and callers never supply filesystem paths. It is NOT a secret or a
 capability — knowing an id grants nothing; authorization is rechecked each call. Lookup

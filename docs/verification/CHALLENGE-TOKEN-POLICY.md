@@ -20,7 +20,7 @@ text wrote 49 by arithmetic slip, with no padding field):
 | 34..42 | 8   | expires_at | Unix seconds (`i64` BE, 30–900 s after issue) |
 
 MAC: HMAC-SHA256 (`ring::hmac`, constant-time `ring::hmac::verify`) over
-`b"skynet-challenge-v1\0" || payload`. Key length: `32..=128` bytes (`too_short` /
+`b"dmh-challenge-v1\0" || payload` (the label carries the project prefix `dmh-`). Key length: `32..=128` bytes (`too_short` /
 `too_long`). Primitive pinned by RFC 4231 cases 1 and 2; wire golden tokens were
 computed with an independent Python `hmac` script in the scratch folder (not in
 this repo).
