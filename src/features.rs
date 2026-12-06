@@ -51,6 +51,7 @@ use crate::welcome::runtime::{
     WelcomeRuntime,
 };
 use poise::serenity_prelude as serenity;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -603,6 +604,26 @@ pub struct BumpPlan {
     pub staff_role: Option<u64>,
 }
 
+/// The statdocks feature, as planned from the settings (W8-SD-B).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // the startup card wires this seam; W8-SD-B composes it only
+pub struct StatdockPlan {
+    /// The parsed `STATDOCK_*` keys.
+    pub settings: crate::statdocks::policy::StatdockSettings,
+    /// `GUILD_ID`: the one guild the statdocks read.
+    pub home_guild: u64,
+}
+
+/// The outcome of planning the statdocks feature (W8-SD-B).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // the startup card wires this seam; W8-SD-B composes it only
+pub struct StatdockOutcome {
+    /// The plan, present only for a valid shadow with a usable home guild.
+    pub plan: Option<StatdockPlan>,
+    /// Start-up lines: states and stable codes. Never an id, a value or a name.
+    pub lines: Vec<String>,
+}
+
 /// The welcome feature, as planned from the settings (W3a, `docs/verification/WIRING-C1.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WelcomePlan {
@@ -892,6 +913,25 @@ fn plan_log_outbox(
         staff_channel: plan.staff_alert_channel,
         exclusion: LogExclusion::from_config_with_flash(config, &plan.log_excluded_channels()),
     });
+}
+
+/// Plans the statdocks feature (W8-SD-B).
+///
+/// RED stub: the behaviour is not implemented yet, so the outcome is always
+/// empty. The GREEN commit fills this in.
+#[allow(dead_code)] // the startup card wires this seam; W8-SD-B composes it only
+pub fn plan_statdocks(
+    lookup: &dyn Fn(&str) -> Option<String>,
+    config: &Config,
+) -> StatdockOutcome {
+    let _ = (lookup, config);
+    StatdockOutcome::default()
+}
+
+/// True when the statdocks feature needs the core database.
+#[allow(dead_code)] // the startup card wires this seam; W8-SD-B composes it only
+pub fn statdocks_needs_core_db(_plan: &StatdockPlan) -> bool {
+    false
 }
 
 fn plan_bump(
@@ -1401,6 +1441,67 @@ pub fn build_features<X: Sync + 'static, D: Sync + 'static>(
     built
 }
 
+// ---------------------------------------------------------------------------
+// The statdocks shadow composition (W8-SD-B)
+// ---------------------------------------------------------------------------
+
+/// The composed statdocks shadow: the one scheduler the plan asked for.
+#[allow(dead_code)] // the startup card wires this seam; W8-SD-B composes it only
+pub struct StatdockComposition {
+    handle: crate::statdocks::runtime::ShadowSchedulerHandle,
+    schedulers: usize,
+}
+
+impl StatdockComposition {
+    /// How many schedulers this composition holds.
+    #[allow(dead_code)] // the startup card wires this seam; W8-SD-B composes it only
+    pub fn schedulers(&self) -> usize {
+        self.schedulers
+    }
+
+    /// The handle of the shadow task.
+    #[allow(dead_code)] // the startup card wires this seam; W8-SD-B composes it only
+    pub fn handle(&self) -> &crate::statdocks::runtime::ShadowSchedulerHandle {
+        &self.handle
+    }
+
+    /// Stops the shadow task and waits for it to exit.
+    #[allow(dead_code)] // the startup card wires this seam; W8-SD-B composes it only
+    pub async fn stop(self) {
+        self.handle.shutdown();
+        self.handle.join().await;
+    }
+}
+
+impl fmt::Debug for StatdockComposition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StatdockComposition")
+            .field("schedulers", &self.schedulers)
+            .field("finished", &self.handle.is_finished())
+            .finish()
+    }
+}
+
+/// Composes the statdocks shadow scheduler from the gated plan.
+///
+/// RED stub: the composition is not implemented yet, so it never builds a
+/// scheduler. The GREEN commit fills this in.
+#[allow(dead_code)] // the startup card wires this seam; W8-SD-B composes it only
+pub fn compose_statdocks<C, S, K>(
+    plan: &StatdockPlan,
+    source: Arc<S>,
+    sink: Arc<K>,
+    clock: Arc<C>,
+) -> Option<StatdockComposition>
+where
+    C: crate::jobs::runner::Clock,
+    S: crate::statdocks::runtime::SnapshotSource,
+    K: crate::statdocks::runtime::ShadowSink,
+{
+    let _ = (plan, source, sink, clock);
+    None
+}
+
 /// What [`start_gated`] needs.
 pub struct GatedStart<'a> {
     pub plan: &'a FeaturePlan,
@@ -1897,6 +1998,13 @@ mod welcome_wiring_tests;
 
 #[cfg(test)]
 mod w3b_tests;
+
+// ---------------------------------------------------------------------------
+// W8-SD-B: the statdocks shadow scheduler, composed from the gated plan.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod w8_statdocks_tests;
 
 #[cfg(test)]
 mod w3c_tests {
