@@ -605,6 +605,9 @@ pub struct BumpPlan {
 }
 
 /// The statdocks feature, as planned from the settings (W8-SD-B).
+///
+/// The plan exists only for a valid `shadow` mode with a usable home guild.
+/// `live` is refused and `off` is silent, so the plan is never a live plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(dead_code)] // the startup card wires this seam; W8-SD-B composes it only
 pub struct StatdockPlan {
@@ -615,6 +618,9 @@ pub struct StatdockPlan {
 }
 
 /// The outcome of planning the statdocks feature (W8-SD-B).
+///
+/// The plan and the lines travel together, so a caller cannot compose a
+/// scheduler without also being able to print why one was not composed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[allow(dead_code)] // the startup card wires this seam; W8-SD-B composes it only
 pub struct StatdockOutcome {
@@ -917,15 +923,103 @@ fn plan_log_outbox(
 
 /// Plans the statdocks feature (W8-SD-B).
 ///
-/// RED stub: the behaviour is not implemented yet, so the outcome is always
-/// empty. The GREEN commit fills this in.
+/// The rules are the composition rules of the card:
+/// * the mode key absent, blank, `off` or a word that is not a mode -> the
+///   feature is absent and silent;
+/// * `live` -> refused with a stable code, because this card builds the shadow
+///   only and the live path is a separate, separately gated card;
+/// * a refused setting -> absent with one line naming the key and a stable code,
+///   never the value;
+/// * no usable home guild -> absent with the `home_guild_missing` code.
+///
+/// Pure: it reads the settings through `lookup` and the guild through `config`,
+/// and it touches no file, no clock and no Discord.
 #[allow(dead_code)] // the startup card wires this seam; W8-SD-B composes it only
-pub fn plan_statdocks(
-    lookup: &dyn Fn(&str) -> Option<String>,
-    config: &Config,
-) -> StatdockOutcome {
-    let _ = (lookup, config);
-    StatdockOutcome::default()
+pub fn plan_statdocks(lookup: &dyn Fn(&str) -> Option<String>, config: &Config) -> StatdockOutcome {
+    use crate::statdocks::policy as statdock_policy;
+    let mut outcome = StatdockOutcome::default();
+    let raw = lookup(statdock_policy::KEY_MODE);
+    let word = raw.as_deref().map(str::trim).unwrap_or("");
+    if word.is_empty() {
+        // Absent: the feature was not asked for, so it says nothing at all.
+        return outcome;
+    }
+    match crate::settings::parse_mode(statdock_policy::KEY_MODE, Some(word)) {
+        // The shared parser returns Off for both a typo and an explicit off, so
+        // the raw word decides which one it is.
+        Ok(crate::settings::Mode::Off) if !word.eq_ignore_ascii_case("off") => {
+            // The mode key is named, the word is not.
+            outcome.lines.push(stays_off(
+                "statdocks",
+                &format!("{}: invalid_setting", statdock_policy::KEY_MODE),
+            ));
+            return outcome;
+        }
+        Ok(crate::settings::Mode::Off) => {
+            // Explicitly off: silent, like every other feature.
+            return outcome;
+        }
+        Ok(crate::settings::Mode::Live) => {
+            // The live path is a separate card with its own port and its own gate.
+            // Refusing it here keeps this card shadow-only. The code names the
+            // refusal, not the mode word, so the value never reaches the line.
+            outcome.lines.push(stays_off(
+                "statdocks",
+                "setting refused (STATDOCK_MODE: mode_not_supported)",
+            ));
+            return outcome;
+        }
+        Ok(crate::settings::Mode::Shadow) => {}
+        Err(_) => {
+            // An unreadable mode word is off. The mode key is named, the word is not.
+            outcome.lines.push(stays_off(
+                "statdocks",
+                &format!("{}: invalid_setting", statdock_policy::KEY_MODE),
+            ));
+            return outcome;
+        }
+    }
+    let home = match guild_filter(config.guild_id, &config.invalid_core_keys) {
+        GuildFilter::Only(guild) => Some(guild),
+        GuildFilter::Any | GuildFilter::Closed => None,
+    };
+    let Some(home_guild) = home.filter(|id| *id != 0) else {
+        outcome.lines.push(stays_off(
+            "statdocks",
+            "home guild missing (home_guild_missing)",
+        ));
+        return outcome;
+    };
+    match statdock_policy::StatdockSettings::from_lookup(|key| lookup(key)) {
+        Err(error) => {
+            outcome.lines.push(stays_off(
+                "statdocks",
+                &format!("setting refused ({}: {})", error.key(), error.kind().code()),
+            ));
+        }
+        Ok(settings) => {
+            // A shadow with no dock has nothing to count: it would tick forever
+            // and simulate nothing. It is refused like an empty channel list is
+            // refused elsewhere, so a started shadow always has work to do.
+            if settings.docks.is_empty() {
+                outcome.lines.push(stays_off(
+                    "statdocks",
+                    &format!("no dock set ({}: no_docks)", statdock_policy::KEY_DOCKS),
+                ));
+                return outcome;
+            }
+            outcome.lines.push(format!(
+                "Feature statdocks planned: mode={}; docks={}.",
+                mode_word(settings.mode),
+                settings.docks.len()
+            ));
+            outcome.plan = Some(StatdockPlan {
+                settings,
+                home_guild,
+            });
+        }
+    }
+    outcome
 }
 
 /// True when the statdocks feature needs the core database.
@@ -1446,6 +1540,11 @@ pub fn build_features<X: Sync + 'static, D: Sync + 'static>(
 // ---------------------------------------------------------------------------
 
 /// The composed statdocks shadow: the one scheduler the plan asked for.
+///
+/// The composition owns no rename port. It holds the shadow task and the handle
+/// that stops it; the only thing it can do is read the cache through the
+/// injected [`SnapshotSource`] and hand redacted counts to the injected
+/// [`ShadowSink`].
 #[allow(dead_code)] // the startup card wires this seam; W8-SD-B composes it only
 pub struct StatdockComposition {
     handle: crate::statdocks::runtime::ShadowSchedulerHandle,
@@ -1484,8 +1583,13 @@ impl fmt::Debug for StatdockComposition {
 
 /// Composes the statdocks shadow scheduler from the gated plan.
 ///
-/// RED stub: the composition is not implemented yet, so it never builds a
-/// scheduler. The GREEN commit fills this in.
+/// `None` when the plan does not hold a statdocks feature: an absent, off,
+/// refused or `live` statdocks composes nothing, starts no task and reads no
+/// cache. Otherwise exactly one scheduler is built and started.
+///
+/// The composition is deliberately free of any write capability: the cache is
+/// read through the injected [`SnapshotSource`], the counts leave through the
+/// injected [`ShadowSink`], and there is no rename port to hand to anybody.
 #[allow(dead_code)] // the startup card wires this seam; W8-SD-B composes it only
 pub fn compose_statdocks<C, S, K>(
     plan: &StatdockPlan,
@@ -1498,8 +1602,23 @@ where
     S: crate::statdocks::runtime::SnapshotSource,
     K: crate::statdocks::runtime::ShadowSink,
 {
-    let _ = (plan, source, sink, clock);
-    None
+    // Only a shadow runs here. A plan that somehow holds another mode composes
+    // nothing rather than a task that would do nothing.
+    if plan.settings.mode != crate::settings::Mode::Shadow {
+        return None;
+    }
+    let scheduler = crate::statdocks::runtime::ShadowScheduler::new(
+        clock,
+        source,
+        sink,
+        plan.home_guild,
+        plan.settings.clone(),
+    );
+    let handle = scheduler.spawn();
+    Some(StatdockComposition {
+        handle,
+        schedulers: 1,
+    })
 }
 
 /// What [`start_gated`] needs.

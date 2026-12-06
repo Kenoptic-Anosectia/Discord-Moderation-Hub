@@ -288,15 +288,29 @@ fn live_is_refused_and_leaves_no_plan() {
     );
     // The refusal is a stable code, not prose about the mode.
     assert!(
-        lines.contains("live_not_supported"),
+        lines.contains("mode_not_supported"),
         "expected a stable refusal code: {lines}"
     );
 }
 
 #[test]
+fn a_shadow_without_a_dock_is_refused_with_a_stable_code() {
+    // A shadow with no dock has nothing to count: it would tick forever and
+    // simulate nothing, so it is refused like an empty channel list is.
+    let outcome = outcome_for(&[(KEY_MODE, "shadow")]);
+    assert!(outcome.plan.is_none());
+    let lines = outcome.lines.join("\n");
+    assert!(lines.contains(KEY_DOCKS), "{lines}");
+    assert!(lines.contains("no_docks"), "{lines}");
+}
+
+#[test]
 fn a_valid_home_shadow_is_planned_with_its_home_guild_and_docks() {
     let outcome = outcome_for(&shadow_pairs());
-    let plan = outcome.plan.as_ref().expect("a valid shadow must be planned");
+    let plan = outcome
+        .plan
+        .as_ref()
+        .expect("a valid shadow must be planned");
     assert_eq!(plan.home_guild, HOME);
     assert_eq!(plan.settings.mode, crate::settings::Mode::Shadow);
     assert_eq!(plan.settings.docks.len(), 3);
@@ -347,10 +361,13 @@ fn the_plan_never_reads_a_file_and_never_touches_discord() {
 // The composition.
 // ---------------------------------------------------------------------------
 
-#[test]
-fn one_valid_shadow_composes_exactly_one_scheduler() {
+#[tokio::test]
+async fn one_valid_shadow_composes_exactly_one_scheduler() {
     let outcome = outcome_for(&shadow_pairs());
-    let plan = outcome.plan.as_ref().expect("a valid shadow must be planned");
+    let plan = outcome
+        .plan
+        .as_ref()
+        .expect("a valid shadow must be planned");
     let source = TestSource::new(two_guilds());
     let sink = TestSink::new();
     let clock = FakeClock::new(NOW);
@@ -382,9 +399,10 @@ fn nothing_is_composed_when_the_feature_is_not_planned() {
         let sink = TestSink::new();
         let clock = FakeClock::new(NOW);
         // There is no plan to compose from, so there is nothing to compose.
-        let composed = outcome.plan.as_ref().and_then(|plan| {
-            compose_statdocks(plan, source.clone(), sink.clone(), clock.clone())
-        });
+        let composed = outcome
+            .plan
+            .as_ref()
+            .and_then(|plan| compose_statdocks(plan, source.clone(), sink.clone(), clock.clone()));
         assert!(
             composed.is_none(),
             "these pairs must compose nothing: {pairs:?}"
@@ -398,7 +416,10 @@ fn nothing_is_composed_when_the_feature_is_not_planned() {
 #[tokio::test]
 async fn the_composed_scheduler_ticks_the_home_guild_only() {
     let outcome = outcome_for(&shadow_pairs());
-    let plan = outcome.plan.as_ref().expect("a valid shadow must be planned");
+    let plan = outcome
+        .plan
+        .as_ref()
+        .expect("a valid shadow must be planned");
     let source = TestSource::new(two_guilds());
     let sink = TestSink::new();
     let clock = FakeClock::new(NOW);
@@ -432,7 +453,10 @@ async fn the_composed_scheduler_never_renames_a_channel() {
     // no port that could write to Discord, and the sink only ever receives
     // redacted counts.
     let outcome = outcome_for(&shadow_pairs());
-    let plan = outcome.plan.as_ref().expect("a valid shadow must be planned");
+    let plan = outcome
+        .plan
+        .as_ref()
+        .expect("a valid shadow must be planned");
     let source = TestSource::new(two_guilds());
     let sink = TestSink::new();
     let clock = FakeClock::new(NOW);
@@ -469,7 +493,10 @@ async fn the_composed_scheduler_never_renames_a_channel() {
 #[tokio::test]
 async fn the_composed_scheduler_stops_and_leaves_no_task_behind() {
     let outcome = outcome_for(&shadow_pairs());
-    let plan = outcome.plan.as_ref().expect("a valid shadow must be planned");
+    let plan = outcome
+        .plan
+        .as_ref()
+        .expect("a valid shadow must be planned");
     let source = TestSource::new(two_guilds());
     let sink = TestSink::new();
     let clock = FakeClock::new(NOW);
@@ -527,17 +554,23 @@ fn the_composition_adds_no_command_and_no_core_database_file() {
     );
 }
 
-#[test]
-fn the_gated_start_keeps_a_valid_shadow_and_drops_a_refused_one() {
+#[tokio::test]
+async fn the_gated_start_keeps_a_valid_shadow_and_drops_a_refused_one() {
     // The gated plan is what the composition reads. A shadow that survives the
     // gate composes; one that the gate removed composes nothing.
     let outcome = outcome_for(&shadow_pairs());
-    let plan = outcome.plan.as_ref().expect("a valid shadow survives the gate");
+    let plan = outcome
+        .plan
+        .as_ref()
+        .expect("a valid shadow survives the gate");
     let source = TestSource::new(two_guilds());
     let sink = TestSink::new();
     let clock = FakeClock::new(NOW);
     let composed = compose_statdocks(plan, source, sink, clock);
-    assert!(composed.is_some(), "a valid shadow survives the gated start");
+    assert!(
+        composed.is_some(),
+        "a valid shadow survives the gated start"
+    );
 }
 
 #[test]
@@ -556,7 +589,10 @@ async fn a_composed_shadow_does_not_tick_a_second_guild() {
     // The scheduler reads the whole cache but counts only the home guild. A
     // snapshot whose home guild is missing yields no count at all.
     let outcome = outcome_for(&shadow_pairs());
-    let plan = outcome.plan.as_ref().expect("a valid shadow must be planned");
+    let plan = outcome
+        .plan
+        .as_ref()
+        .expect("a valid shadow must be planned");
     let source = TestSource::new(CacheSnapshot::from_guilds(vec![other_guild()]));
     let sink = TestSink::new();
     let clock = FakeClock::new(NOW);
