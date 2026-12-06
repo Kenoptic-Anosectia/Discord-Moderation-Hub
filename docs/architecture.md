@@ -1,8 +1,5 @@
 # Architecture map of DISCORD // MODERATION_HUB
 
-This project was previously called SKYNET // NETWORK_CORE, so older references in the history
-still make sense.
-
 This page maps the Rust code in `src/` at commit `2b33e469570156b9f2254e4a1357705d8c4aed4d`
 (the inspected base), for a reader who knows some Rust and wants to learn how the bot is put
 together. Most sections give the plain-English story first, then a Mermaid diagram. References
