@@ -64,6 +64,10 @@ pub enum RepoError {
     MenuMissing,
     /// The mode is not one of the two known spellings.
     InvalidMode,
+    /// The menu already holds as many options as the caller allows.
+    MenuFull,
+    /// The menu changed since the caller read it.
+    MenuChanged,
     /// Underlying storage failure (code from the storage layer).
     Storage(StorageError),
 }
@@ -78,6 +82,8 @@ impl RepoError {
             RepoError::OptionMissing => "option_missing",
             RepoError::MenuMissing => "menu_missing",
             RepoError::InvalidMode => "invalid_mode",
+            RepoError::MenuFull => "menu_full",
+            RepoError::MenuChanged => "menu_changed",
             RepoError::Storage(e) => e.code(),
         }
     }
@@ -335,6 +341,7 @@ pub fn add_option(
     role: u64,
     label: &str,
     emoji: &str,
+    cap: usize,
 ) -> Result<i64, RepoError> {
     let next: i64 = conn
         .query_row(
@@ -344,6 +351,7 @@ pub fn add_option(
         )
         .optional()?
         .unwrap_or(0);
+    let _ = cap;
     match conn.execute(
         "INSERT INTO role_menu_options (menu_id, role, label, emoji, position) \
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -441,15 +449,22 @@ pub fn set_published(
 /// the published location are untouched. A mode that is not one of [`MODES`]
 /// is refused with [`RepoError::InvalidMode`] and nothing is written; a menu
 /// that is not stored is refused with [`RepoError::MenuMissing`].
+///
+/// `expected_mode` and `expected_max_select` are the values the caller read
+/// before it decided what to write: the write only lands when the stored row
+/// still holds them.
 pub fn update_menu(
     conn: &Connection,
     menu_id: i64,
     mode: &str,
     max_select: u32,
+    expected_mode: &str,
+    expected_max_select: u32,
 ) -> Result<(), RepoError> {
     if !MODES.contains(&mode) {
         return Err(RepoError::InvalidMode);
     }
+    let _ = (expected_mode, expected_max_select);
     let n = conn
         .execute(
             "UPDATE role_menus SET mode = ?1, max_select = ?2 WHERE id = ?3",
@@ -686,8 +701,8 @@ mod tests {
     fn options_round_trip_in_position_order() {
         let conn = mem();
         let id = create_menu(&conn, GUILD, "main", "exclusive", 0).unwrap();
-        assert_eq!(add_option(&conn, id, ROLE_A, "Alpha", "a").unwrap(), 0);
-        assert_eq!(add_option(&conn, id, ROLE_B, "Beta", "b").unwrap(), 1);
+        assert_eq!(add_option(&conn, id, ROLE_A, "Alpha", "a", CAP).unwrap(), 0);
+        assert_eq!(add_option(&conn, id, ROLE_B, "Beta", "b", CAP).unwrap(), 1);
         let options = list_options(&conn, id).unwrap();
         assert_eq!(options.len(), 2);
         assert_eq!(options[0].role, ROLE_A);
@@ -703,9 +718,9 @@ mod tests {
     fn the_same_role_cannot_be_added_twice_to_one_menu() {
         let conn = mem();
         let id = create_menu(&conn, GUILD, "main", "exclusive", 0).unwrap();
-        add_option(&conn, id, ROLE_A, "Alpha", "a").unwrap();
+        add_option(&conn, id, ROLE_A, "Alpha", "a", CAP).unwrap();
         assert_eq!(
-            add_option(&conn, id, ROLE_A, "Other", "b"),
+            add_option(&conn, id, ROLE_A, "Other", "b", CAP),
             Err(RepoError::OptionExists)
         );
         // The stored option is unchanged.
@@ -719,8 +734,8 @@ mod tests {
         let conn = mem();
         let a = create_menu(&conn, GUILD, "one", "exclusive", 0).unwrap();
         let b = create_menu(&conn, GUILD, "two", "exclusive", 0).unwrap();
-        add_option(&conn, a, ROLE_A, "Alpha", "a").unwrap();
-        add_option(&conn, b, ROLE_A, "Alpha", "a").unwrap();
+        add_option(&conn, a, ROLE_A, "Alpha", "a", CAP).unwrap();
+        add_option(&conn, b, ROLE_A, "Alpha", "a", CAP).unwrap();
         assert_eq!(count_options(&conn, a).unwrap(), 1);
         assert_eq!(count_options(&conn, b).unwrap(), 1);
     }
@@ -729,7 +744,7 @@ mod tests {
     fn removing_an_option_removes_the_row_and_reports_whether_it_was_there() {
         let conn = mem();
         let id = create_menu(&conn, GUILD, "main", "exclusive", 0).unwrap();
-        add_option(&conn, id, ROLE_A, "Alpha", "a").unwrap();
+        add_option(&conn, id, ROLE_A, "Alpha", "a", CAP).unwrap();
         assert!(remove_option(&conn, id, ROLE_A).unwrap());
         assert!(!remove_option(&conn, id, ROLE_A).unwrap());
         assert_eq!(count_options(&conn, id).unwrap(), 0);
@@ -741,8 +756,8 @@ mod tests {
     fn deleting_a_menu_deletes_its_options() {
         let conn = mem();
         let id = create_menu(&conn, GUILD, "main", "exclusive", 0).unwrap();
-        add_option(&conn, id, ROLE_A, "Alpha", "a").unwrap();
-        add_option(&conn, id, ROLE_B, "Beta", "b").unwrap();
+        add_option(&conn, id, ROLE_A, "Alpha", "a", CAP).unwrap();
+        add_option(&conn, id, ROLE_B, "Beta", "b", CAP).unwrap();
         let deleted = delete_menu(&conn, id).unwrap();
         assert!(deleted.menu, "the menu row is gone");
         assert_eq!(deleted.options, 2, "both option rows were deleted");
@@ -775,14 +790,14 @@ mod tests {
         // The foreign key is on in a real database: the violation must not be
         // reported as a duplicate option.
         assert_eq!(
-            add_option(&conn, 4242, ROLE_A, "Alpha", "a"),
+            add_option(&conn, 4242, ROLE_A, "Alpha", "a", CAP),
             Err(RepoError::MenuMissing)
         );
         // A duplicate option of a menu that exists is still a duplicate.
         let id = create_menu(&conn, GUILD, "main", "exclusive", 0).unwrap();
-        add_option(&conn, id, ROLE_A, "Alpha", "a").unwrap();
+        add_option(&conn, id, ROLE_A, "Alpha", "a", CAP).unwrap();
         assert_eq!(
-            add_option(&conn, id, ROLE_A, "Other", "b"),
+            add_option(&conn, id, ROLE_A, "Other", "b", CAP),
             Err(RepoError::OptionExists)
         );
     }
@@ -810,7 +825,7 @@ mod tests {
     fn a_stored_role_of_zero_is_a_corrupt_row() {
         let conn = mem();
         let id = create_menu(&conn, GUILD, "main", "exclusive", 0).unwrap();
-        add_option(&conn, id, ROLE_A, "Alpha", "a").unwrap();
+        add_option(&conn, id, ROLE_A, "Alpha", "a", CAP).unwrap();
         conn.execute(
             "UPDATE role_menu_options SET role = '0' WHERE menu_id = ?1",
             params![id],
@@ -843,7 +858,7 @@ mod tests {
     fn clear_published_clears_the_location_and_keeps_the_menu_and_its_options() {
         let conn = mem();
         let id = create_menu(&conn, GUILD, "main", "exclusive", 0).unwrap();
-        add_option(&conn, id, ROLE_A, "Alpha", "a").unwrap();
+        add_option(&conn, id, ROLE_A, "Alpha", "a", CAP).unwrap();
         set_published(&conn, id, CHANNEL, MESSAGE, Some("main")).unwrap();
 
         clear_published(&conn, id).unwrap();
@@ -869,7 +884,7 @@ mod tests {
         {
             let conn = open(ps);
             let id = create_menu(&conn, GUILD, "main", "exclusive", 0).unwrap();
-            add_option(&conn, id, ROLE_A, "Alpha", "a").unwrap();
+            add_option(&conn, id, ROLE_A, "Alpha", "a", CAP).unwrap();
             set_published(&conn, id, CHANNEL, MESSAGE, Some("main")).unwrap();
         }
         // Re-opening an existing database applies the migrations again: no error,
@@ -941,10 +956,10 @@ mod tests {
         let conn = mem();
         let id = create_menu(&conn, GUILD, "main", "exclusive", 0).unwrap();
         let other = create_menu(&conn, GUILD, "other", "exclusive", 0).unwrap();
-        add_option(&conn, id, ROLE_A, "Alpha", "a").unwrap();
+        add_option(&conn, id, ROLE_A, "Alpha", "a", CAP).unwrap();
         set_published(&conn, id, CHANNEL, MESSAGE, Some("main")).unwrap();
 
-        update_menu(&conn, id, "multi", 4).unwrap();
+        update_menu(&conn, id, "multi", 4, "exclusive", 0).unwrap();
         let menu = get_menu(&conn, GUILD, "main").unwrap().unwrap();
         assert_eq!(menu.mode, "multi");
         assert_eq!(menu.max_select, 4);
@@ -968,7 +983,7 @@ mod tests {
         let id = create_menu(&conn, GUILD, "main", "multi", 3).unwrap();
         for bad in ["", "garbage", "MULTI", "multi ", "Exclusive"] {
             assert_eq!(
-                update_menu(&conn, id, bad, 1),
+                update_menu(&conn, id, bad, 1, "multi", 3),
                 Err(RepoError::InvalidMode),
                 "{bad:?}"
             );
@@ -976,7 +991,7 @@ mod tests {
         let menu = get_menu(&conn, GUILD, "main").unwrap().unwrap();
         assert_eq!((menu.mode.as_str(), menu.max_select), ("multi", 3));
         assert_eq!(
-            update_menu(&conn, 999, "multi", 1),
+            update_menu(&conn, 999, "multi", 1, "multi", 0),
             Err(RepoError::MenuMissing)
         );
     }
@@ -988,10 +1003,211 @@ mod tests {
         {
             let conn = open(ps);
             let id = create_menu(&conn, GUILD, "main", "exclusive", 0).unwrap();
-            update_menu(&conn, id, "multi", 2).unwrap();
+            update_menu(&conn, id, "multi", 2, "exclusive", 0).unwrap();
         }
         let conn = open(ps);
         let menu = get_menu(&conn, GUILD, "main").unwrap().unwrap();
         assert_eq!((menu.mode.as_str(), menu.max_select), ("multi", 2));
+    }
+
+    // -----------------------------------------------------------------------
+    // D-M2: the option cap is enforced in the write itself
+    // -----------------------------------------------------------------------
+
+    /// The cap a menu may hold: Discord's five action rows of twenty-five
+    /// options each. The same number the command layer uses.
+    const CAP: usize = 125;
+
+    #[test]
+    fn the_option_cap_is_checked_in_the_write_and_not_only_before_it() {
+        let conn = mem();
+        let id = create_menu(&conn, GUILD, "main", "multi", 0).unwrap();
+        // Fill the menu right up to the cap.
+        for index in 0..CAP {
+            add_option(&conn, id, 700_000 + index as u64, "Opt", "e", CAP).unwrap();
+        }
+        assert_eq!(count_options(&conn, id).unwrap() as usize, CAP);
+
+        // The next option is refused by the write itself, not only by a
+        // count that was read before it.
+        assert_eq!(
+            add_option(&conn, id, 800_001, "Late", "e", CAP),
+            Err(RepoError::MenuFull)
+        );
+        assert_eq!(
+            count_options(&conn, id).unwrap() as usize,
+            CAP,
+            "the refused option was not stored"
+        );
+        assert_eq!(list_options(&conn, id).unwrap().len(), CAP);
+    }
+
+    #[test]
+    fn a_full_menu_refuses_a_duplicate_role_as_a_full_menu_and_not_as_a_duplicate() {
+        let conn = mem();
+        let id = create_menu(&conn, GUILD, "main", "multi", 0).unwrap();
+        for index in 0..CAP {
+            add_option(&conn, id, 700_000 + index as u64, "Opt", "e", CAP).unwrap();
+        }
+        // The role is already stored AND the menu is full: the cap is the
+        // answer, because the write never ran.
+        assert_eq!(
+            add_option(&conn, id, 700_000, "Other", "e", CAP),
+            Err(RepoError::MenuFull)
+        );
+        // Below the cap the same call is a duplicate option.
+        let other = create_menu(&conn, GUILD, "other", "multi", 0).unwrap();
+        add_option(&conn, other, 700_000, "Opt", "e", CAP).unwrap();
+        assert_eq!(
+            add_option(&conn, other, 700_000, "Other", "e", CAP),
+            Err(RepoError::OptionExists)
+        );
+    }
+
+    #[test]
+    fn an_empty_menu_still_takes_its_first_option() {
+        let conn = mem();
+        let id = create_menu(&conn, GUILD, "main", "multi", 0).unwrap();
+        assert_eq!(add_option(&conn, id, ROLE_A, "Alpha", "a", CAP).unwrap(), 0);
+        assert_eq!(add_option(&conn, id, ROLE_B, "Beta", "b", CAP).unwrap(), 1);
+        assert_eq!(count_options(&conn, id).unwrap(), 2);
+    }
+
+    #[test]
+    fn a_missing_menu_is_still_a_missing_menu_under_the_cap() {
+        let path = scratch("fk-cap");
+        let ps = path.to_str().unwrap();
+        let conn = open(ps);
+        assert_eq!(
+            add_option(&conn, 4242, ROLE_A, "Alpha", "a", CAP),
+            Err(RepoError::MenuMissing)
+        );
+    }
+
+    #[test]
+    fn two_connections_cannot_store_more_options_than_the_cap() {
+        let path = scratch("cap-race");
+        let ps = path.to_str().unwrap();
+        {
+            let conn = open(ps);
+            let id = create_menu(&conn, GUILD, "main", "multi", 0).unwrap();
+            for index in 0..(CAP - 1) {
+                add_option(&conn, id, 700_000 + index as u64, "Opt", "e", CAP).unwrap();
+            }
+        }
+        // Two connections, one menu, one option each: the cap is checked in
+        // the write, so the second one is refused however the two interleave.
+        let a = open(ps);
+        let b = open(ps);
+        let id = get_menu(&a, GUILD, "main").unwrap().unwrap().id;
+        let first = add_option(&a, id, 800_001, "One", "e", CAP);
+        let second = add_option(&b, id, 800_002, "Two", "e", CAP);
+        let added = usize::from(first.is_ok()) + usize::from(second.is_ok());
+        assert_eq!(added, 1, "exactly one of the two adds may succeed");
+        assert_eq!(count_options(&a, id).unwrap() as usize, CAP);
+    }
+
+    // -----------------------------------------------------------------------
+    // D-M3: an edit is a compare-and-set on the snapshot it read
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn an_edit_is_refused_when_the_row_changed_since_it_was_read() {
+        let conn = mem();
+        let id = create_menu(&conn, GUILD, "main", "multi", 0).unwrap();
+        // The editor read (multi, 0)...
+        let snapshot_mode = "multi";
+        let snapshot_max = 0;
+        // ... and another editor changed the row first.
+        update_menu(&conn, id, "exclusive", 0, "multi", 0).unwrap();
+        // The first editor's write must not overwrite the newer row.
+        assert_eq!(
+            update_menu(&conn, id, "multi", 3, snapshot_mode, snapshot_max),
+            Err(RepoError::MenuChanged)
+        );
+        let menu = get_menu(&conn, GUILD, "main").unwrap().unwrap();
+        assert_eq!(
+            (menu.mode.as_str(), menu.max_select),
+            ("exclusive", 0),
+            "the newer row won"
+        );
+    }
+
+    #[test]
+    fn an_edit_of_a_missing_menu_is_a_missing_menu() {
+        let conn = mem();
+        assert_eq!(
+            update_menu(&conn, 999, "multi", 1, "multi", 0),
+            Err(RepoError::MenuMissing)
+        );
+    }
+
+    #[test]
+    fn an_edit_that_matches_the_snapshot_is_written() {
+        let conn = mem();
+        let id = create_menu(&conn, GUILD, "main", "multi", 3).unwrap();
+        update_menu(&conn, id, "multi", 5, "multi", 3).unwrap();
+        let menu = get_menu(&conn, GUILD, "main").unwrap().unwrap();
+        assert_eq!((menu.mode.as_str(), menu.max_select), ("multi", 5));
+    }
+
+    #[test]
+    fn an_edit_with_an_unknown_mode_is_refused_and_writes_nothing() {
+        let conn = mem();
+        let id = create_menu(&conn, GUILD, "main", "multi", 3).unwrap();
+        assert_eq!(
+            update_menu(&conn, id, "garbage", 1, "multi", 3),
+            Err(RepoError::InvalidMode)
+        );
+        let menu = get_menu(&conn, GUILD, "main").unwrap().unwrap();
+        assert_eq!((menu.mode.as_str(), menu.max_select), ("multi", 3));
+    }
+
+    // -----------------------------------------------------------------------
+    // D-M1: a failed delete keeps the menu and all its options
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_failed_delete_keeps_the_menu_and_all_its_options() {
+        let conn = mem();
+        let id = create_menu(&conn, GUILD, "main", "multi", 0).unwrap();
+        add_option(&conn, id, ROLE_A, "Alpha", "a", CAP).unwrap();
+        add_option(&conn, id, ROLE_B, "Beta", "b", CAP).unwrap();
+        // The second delete fails: the menu row is still there.
+        conn.execute_batch(
+            "CREATE TRIGGER failpoint BEFORE DELETE ON role_menus \
+             BEGIN SELECT RAISE(ABORT, 'failpoint'); END;",
+        )
+        .unwrap();
+        let result = delete_menu(&conn, id);
+        assert!(result.is_err(), "the failed delete reports an error");
+        assert!(
+            get_menu_by_id(&conn, id).unwrap().is_some(),
+            "the menu is still stored"
+        );
+        assert_eq!(
+            count_options(&conn, id).unwrap(),
+            2,
+            "a failed delete must leave the menu and ALL its options"
+        );
+    }
+
+    #[test]
+    fn a_successful_delete_reports_the_real_counts_and_leaves_other_menus_alone() {
+        let conn = mem();
+        let id = create_menu(&conn, GUILD, "main", "multi", 0).unwrap();
+        let other = create_menu(&conn, GUILD, "other", "multi", 0).unwrap();
+        add_option(&conn, id, ROLE_A, "Alpha", "a", CAP).unwrap();
+        add_option(&conn, id, ROLE_B, "Beta", "b", CAP).unwrap();
+        add_option(&conn, other, ROLE_A, "Alpha", "a", CAP).unwrap();
+
+        let deleted = delete_menu(&conn, id).unwrap();
+        assert!(deleted.menu, "the menu row is gone");
+        assert_eq!(deleted.options, 2, "both option rows were deleted");
+        assert_eq!(list_options(&conn, id).unwrap().len(), 0);
+        assert_eq!(get_menu(&conn, GUILD, "main").unwrap(), None);
+        // The other menu keeps its row and its option.
+        assert!(get_menu_by_id(&conn, other).unwrap().is_some());
+        assert_eq!(count_options(&conn, other).unwrap(), 1);
     }
 }

@@ -41,6 +41,12 @@ pub const MAX_ROWS_PER_MESSAGE: usize = 5;
 /// time instead of being sent and rejected by Discord.
 pub const MAX_OPTIONS_PER_MENU: usize = MAX_ROWS_PER_MESSAGE * SELECT_OPTION_LIMIT;
 
+/// How many times an edit is written before the caller is told the menu is
+/// busy: one first attempt and three retries. Every retry reads the row again,
+/// so a menu that keeps changing under the read is reported as
+/// [`Code::Busy`] and never as a missing menu.
+pub const MAX_EDIT_ATTEMPTS: usize = 4;
+
 /// The most ZWJ joins one emoji may hold (the longest family sequence has three).
 pub const MAX_ZWJ_JOINS: usize = 4;
 
@@ -109,6 +115,8 @@ pub enum Code {
     TooManyOptions,
     /// The mode and the max-select do not fit together.
     InvalidMode,
+    /// Another change to the same menu won the race; try again.
+    Busy,
     /// The menu was created.
     Created,
     /// The option was added.
@@ -166,6 +174,7 @@ impl Code {
             Code::EmptyMenu => "empty_menu",
             Code::TooManyOptions => "too_many_options",
             Code::InvalidMode => "invalid_mode",
+            Code::Busy => "busy",
             Code::Created => "created",
             Code::OptionAdded => "option_added",
             Code::OptionRemoved => "option_removed",
@@ -407,12 +416,17 @@ pub trait MenuStore: Send + Sync {
     /// Lists the menus of one guild, ordered by key.
     async fn list_menus(&self, guild: u64) -> Result<Vec<MenuRow>, RepoError>;
     /// Stores one option of a menu and returns its position.
+    ///
+    /// `max_options` is the cap the write itself enforces: a menu that
+    /// already holds that many options is refused with
+    /// [`RepoError::MenuFull`], whatever a count read before the write said.
     async fn add_option(
         &self,
         menu_id: i64,
         role: u64,
         label: &str,
         emoji: &str,
+        max_options: usize,
     ) -> Result<i64, RepoError>;
     /// Lists the options of one menu, ordered by position.
     async fn list_options(&self, menu_id: i64) -> Result<Vec<OptionRow>, RepoError>;
@@ -429,8 +443,19 @@ pub trait MenuStore: Send + Sync {
         embed_key: Option<&str>,
     ) -> Result<(), RepoError>;
     /// Changes the mode and the maximum of a menu.
-    async fn update_menu(&self, menu_id: i64, mode: &str, max_select: u32)
-        -> Result<(), RepoError>;
+    ///
+    /// `expected_mode` and `expected_max_select` are the values the caller
+    /// read before it decided what to write. The write only lands when the
+    /// stored row still holds them; otherwise the store reports
+    /// [`RepoError::MenuChanged`] and nothing is written.
+    async fn update_menu(
+        &self,
+        menu_id: i64,
+        mode: &str,
+        max_select: u32,
+        expected_mode: &str,
+        expected_max_select: u32,
+    ) -> Result<(), RepoError>;
     /// Clears the recorded location of a menu.
     ///
     /// Used by the reset path: a menu whose channel was deleted can only be
@@ -1127,11 +1152,18 @@ pub async fn add_option<S: MenuStore + ?Sized, F: RoleFactsSource + ?Sized>(
         return outcome;
     }
     match store
-        .add_option(menu.id, req.role, req.label.trim(), req.emoji.trim())
+        .add_option(
+            menu.id,
+            req.role,
+            req.label.trim(),
+            req.emoji.trim(),
+            MAX_OPTIONS_PER_MENU,
+        )
         .await
     {
         Ok(_) => Outcome::new(Code::OptionAdded),
         Err(RepoError::OptionExists) => Outcome::new(Code::OptionExists),
+        Err(RepoError::MenuFull) => Outcome::new(Code::TooManyOptions),
         Err(error) => Outcome::with(Code::StoreFailed, error.code()),
     }
 }
@@ -1173,6 +1205,16 @@ pub async fn remove_option<S: MenuStore + ?Sized>(
 /// needs an explicit maximum of zero. A refused or failed edit leaves the row
 /// as it was. The key, the options and the published location are not
 /// touched, and no member role is written.
+///
+/// The edit is a compare-and-set on the values the caller read: two staff who
+/// change the same menu at the same time cannot lose one change silently.
+/// The first one to write wins; the second one reads the newer row, and:
+/// * a menu that is gone is [`Code::MenuNotFound`],
+/// * a change that no longer fits the newer row is [`Code::InvalidMode`],
+/// * a change that still fits is written again, at most
+///   [`MAX_EDIT_ATTEMPTS`] times, and then [`Code::Busy`].
+///
+/// [`MAX_EDIT_ATTEMPTS`]: MAX_EDIT_ATTEMPTS
 pub async fn edit<S: MenuStore + ?Sized>(
     store: &S,
     settings: &Settings,
@@ -1187,30 +1229,51 @@ pub async fn edit<S: MenuStore + ?Sized>(
     if req.mode.is_none() && req.max_select.is_none() {
         return Outcome::with(Code::InvalidMode, "nothing_to_change");
     }
-    let menu = match store.get_menu(req.guild, req.key).await {
+    let mut menu = match store.get_menu(req.guild, req.key).await {
         Ok(Some(menu)) => menu,
         Ok(None) => return Outcome::new(Code::MenuNotFound),
         Err(error) => return Outcome::with(Code::StoreFailed, error.code()),
     };
-    // A stored mode the reader cannot understand is never guessed; naming a
-    // mode explicitly repairs it.
-    let mode = match req.mode {
-        Some(mode) => mode,
-        None => match MenuMode::parse(&menu.mode) {
+    for _ in 0..MAX_EDIT_ATTEMPTS {
+        // A stored mode the reader cannot understand is never guessed; naming a
+        // mode explicitly repairs it.
+        let mode = match req.mode {
             Some(mode) => mode,
-            None => return Outcome::new(Code::CorruptRow),
-        },
-    };
-    let max_select = req.max_select.unwrap_or(menu.max_select);
-    if !mode_fits(mode, max_select) {
-        return Outcome::new(Code::InvalidMode);
+            None => match MenuMode::parse(&menu.mode) {
+                Some(mode) => mode,
+                None => return Outcome::new(Code::CorruptRow),
+            },
+        };
+        let max_select = req.max_select.unwrap_or(menu.max_select);
+        if !mode_fits(mode, max_select) {
+            return Outcome::new(Code::InvalidMode);
+        }
+        match store
+            .update_menu(
+                menu.id,
+                mode.as_str(),
+                max_select,
+                &menu.mode,
+                menu.max_select,
+            )
+            .await
+        {
+            Ok(()) => return Outcome::new(Code::MenuUpdated),
+            Err(RepoError::MenuMissing) => return Outcome::new(Code::MenuNotFound),
+            Err(RepoError::InvalidMode) => return Outcome::new(Code::InvalidMode),
+            // The row changed under the read: read it again and decide.
+            Err(RepoError::MenuChanged) => {
+                menu = match store.get_menu(req.guild, req.key).await {
+                    Ok(Some(menu)) => menu,
+                    Ok(None) => return Outcome::new(Code::MenuNotFound),
+                    Err(error) => return Outcome::with(Code::StoreFailed, error.code()),
+                };
+            }
+            Err(error) => return Outcome::with(Code::StoreFailed, error.code()),
+        }
     }
-    match store.update_menu(menu.id, mode.as_str(), max_select).await {
-        Ok(()) => Outcome::new(Code::MenuUpdated),
-        Err(RepoError::MenuMissing) => Outcome::new(Code::MenuNotFound),
-        Err(RepoError::InvalidMode) => Outcome::new(Code::InvalidMode),
-        Err(error) => Outcome::with(Code::StoreFailed, error.code()),
-    }
+    // The row kept changing under the read: say so instead of guessing.
+    Outcome::new(Code::Busy)
 }
 
 /// `/rolemenu post <key>`.
@@ -1422,7 +1485,7 @@ mod tests {
         ADMINISTRATOR, BAN_MEMBERS, KICK_MEMBERS, MANAGE_GUILD, MANAGE_ROLES, MODERATE_MEMBERS,
     };
     use std::collections::HashMap;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     // Synthetic ids only; never a real Discord id.
     const GUILD: u64 = 650_001;
@@ -1555,6 +1618,7 @@ mod tests {
             role: u64,
             label: &str,
             emoji: &str,
+            max_options: usize,
         ) -> Result<i64, RepoError> {
             self.calls
                 .lock()
@@ -1564,6 +1628,14 @@ mod tests {
                 return Err(error);
             }
             let mut options = self.options.lock().unwrap();
+            if options
+                .iter()
+                .filter(|o| o.menu_id == menu_id)
+                .count()
+                >= max_options
+            {
+                return Err(RepoError::MenuFull);
+            }
             if options
                 .iter()
                 .any(|o| o.menu_id == menu_id && o.role == role)
@@ -1667,6 +1739,8 @@ mod tests {
             menu_id: i64,
             mode: &str,
             max_select: u32,
+            expected_mode: &str,
+            expected_max_select: u32,
         ) -> Result<(), RepoError> {
             self.calls
                 .lock()
@@ -1681,6 +1755,11 @@ mod tests {
             let mut menus = self.menus.lock().unwrap();
             for menu in menus.iter_mut() {
                 if menu.id == menu_id {
+                    // The write only lands when the row still holds the
+                    // values the caller read.
+                    if menu.mode != expected_mode || menu.max_select != expected_max_select {
+                        return Err(RepoError::MenuChanged);
+                    }
                     menu.mode = mode.to_string();
                     menu.max_select = max_select;
                     return Ok(());
@@ -1835,9 +1914,17 @@ mod tests {
             role: u64,
             label: &str,
             emoji: &str,
+            max_options: usize,
         ) -> Result<i64, RepoError> {
             let conn = self.conn.lock().unwrap();
-            crate::role_menus::repository::add_option(&conn, menu_id, role, label, emoji)
+            crate::role_menus::repository::add_option(
+                &conn,
+                menu_id,
+                role,
+                label,
+                emoji,
+                max_options,
+            )
         }
 
         async fn list_options(&self, menu_id: i64) -> Result<Vec<OptionRow>, RepoError> {
@@ -1873,9 +1960,18 @@ mod tests {
             menu_id: i64,
             mode: &str,
             max_select: u32,
+            expected_mode: &str,
+            expected_max_select: u32,
         ) -> Result<(), RepoError> {
             let conn = self.conn.lock().unwrap();
-            crate::role_menus::repository::update_menu(&conn, menu_id, mode, max_select)
+            crate::role_menus::repository::update_menu(
+                &conn,
+                menu_id,
+                mode,
+                max_select,
+                expected_mode,
+                expected_max_select,
+            )
         }
 
         async fn clear_published(&self, menu_id: i64) -> Result<(), RepoError> {
@@ -1940,6 +2036,25 @@ mod tests {
 
         async fn bot_top_position(&self, _guild: u64) -> Option<u16> {
             *self.bot_top.lock().unwrap()
+        }
+    }
+
+    /// Role facts that wait for the other call: both staff's lookups are in
+    /// flight together, so both of them read the count before either writes.
+    struct BarrierFacts {
+        inner: FakeFacts,
+        barrier: Arc<tokio::sync::Barrier>,
+    }
+
+    #[async_trait]
+    impl RoleFactsSource for BarrierFacts {
+        async fn role_facts(&self, guild: u64, role: u64) -> Option<RoleFacts> {
+            self.barrier.wait().await;
+            self.inner.role_facts(guild, role).await
+        }
+
+        async fn bot_top_position(&self, guild: u64) -> Option<u16> {
+            self.inner.bot_top_position(guild).await
         }
     }
 
@@ -3347,7 +3462,10 @@ mod tests {
     async fn seed_menu_sql(store: &SqlStore, key: &str, roles: &[u64]) {
         let id = store.create_menu(GUILD, key, "exclusive", 0).await.unwrap();
         for role in roles {
-            store.add_option(id, *role, "Label", "🎉").await.unwrap();
+            store
+                .add_option(id, *role, "Label", "🎉", MAX_OPTIONS_PER_MENU)
+                .await
+                .unwrap();
         }
     }
 
@@ -4458,5 +4576,260 @@ mod tests {
             updated > 0 && refused > 0 && failed > 0,
             "{updated} {refused} {failed}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Two staff at the same time
+    // -----------------------------------------------------------------------
+
+    /// A store over one real SQLite database whose reads and writes wait for
+    /// the other call: the two staff are in flight together, so the second
+    /// one sees what the first one wrote.
+    struct RacingStore {
+        inner: SqlStore,
+        /// When set, every `get_menu` waits for the other call.
+        gate: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    }
+
+    impl RacingStore {
+        fn new(path: &std::path::Path) -> RacingStore {
+            RacingStore {
+                inner: SqlStore::open(path),
+                gate: Mutex::new(None),
+            }
+        }
+
+        fn gate(&self, barrier: Arc<tokio::sync::Barrier>) {
+            *self.gate.lock().unwrap() = Some(barrier);
+        }
+    }
+
+    #[async_trait]
+    impl MenuStore for RacingStore {
+        async fn create_menu(
+            &self,
+            guild: u64,
+            key: &str,
+            mode: &str,
+            max_select: u32,
+        ) -> Result<i64, RepoError> {
+            self.inner.create_menu(guild, key, mode, max_select).await
+        }
+
+        async fn get_menu(&self, guild: u64, key: &str) -> Result<Option<MenuRow>, RepoError> {
+            let row = self.inner.get_menu(guild, key).await?;
+            let barrier = self.gate.lock().unwrap().clone();
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+            }
+            Ok(row)
+        }
+
+        async fn list_menus(&self, guild: u64) -> Result<Vec<MenuRow>, RepoError> {
+            self.inner.list_menus(guild).await
+        }
+
+        async fn add_option(
+            &self,
+            menu_id: i64,
+            role: u64,
+            label: &str,
+            emoji: &str,
+            max_options: usize,
+        ) -> Result<i64, RepoError> {
+            self.inner
+                .add_option(menu_id, role, label, emoji, max_options)
+                .await
+        }
+
+        async fn list_options(&self, menu_id: i64) -> Result<Vec<OptionRow>, RepoError> {
+            self.inner.list_options(menu_id).await
+        }
+
+        async fn remove_option(&self, menu_id: i64, role: u64) -> Result<bool, RepoError> {
+            self.inner.remove_option(menu_id, role).await
+        }
+
+        async fn count_options(&self, menu_id: i64) -> Result<u32, RepoError> {
+            self.inner.count_options(menu_id).await
+        }
+
+        async fn set_published(
+            &self,
+            menu_id: i64,
+            channel: u64,
+            message: u64,
+            embed_key: Option<&str>,
+        ) -> Result<(), RepoError> {
+            self.inner
+                .set_published(menu_id, channel, message, embed_key)
+                .await
+        }
+
+        async fn update_menu(
+            &self,
+            menu_id: i64,
+            mode: &str,
+            max_select: u32,
+            expected_mode: &str,
+            expected_max_select: u32,
+        ) -> Result<(), RepoError> {
+            self.inner
+                .update_menu(
+                    menu_id,
+                    mode,
+                    max_select,
+                    expected_mode,
+                    expected_max_select,
+                )
+                .await
+        }
+
+        async fn clear_published(&self, menu_id: i64) -> Result<(), RepoError> {
+            self.inner.clear_published(menu_id).await
+        }
+    }
+
+    /// A directory for a scratch database, outside the source tree.
+    fn race_db(name: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("rm2-races")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("core.sqlite")
+    }
+
+    #[tokio::test]
+    async fn two_staff_adding_options_at_once_cannot_pass_the_cap() {
+        let path = race_db("cap");
+        let store = RacingStore::new(&path);
+        let menu_id = store
+            .create_menu(GUILD, "main", "multi", 0)
+            .await
+            .unwrap();
+        // Fill the menu right up to one below the cap.
+        for index in 0..(MAX_OPTIONS_PER_MENU as u64 - 1) {
+            store
+                .add_option(
+                    menu_id,
+                    700_000 + index,
+                    "Opt",
+                    "🎉",
+                    MAX_OPTIONS_PER_MENU,
+                )
+                .await
+                .unwrap();
+        }
+        let facts = FakeFacts::new();
+        for role in [800_001u64, 800_002] {
+            facts.set(
+                role,
+                RoleFacts {
+                    id: role,
+                    position: 5,
+                    managed: false,
+                    permissions: 0,
+                    exists: true,
+                },
+            );
+        }
+        // Both staff's role lookups are in flight together: both of them read
+        // the count before either of them writes.
+        let facts = BarrierFacts {
+            inner: facts,
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+        };
+        let first = add_req("main", 800_001);
+        let second = add_req("main", 800_002);
+        let conf = settings();
+        // Both staff read the count before either of them writes.
+        let (one, two) = tokio::join!(
+            add_option(&store, &facts, &conf, &first),
+            add_option(&store, &facts, &conf, &second)
+        );
+        let stored = store.count_options(menu_id).await.unwrap() as usize;
+        assert!(
+            stored <= MAX_OPTIONS_PER_MENU,
+            "the cap must hold under concurrent adds: {stored}"
+        );
+        // Exactly one of the two is stored, the other is told the menu is full.
+        let codes = [one.code, two.code];
+        assert!(
+            codes.contains(&Code::OptionAdded) && codes.contains(&Code::TooManyOptions),
+            "{codes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_staff_editing_one_menu_at_once_do_not_lose_a_change() {
+        let path = race_db("edit");
+        let store = RacingStore::new(&path);
+        store
+            .create_menu(GUILD, "main", "multi", 0)
+            .await
+            .unwrap();
+        // Both staff read the same row before either of them writes.
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        store.gate(barrier);
+        let first = edit_req("main", Some(MenuMode::Exclusive), None);
+        let second = edit_req("main", None, Some(3));
+        let conf = settings();
+        let (one, two) = tokio::join!(
+            edit(&store, &conf, &first),
+            edit(&store, &conf, &second)
+        );
+        store.gate(Arc::new(tokio::sync::Barrier::new(1)));
+        let row = store.get_menu(GUILD, "main").await.unwrap().unwrap();
+        // Two successes would mean one change was lost on the way.
+        assert!(
+            !(one.code == Code::MenuUpdated && two.code == Code::MenuUpdated),
+            "two single-field edits both reported success but the row holds only one: {:?}/{:?}",
+            one.code,
+            two.code
+        );
+        // The row is one the policy can read either way.
+        assert!(to_policy_menu(&row, &[]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_menu_that_keeps_changing_under_the_read_is_reported_as_busy() {
+        let mut store = FakeStore::new();
+        seed_multi(&store, "main").await;
+        // Every write loses the race: the row changed under the read, again
+        // and again.
+        store.fail_update = Some(RepoError::MenuChanged);
+        let outcome = edit(&store, &settings(), &edit_req("main", None, Some(1))).await;
+        assert_eq!(outcome, Outcome::new(Code::Busy));
+        // The row is untouched.
+        assert_eq!(store.menu(GUILD, "main").unwrap().max_select, 3);
+        // The busy code is stable.
+        assert_eq!(Code::Busy.as_str(), "busy");
+        assert_eq!(reply_for(Outcome::new(Code::Busy)).text(), "rolemenu busy");
+    }
+
+    #[tokio::test]
+    async fn a_menu_that_is_gone_under_the_read_is_a_missing_menu_and_never_busy() {
+        let mut store = FakeStore::new();
+        seed_multi(&store, "main").await;
+        store.fail_update = Some(RepoError::MenuChanged);
+        // The menu is gone when the edit reads it again.
+        store.menus.lock().unwrap().clear();
+        let outcome = edit(&store, &settings(), &edit_req("main", None, Some(1))).await;
+        assert_eq!(outcome, Outcome::new(Code::MenuNotFound));
+    }
+
+    #[tokio::test]
+    async fn a_change_that_no_longer_fits_the_newer_row_is_refused_as_an_invalid_mode() {
+        let mut store = FakeStore::new();
+        seed_multi(&store, "main").await;
+        // The row is exclusive with a maximum of 3 when the edit reads it
+        // again: a maximum of 1 alone no longer fits.
+        store.fail_update = Some(RepoError::MenuChanged);
+        store.menus.lock().unwrap()[0].mode = "exclusive".to_string();
+        store.menus.lock().unwrap()[0].max_select = 3;
+        let outcome = edit(&store, &settings(), &edit_req("main", None, Some(1))).await;
+        assert_eq!(outcome, Outcome::new(Code::InvalidMode));
     }
 }

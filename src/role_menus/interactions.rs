@@ -3195,7 +3195,15 @@ mod tests {
         let mut conn = Connection::open_in_memory().expect("in-memory db");
         repository::migrate(&mut conn).expect("migrate");
         let menu_id = repository::create_menu(&conn, HOME, "main", "multi", 0).expect("menu");
-        repository::add_option(&conn, menu_id, ROLE_A, "label_a", "\u{1F600}").expect("option");
+        repository::add_option(
+            &conn,
+            menu_id,
+            ROLE_A,
+            "label_a",
+            "\u{1F600}",
+            command::MAX_OPTIONS_PER_MENU,
+        )
+        .expect("option");
         repository::set_published(&conn, menu_id, 770_030, MESSAGE, None).expect("published");
 
         let store = RealStore { conn };
@@ -3215,7 +3223,15 @@ mod tests {
         let mut conn = Connection::open_in_memory().expect("in-memory db");
         repository::migrate(&mut conn).expect("migrate");
         let menu_id = repository::create_menu(&conn, HOME, "main", "multi", 0).expect("menu");
-        repository::add_option(&conn, menu_id, ROLE_A, "label_a", "\u{1F600}").expect("option");
+        repository::add_option(
+            &conn,
+            menu_id,
+            ROLE_A,
+            "label_a",
+            "\u{1F600}",
+            command::MAX_OPTIONS_PER_MENU,
+        )
+        .expect("option");
         repository::set_published(&conn, menu_id, 770_030, MESSAGE, None).expect("published");
         repository::remove_option(&conn, menu_id, ROLE_A).expect("removed");
 
@@ -3237,9 +3253,33 @@ mod tests {
         let mut conn = Connection::open_in_memory().expect("in-memory db");
         repository::migrate(&mut conn).expect("migrate");
         let menu_id = repository::create_menu(&conn, HOME, "main", "multi", 0).expect("menu");
-        repository::add_option(&conn, menu_id, ROLE_A, "label_a", "\u{1F600}").expect("a");
-        repository::add_option(&conn, menu_id, ROLE_B, "label_b", "\u{1F600}").expect("b");
-        repository::add_option(&conn, menu_id, ROLE_C, "label_c", "\u{1F600}").expect("c");
+        repository::add_option(
+            &conn,
+            menu_id,
+            ROLE_A,
+            "label_a",
+            "\u{1F600}",
+            command::MAX_OPTIONS_PER_MENU,
+        )
+        .expect("a");
+        repository::add_option(
+            &conn,
+            menu_id,
+            ROLE_B,
+            "label_b",
+            "\u{1F600}",
+            command::MAX_OPTIONS_PER_MENU,
+        )
+        .expect("b");
+        repository::add_option(
+            &conn,
+            menu_id,
+            ROLE_C,
+            "label_c",
+            "\u{1F600}",
+            command::MAX_OPTIONS_PER_MENU,
+        )
+        .expect("c");
         repository::set_published(&conn, menu_id, 770_030, MESSAGE, None).expect("published");
         // The button the member still sees for ROLE_A.
         let old_button = custom_id_for_option(menu_id, ROLE_A).expect("id");
@@ -3265,7 +3305,15 @@ mod tests {
         let mut conn = Connection::open_in_memory().expect("in-memory db");
         repository::migrate(&mut conn).expect("migrate");
         let menu_id = repository::create_menu(&conn, HOME, "main", "multi", 0).expect("menu");
-        repository::add_option(&conn, menu_id, ROLE_A, "label_a", "\u{1F600}").expect("option");
+        repository::add_option(
+            &conn,
+            menu_id,
+            ROLE_A,
+            "label_a",
+            "\u{1F600}",
+            command::MAX_OPTIONS_PER_MENU,
+        )
+        .expect("option");
         repository::set_published(&conn, menu_id, 770_030, MESSAGE, None).expect("published");
         repository::delete_menu(&conn, menu_id).expect("deleted");
 
