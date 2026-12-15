@@ -14,7 +14,7 @@
 
 use std::fmt;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::storage::{Migration, StorageError};
 
@@ -335,6 +335,14 @@ pub fn list_menus(conn: &Connection, guild: u64) -> Result<Vec<MenuRow>, RepoErr
 /// [`RepoError::MenuMissing`]: the two constraint kinds are told apart by
 /// their extended SQLite code, so a missing menu never looks like a
 /// duplicate option.
+///
+/// `cap` is the most options the menu may hold. The cap is checked in the
+/// write itself and not only in a count that was read before it: the whole
+/// insert is ONE aggregate statement, so two callers who both saw a menu
+/// below the cap cannot both store an option. A menu that already holds
+/// `cap` options is refused with [`RepoError::MenuFull`], even when the
+/// role is already stored: the write never ran, so the duplicate is not the
+/// answer.
 pub fn add_option(
     conn: &Connection,
     menu_id: i64,
@@ -343,23 +351,40 @@ pub fn add_option(
     emoji: &str,
     cap: usize,
 ) -> Result<i64, RepoError> {
-    let next: i64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(position), -1) + 1 FROM role_menu_options WHERE menu_id = ?1",
-            params![menu_id],
-            |r| r.get(0),
+    // ONE aggregate statement: the count and the position are read and the
+    // row is written under the same statement, so the cap holds however two
+    // callers interleave. There is no GROUP BY, so the aggregate still
+    // yields one candidate row for a menu that holds no options yet.
+    let mut stmt = conn
+        .prepare(
+            "INSERT INTO role_menu_options (menu_id, role, label, emoji, position) \
+             SELECT ?1, ?2, ?3, ?4, COALESCE(MAX(position), -1) + 1 \
+             FROM role_menu_options WHERE menu_id = ?1 \
+             HAVING COUNT(*) < ?5 \
+             RETURNING position",
         )
-        .optional()?
-        .unwrap_or(0);
-    let _ = cap;
-    match conn.execute(
-        "INSERT INTO role_menu_options (menu_id, role, label, emoji, position) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![menu_id, role.to_string(), label, emoji, next],
-    ) {
-        Ok(_) => Ok(next),
-        Err(rusqlite::Error::SqliteFailure(error, _)) => Err(constraint_error(error.extended_code)),
-        Err(_) => Err(RepoError::Storage(StorageError::Sqlite)),
+        .map_err(|_| RepoError::Storage(StorageError::Sqlite))?;
+    let position = stmt
+        .query_row(
+            params![
+                menu_id,
+                role.to_string(),
+                label,
+                emoji,
+                i64::try_from(cap).unwrap_or(i64::MAX)
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|error| match error {
+            rusqlite::Error::SqliteFailure(failure, _) => constraint_error(failure.extended_code),
+            _ => RepoError::Storage(StorageError::Sqlite),
+        })?;
+    match position {
+        // The statement inserted nothing: the menu already holds `cap`
+        // options.
+        None => Err(RepoError::MenuFull),
+        Some(position) => Ok(position),
     }
 }
 
@@ -451,8 +476,12 @@ pub fn set_published(
 /// that is not stored is refused with [`RepoError::MenuMissing`].
 ///
 /// `expected_mode` and `expected_max_select` are the values the caller read
-/// before it decided what to write: the write only lands when the stored row
-/// still holds them.
+/// before it decided what to write. The write only lands when the stored row
+/// still holds them, so two staff who change the same menu at the same time
+/// cannot lose one change. When the row does not hold them any more, the
+/// row is read once more: a menu that is gone is [`RepoError::MenuMissing`],
+/// a row that is still there is [`RepoError::MenuChanged`] and the caller
+/// decides what to do about it.
 pub fn update_menu(
     conn: &Connection,
     menu_id: i64,
@@ -464,17 +493,36 @@ pub fn update_menu(
     if !MODES.contains(&mode) {
         return Err(RepoError::InvalidMode);
     }
-    let _ = (expected_mode, expected_max_select);
     let n = conn
         .execute(
-            "UPDATE role_menus SET mode = ?1, max_select = ?2 WHERE id = ?3",
-            params![mode, i64::from(max_select), menu_id],
+            "UPDATE role_menus SET mode = ?1, max_select = ?2 \
+             WHERE id = ?3 AND mode = ?4 AND max_select = ?5",
+            params![
+                mode,
+                i64::from(max_select),
+                menu_id,
+                expected_mode,
+                i64::from(expected_max_select)
+            ],
         )
         .map_err(|_| RepoError::Storage(StorageError::Sqlite))?;
-    if n != 1 {
-        return Err(RepoError::MenuMissing);
+    if n == 1 {
+        return Ok(());
     }
-    Ok(())
+    // The row did not hold the snapshot: read it once to tell a missing menu
+    // from a menu that changed under the read.
+    let stored: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT mode, max_select FROM role_menus WHERE id = ?1",
+            params![menu_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| RepoError::Storage(StorageError::Sqlite))?;
+    match stored {
+        None => Err(RepoError::MenuMissing),
+        Some(_) => Err(RepoError::MenuChanged),
+    }
 }
 
 /// Clears the recorded location of a menu.
@@ -512,16 +560,24 @@ pub struct Deleted {
 /// cascade, and the number of removed options is reported so the caller can
 /// see that the delete really happened.
 ///
+/// Both deletes run in ONE transaction, so a failure leaves the menu AND its
+/// options exactly as they were: the option rows are never dropped while the
+/// menu row stays.
+///
 /// Deleting a menu never touches member roles.
 pub fn delete_menu(conn: &Connection, menu_id: i64) -> Result<Deleted, RepoError> {
-    let options = conn
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|_| RepoError::Storage(StorageError::Sqlite))?;
+    let options = tx
         .execute(
             "DELETE FROM role_menu_options WHERE menu_id = ?1",
             params![menu_id],
         )
         .map_err(|_| RepoError::Storage(StorageError::Sqlite))?;
-    let n = conn
+    let n = tx
         .execute("DELETE FROM role_menus WHERE id = ?1", params![menu_id])
+        .map_err(|_| RepoError::Storage(StorageError::Sqlite))?;
+    tx.commit()
         .map_err(|_| RepoError::Storage(StorageError::Sqlite))?;
     Ok(Deleted {
         menu: n == 1,

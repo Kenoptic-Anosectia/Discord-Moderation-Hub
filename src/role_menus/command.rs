@@ -1628,12 +1628,7 @@ mod tests {
                 return Err(error);
             }
             let mut options = self.options.lock().unwrap();
-            if options
-                .iter()
-                .filter(|o| o.menu_id == menu_id)
-                .count()
-                >= max_options
-            {
+            if options.iter().filter(|o| o.menu_id == menu_id).count() >= max_options {
                 return Err(RepoError::MenuFull);
             }
             if options
@@ -4582,13 +4577,17 @@ mod tests {
     // Two staff at the same time
     // -----------------------------------------------------------------------
 
-    /// A store over one real SQLite database whose reads and writes wait for
-    /// the other call: the two staff are in flight together, so the second
-    /// one sees what the first one wrote.
+    /// A store over one real SQLite database whose reads wait for the other
+    /// call: the two staff are in flight together, so the second one sees
+    /// what the first one wrote. The gate fires only for the first pair of
+    /// reads, so a retry after a lost race does not wait for a partner that
+    /// is no longer there.
     struct RacingStore {
         inner: SqlStore,
-        /// When set, every `get_menu` waits for the other call.
+        /// When set, the next two reads wait for each other.
         gate: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+        /// How many reads the gate still holds.
+        gated_reads: Mutex<usize>,
     }
 
     impl RacingStore {
@@ -4596,11 +4595,14 @@ mod tests {
             RacingStore {
                 inner: SqlStore::open(path),
                 gate: Mutex::new(None),
+                gated_reads: Mutex::new(0),
             }
         }
 
-        fn gate(&self, barrier: Arc<tokio::sync::Barrier>) {
+        /// Hold the next `reads` reads until they meet.
+        fn gate(&self, barrier: Arc<tokio::sync::Barrier>, reads: usize) {
             *self.gate.lock().unwrap() = Some(barrier);
+            *self.gated_reads.lock().unwrap() = reads;
         }
     }
 
@@ -4618,7 +4620,15 @@ mod tests {
 
         async fn get_menu(&self, guild: u64, key: &str) -> Result<Option<MenuRow>, RepoError> {
             let row = self.inner.get_menu(guild, key).await?;
-            let barrier = self.gate.lock().unwrap().clone();
+            let barrier = {
+                let mut reads = self.gated_reads.lock().unwrap();
+                if *reads == 0 {
+                    None
+                } else {
+                    *reads -= 1;
+                    self.gate.lock().unwrap().clone()
+                }
+            };
             if let Some(barrier) = barrier {
                 barrier.wait().await;
             }
@@ -4705,20 +4715,11 @@ mod tests {
     async fn two_staff_adding_options_at_once_cannot_pass_the_cap() {
         let path = race_db("cap");
         let store = RacingStore::new(&path);
-        let menu_id = store
-            .create_menu(GUILD, "main", "multi", 0)
-            .await
-            .unwrap();
+        let menu_id = store.create_menu(GUILD, "main", "multi", 0).await.unwrap();
         // Fill the menu right up to one below the cap.
         for index in 0..(MAX_OPTIONS_PER_MENU as u64 - 1) {
             store
-                .add_option(
-                    menu_id,
-                    700_000 + index,
-                    "Opt",
-                    "🎉",
-                    MAX_OPTIONS_PER_MENU,
-                )
+                .add_option(menu_id, 700_000 + index, "Opt", "🎉", MAX_OPTIONS_PER_MENU)
                 .await
                 .unwrap();
         }
@@ -4766,21 +4767,14 @@ mod tests {
     async fn two_staff_editing_one_menu_at_once_do_not_lose_a_change() {
         let path = race_db("edit");
         let store = RacingStore::new(&path);
-        store
-            .create_menu(GUILD, "main", "multi", 0)
-            .await
-            .unwrap();
+        store.create_menu(GUILD, "main", "multi", 0).await.unwrap();
         // Both staff read the same row before either of them writes.
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        store.gate(barrier);
+        store.gate(barrier, 2);
         let first = edit_req("main", Some(MenuMode::Exclusive), None);
         let second = edit_req("main", None, Some(3));
         let conf = settings();
-        let (one, two) = tokio::join!(
-            edit(&store, &conf, &first),
-            edit(&store, &conf, &second)
-        );
-        store.gate(Arc::new(tokio::sync::Barrier::new(1)));
+        let (one, two) = tokio::join!(edit(&store, &conf, &first), edit(&store, &conf, &second));
         let row = store.get_menu(GUILD, "main").await.unwrap().unwrap();
         // Two successes would mean one change was lost on the way.
         assert!(
