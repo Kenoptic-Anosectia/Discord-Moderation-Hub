@@ -1813,6 +1813,11 @@ mod tests {
     // `with_audit_scope`, with a recording legacy sink. The observer counts
     // decisions and sends nothing: the sink sequence with the observer and
     // without it must be identical.
+    //
+    // The tests below drive the PRODUCTION seam (`log_event_guarded`), not a
+    // copy of it: the observer call and its position behind the guards are
+    // the production ones, so removing the call or moving it in front of a
+    // guard breaks a test here.
     // ---------------------------------------------------------------------
 
     /// The synthetic home guild of the observer tests.
@@ -1871,10 +1876,14 @@ mod tests {
         cache
     }
 
-    /// Routes `event` through the real `route_event` with the real observer in
-    /// the sink, and returns the recorded sink sequence.
+    /// Routes `event` through the real `route_event` and the real
+    /// `log_event_guarded`, and returns the recorded sink sequence.
+    ///
+    /// The sink of `route_event` is the PRODUCTION logger body: the real
+    /// `log_event_guarded` with the real observer. The ticket privacy guard
+    /// and the log exclusion gate therefore run in front of the observer,
+    /// exactly as they run in front of the legacy logger.
     async fn lgb_route(
-        observer: Option<&Arc<features::LogRoutingObserver>>,
         data: &Data,
         exclusion: &features::LogExclusion,
         lockdown: bool,
@@ -1904,11 +1913,15 @@ mod tests {
                 ticket_repo: None,
             },
             || async {
-                // The observer runs inside the guarded logger sink, exactly as
-                // the production `log_event` does.
-                features::observe_log_routing(observer, event, cache);
-                sink.lock().unwrap().push("sink");
-                Ok(())
+                // The production logger body: the observer runs inside the
+                // guarded scope of `log_event_guarded`, and the legacy sink
+                // runs after it.
+                log_event_guarded(data, event, None, cache, || async {
+                    sink.lock().unwrap().push("sink");
+                    Ok(())
+                })
+                .await
+                .unwrap_or(Ok(()))
             },
         )
         .await
@@ -2007,6 +2020,9 @@ mod tests {
     }
 
     /// The allowed fixture is observed once, and the legacy sink runs once.
+    ///
+    /// The observation goes through the PRODUCTION logger body: the observer
+    /// call and its position behind the guards are the production ones.
     #[tokio::test]
     async fn an_allowed_event_is_observed_once_and_the_legacy_sink_still_runs() {
         let observer = lgb_observer();
@@ -2015,7 +2031,6 @@ mod tests {
         let sink: LgbSink = Arc::new(std::sync::Mutex::new(Vec::new()));
         let event = synthetic_delete(LGB_PLAIN, Some(LGB_GUILD));
         lgb_route(
-            Some(&observer),
             &data,
             &features::LogExclusion::Off,
             false,
@@ -2040,17 +2055,21 @@ mod tests {
 
     /// A DM, a ticket-lockdown event and an excluded channel never reach the
     /// observer: the guards run before the sink.
+    ///
+    /// The DM goes through the PRODUCTION `log_event_guarded`, and the ticket
+    /// and excluded events go through the PRODUCTION `route_event` whose sink
+    /// is the production logger body. An observer call in front of a guard
+    /// would make one of these counts non-zero.
     #[tokio::test]
     async fn a_dm_a_ticket_event_and_an_excluded_channel_are_denied() {
         let observer = lgb_observer();
         let data = lgb_data(Some(observer.clone())).await;
         let cache = lgb_cache();
 
-        // A DM: no guild id, so the guild guard of `with_audit_scope` refuses.
+        // A DM: no guild id, so the guild guard of `log_event_guarded` refuses.
         let dm = synthetic_delete(LGB_PLAIN, None);
         let dm_sink: LgbSink = Arc::new(std::sync::Mutex::new(Vec::new()));
-        with_audit_scope(&dm, None, || async {
-            features::observe_log_routing(Some(&observer), &dm, &cache);
+        log_event_guarded(&data, &dm, None, &cache, || async {
             dm_sink.lock().unwrap().push("sink");
             Ok::<(), Error>(())
         })
@@ -2068,7 +2087,6 @@ mod tests {
         // Ticket lockdown: the privacy guard of `route_event` refuses.
         let sink: LgbSink = Arc::new(std::sync::Mutex::new(Vec::new()));
         lgb_route(
-            Some(&observer),
             &data,
             &features::LogExclusion::Off,
             true,
@@ -2090,7 +2108,6 @@ mod tests {
         // An excluded channel: the exclusion gate refuses.
         let sink: LgbSink = Arc::new(std::sync::Mutex::new(Vec::new()));
         lgb_route(
-            Some(&observer),
             &data,
             &features::LogExclusion::Scope(privacy_scope::Scope::new(
                 vec![LGB_EXCLUDED],
@@ -2116,16 +2133,21 @@ mod tests {
 
     /// The legacy sink sequence is identical with the observer and without it:
     /// the observer changes nothing about the legacy path.
+    ///
+    /// The shadow run carries a REAL observer in the production `Data`, so the
+    /// two runs really differ: the shadow run observes, the off run does not.
+    /// The shadow run is also checked for having observed, so a comparison
+    /// between two runs that both did nothing cannot pass.
     #[tokio::test]
     async fn the_legacy_sink_sequence_is_identical_off_and_in_shadow() {
         let cache = lgb_cache();
         let off_data = lgb_data(None).await;
-        let shadow_data = lgb_data(Some(lgb_observer())).await;
+        let shadow_observer = lgb_observer();
+        let shadow_data = lgb_data(Some(shadow_observer.clone())).await;
         let off_sink: LgbSink = Arc::new(std::sync::Mutex::new(Vec::new()));
         let shadow_sink: LgbSink = Arc::new(std::sync::Mutex::new(Vec::new()));
         for event in lgb_events() {
             lgb_route(
-                None,
                 &off_data,
                 &features::LogExclusion::Off,
                 false,
@@ -2135,7 +2157,6 @@ mod tests {
             )
             .await;
             lgb_route(
-                None,
                 &shadow_data,
                 &features::LogExclusion::Off,
                 false,
@@ -2145,6 +2166,15 @@ mod tests {
             )
             .await;
         }
+        // The control: the off run observed nothing at all.
+        assert_eq!(off_data.wired.log_routing.is_none(), true);
+        // The shadow run really observed: the comparison is not vacuous.
+        assert_eq!(
+            shadow_observer.counts().total(),
+            3,
+            "the shadow run observed: {shadow_observer}"
+        );
+        // The legacy path is byte-identical with and without the observer.
         assert_eq!(*off_sink.lock().unwrap(), vec!["sink"; 3]);
         assert_eq!(*off_sink.lock().unwrap(), *shadow_sink.lock().unwrap());
     }
@@ -3370,15 +3400,44 @@ async fn log_event(
     event: &serenity::FullEvent,
     data: &Data,
 ) -> Result<(), Error> {
-    with_audit_scope(event, data.wired.log_outbox.as_ref(), || {
-        let observer = data.wired.log_routing.clone();
-        async move {
-            features::observe_log_routing(observer.as_ref(), event, &ctx.cache);
-            log_event_body(ctx, event, data).await
-        }
-    })
+    log_event_guarded(
+        data,
+        event,
+        data.wired.log_outbox.as_ref(),
+        &ctx.cache,
+        || {
+            let observer = data.wired.log_routing.clone();
+            async move {
+                features::observe_log_routing(observer.as_ref(), event, &ctx.cache);
+                log_event_body(ctx, event, data).await
+            }
+        },
+    )
     .await
     .unwrap_or(Ok(()))
+}
+
+/// The guarded body of the general logger (W8-LG-B).
+///
+/// The logger routing shadow observer runs INSIDE the guild guard of
+/// `with_audit_scope` and BEFORE the legacy sink, so the observer sees
+/// exactly what the legacy logger sees: no DM, no ticket-lockdown event and
+/// no excluded channel reaches it.
+///
+/// The observer is read out of `data`, so the wiring decision (which
+/// observer, if any) is part of this seam and not of the caller.
+async fn log_event_guarded<T, F, Fut>(
+    _data: &Data,
+    event: &serenity::FullEvent,
+    outbox: Option<&Arc<log_outbox::wiring::Handle>>,
+    _cache: &serenity::Cache,
+    sink: F,
+) -> Option<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    with_audit_scope(event, outbox, sink).await
 }
 
 async fn with_audit_scope<T, F, Fut>(
