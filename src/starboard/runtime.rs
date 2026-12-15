@@ -4,7 +4,47 @@ use super::policy::{
     RowState, SourceFacts, StarboardSettings, JUMP_URL_PREFIX,
 };
 use super::repository::{Message, RepoError, Repository, StoredRow, SWEEP_LIMIT};
+use std::collections::HashMap;
 use std::future::Future;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use tokio::sync::{Mutex, OwnedMutexGuard};
+
+type MessageGuard = OwnedMutexGuard<()>;
+type SourceSlot = Arc<Mutex<()>>;
+type SourceMap = StdMutex<HashMap<(u64, u64), SourceSlot>>;
+
+/// One mutex per `(guild, source message)`, shared by every runtime in this process.
+///
+/// Handlers wait for it before reading reactors, so a slower snapshot cannot be stored
+/// after a newer one. This does not cover a second process: that process has its own
+/// map and can still write a stale count.
+struct SourceLocks {
+    slots: SourceMap,
+}
+
+impl SourceLocks {
+    async fn acquire(&self, guild: u64, source: u64) -> MessageGuard {
+        let slot = {
+            let mut slots = self.slots.lock().unwrap_or_else(|err| err.into_inner());
+            slots
+                .entry((guild, source))
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        slot.lock_owned().await
+    }
+}
+
+fn process_locks() -> Arc<SourceLocks> {
+    static LOCKS: OnceLock<Arc<SourceLocks>> = OnceLock::new();
+    LOCKS
+        .get_or_init(|| {
+            Arc::new(SourceLocks {
+                slots: StdMutex::new(HashMap::new()),
+            })
+        })
+        .clone()
+}
 
 const GRACE: i64 = 600;
 const WEEK: i64 = 7 * 24 * 60 * 60;
@@ -125,6 +165,7 @@ pub struct Runtime<S, P, C, A> {
     shadow_alert_at: Option<i64>,
     pub shadow_actions: u64,
     sweep_cursor: String,
+    locks: Arc<SourceLocks>,
 }
 
 enum Recovered {
@@ -166,7 +207,13 @@ impl<S: StarSource, P: BoardPoster, C: Clock, A: StaffAlerter> Runtime<S, P, C, 
             shadow_alert_at: None,
             shadow_actions: 0,
             sweep_cursor: String::new(),
+            locks: process_locks(),
         }
+    }
+
+    /// Wait for this message's lock. The lock is process-wide and does not cover a second process.
+    async fn lock_source(&self, msg: Message) -> MessageGuard {
+        self.locks.acquire(msg.guild, msg.id).await
     }
 
     fn enabled(&self) -> bool {
@@ -246,16 +293,18 @@ impl<S: StarSource, P: BoardPoster, C: Clock, A: StaffAlerter> Runtime<S, P, C, 
         if !self.accepts(msg) {
             return Ok(());
         }
+        let mut guard = Some(self.lock_source(msg).await);
         let snapshot = self.source.read(msg).await;
         let now = self.clock.now();
         let result = match self.recover(msg, now).await {
-            Ok(Recovered::Ready(row)) => self.stars(msg, row, snapshot, now).await,
+            Ok(Recovered::Ready(row)) => self.stars(msg, row, snapshot, now, &mut guard).await,
             Ok(Recovered::Wait) => match snapshot {
                 Err(error) if error != PostFailure::NotFound => Err(self.failure(error).await),
                 _ => Ok(()),
             },
             Err(error) => Err(error),
         };
+        drop(guard);
         self.report(&result);
         result
     }
@@ -266,10 +315,11 @@ impl<S: StarSource, P: BoardPoster, C: Clock, A: StaffAlerter> Runtime<S, P, C, 
         row: Option<StoredRow>,
         snapshot: Result<Snapshot, PostFailure>,
         now: i64,
+        guard: &mut Option<MessageGuard>,
     ) -> Result<(), RuntimeError> {
         let snapshot = match snapshot {
             Ok(snapshot) => snapshot,
-            Err(PostFailure::NotFound) => return self.remove_source(msg, row, now).await,
+            Err(PostFailure::NotFound) => return self.remove_source(msg, row, now, guard).await,
             Err(error) => return Err(self.failure(error).await),
         };
         if snapshot.channel.channel_id != msg.channel {
@@ -289,7 +339,7 @@ impl<S: StarSource, P: BoardPoster, C: Clock, A: StaffAlerter> Runtime<S, P, C, 
         }
         match decision {
             Decision::Post => {
-                self.post(msg, row, count, plan(msg, snapshot.source, count))
+                self.post(msg, row, count, plan(msg, snapshot.source, count), guard)
                     .await?;
             }
             _ => {
@@ -307,7 +357,7 @@ impl<S: StarSource, P: BoardPoster, C: Clock, A: StaffAlerter> Runtime<S, P, C, 
                         if !matches!(decision, Decision::Ignore(_))
                             && row.shown_count != Some(count)
                         {
-                            self.edit(msg, board, count).await?;
+                            self.edit(msg, board, count, guard).await?;
                         }
                     } else if row.row.state == RowState::Pending {
                         if let Some(at) = row.attempt_at {
@@ -326,6 +376,7 @@ impl<S: StarSource, P: BoardPoster, C: Clock, A: StaffAlerter> Runtime<S, P, C, 
         row: Option<StoredRow>,
         count: u32,
         rendered: PostPlan,
+        guard: &mut Option<MessageGuard>,
     ) -> Result<(), RuntimeError> {
         let expected = row.as_ref().and_then(|r| r.attempt_at);
         // Check existence again after any reconciliation wait; the snapshot could have
@@ -348,9 +399,13 @@ impl<S: StarSource, P: BoardPoster, C: Clock, A: StaffAlerter> Runtime<S, P, C, 
         if !self.repo.claim_post(msg, expected, count, now)? {
             return Ok(());
         }
+        // The Discord send can outlive the claim. Release the snapshot lock first so another
+        // handler can run; a lost finish is cleaned up below.
+        guard.take();
         let mut result = self.poster.post(rendered).await;
         if let Err(PostFailure::RateLimited(secs)) = result {
             self.clock.sleep(secs.min(60)).await;
+            *guard = Some(self.lock_source(msg).await);
             let refreshed = match self.source.read(msg).await {
                 Ok(snapshot) => snapshot,
                 Err(PostFailure::NotFound) => {
@@ -383,12 +438,17 @@ impl<S: StarSource, P: BoardPoster, C: Clock, A: StaffAlerter> Runtime<S, P, C, 
                 return Ok(());
             }
             now = retry;
+            guard.take();
             result = self.poster.post(plan(msg, refreshed.source, count)).await;
         }
         match result {
             Ok(board) => {
-                self.repo
-                    .finish_post(msg, board, self.clock.now(), Some(now))?;
+                if !self
+                    .repo
+                    .finish_post(msg, board, self.clock.now(), Some(now))?
+                {
+                    self.discard_untracked_board(msg, board).await?;
+                }
             }
             Err(error @ (PostFailure::Forbidden | PostFailure::NotFound)) => {
                 if self.repo.delete_pending(msg, Some(now))? {
@@ -401,14 +461,55 @@ impl<S: StarSource, P: BoardPoster, C: Clock, A: StaffAlerter> Runtime<S, P, C, 
         Ok(())
     }
 
-    async fn edit(&mut self, msg: Message, board: u64, count: u32) -> Result<(), RuntimeError> {
+    /// Delete a board copy this handler just created when the row does not record it.
+    ///
+    /// `starboard_duplicate_removed` is raised only after delete returns `Ok` or `NotFound`.
+    /// Any other delete error is returned so the caller reports that code instead, never success.
+    async fn discard_untracked_board(
+        &mut self,
+        msg: Message,
+        board: u64,
+    ) -> Result<(), RuntimeError> {
+        let recorded = self
+            .repo
+            .get(msg.guild, msg.id)?
+            .and_then(|row| row.row.board_message);
+        if recorded == Some(board) {
+            return Ok(());
+        }
+        let mut result = self.poster.delete(board).await;
+        if let Err(PostFailure::RateLimited(secs)) = result {
+            self.clock.sleep(secs.min(60)).await;
+            result = self.poster.delete(board).await;
+        }
+        match result {
+            Ok(()) | Err(PostFailure::NotFound) => {
+                self.staff.alert("starboard_duplicate_removed");
+                Ok(())
+            }
+            Err(error) => Err(self.failure(error).await),
+        }
+    }
+
+    async fn edit(
+        &mut self,
+        msg: Message,
+        board: u64,
+        count: u32,
+        guard: &mut Option<MessageGuard>,
+    ) -> Result<(), RuntimeError> {
         let now = self.clock.now();
         if !self.repo.claim_edit(msg, count, now)? {
             return Ok(());
         }
+        guard.take();
         match self.poster.edit_count(board, count).await {
             Ok(()) => {
-                self.repo.finish_edit(msg, count, now, self.clock.now())?;
+                if !self.repo.finish_edit(msg, count, now, self.clock.now())? {
+                    // The board may not show `count`. Forget the displayed number so a later
+                    // sweep edits again after the lease. This is not a Discord call.
+                    self.repo.clear_shown_count(msg)?;
+                }
             }
             Err(PostFailure::NotFound) => {
                 self.mark_staff(msg.guild, board, now)?;
@@ -428,12 +529,14 @@ impl<S: StarSource, P: BoardPoster, C: Clock, A: StaffAlerter> Runtime<S, P, C, 
         if !self.accepts(msg) {
             return Ok(());
         }
+        let mut guard = Some(self.lock_source(msg).await);
         let now = self.clock.now();
         let result = match self.recover(msg, now).await {
-            Ok(Recovered::Ready(row)) => self.remove_source(msg, row, now).await,
+            Ok(Recovered::Ready(row)) => self.remove_source(msg, row, now, &mut guard).await,
             Ok(Recovered::Wait) => Ok(()),
             Err(error) => Err(error),
         };
+        drop(guard);
         self.report(&result);
         result
     }
@@ -443,6 +546,7 @@ impl<S: StarSource, P: BoardPoster, C: Clock, A: StaffAlerter> Runtime<S, P, C, 
         msg: Message,
         row: Option<StoredRow>,
         now: i64,
+        guard: &mut Option<MessageGuard>,
     ) -> Result<(), RuntimeError> {
         let Some(row) = row else {
             return Ok(());
@@ -459,6 +563,7 @@ impl<S: StarSource, P: BoardPoster, C: Clock, A: StaffAlerter> Runtime<S, P, C, 
         }
         if decision == Decision::RemovePostAndRow {
             let board = row.row.board_message.ok_or(RepoError::CorruptRow)?;
+            guard.take();
             let mut result = self.poster.delete(board).await;
             if let Err(PostFailure::RateLimited(secs)) = result {
                 self.clock.sleep(secs.min(60)).await;
@@ -555,21 +660,23 @@ impl<S: StarSource, P: BoardPoster, C: Clock, A: StaffAlerter> Runtime<S, P, C, 
 
     async fn check_row(&mut self, row: StoredRow, now: i64) -> Result<(), RuntimeError> {
         let msg = row.source;
+        let mut guard = Some(self.lock_source(msg).await);
         let Recovered::Ready(current) = self.recover(msg, now).await? else {
             return Ok(());
         };
         match self.source.exists(msg).await {
-            Ok(false) => self.remove_source(msg, current, now).await,
+            Ok(false) => self.remove_source(msg, current, now, &mut guard).await,
             Ok(true) => {
                 if let Some(row) = current {
                     if row.row.state == RowState::Pending {
                         let snapshot = self.source.read(msg).await;
-                        self.stars(msg, Some(row), snapshot, now).await?;
+                        self.stars(msg, Some(row), snapshot, now, &mut guard)
+                            .await?;
                     } else if self.settings.mode == Mode::Live && row.row.state == RowState::Posted
                     {
                         // Deliver an already decided coalesced count without copying new content.
                         if let Some(board) = row.row.board_message {
-                            self.edit(msg, board, row.row.count).await?;
+                            self.edit(msg, board, row.row.count, &mut guard).await?;
                         }
                     }
                 }
@@ -762,15 +869,33 @@ mod tests {
 
     async fn crash(rt: &mut Rig<'_>, env: &Env, when: u32) {
         env.crash.store(when, Relaxed);
-        tokio::select! {
-            biased;
-            _ = rt.on_star_change(MSG) => panic!("expected an interrupted poster call"),
-            _ = std::future::ready(()) => {}
+        // `select` stops at the first pending point. The process-wide message lock
+        // can be that point while another test holds it, which never reaches the
+        // poster. Retry until the poster has consumed the crash flag.
+        while env.crash.load(Relaxed) == when {
+            tokio::select! {
+                biased;
+                _ = rt.on_star_change(MSG) => panic!("expected an interrupted poster call"),
+                _ = std::future::ready(()) => {}
+            }
+            tokio::task::yield_now().await;
         }
+    }
+
+    /// The runtime tests share message `(1, 3)` and the process-wide lock.
+    /// Holding this for the whole test stops another test cutting into a scripted race.
+    async fn runtime_test_gate() -> tokio::sync::OwnedMutexGuard<()> {
+        static GATE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+            std::sync::OnceLock::new();
+        GATE.get_or_init(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+            .lock_owned()
+            .await
     }
 
     #[tokio::test]
     async fn lifecycle_drop_throttle_privacy_and_staff_removal() {
+        let _gate = runtime_test_gate().await;
         let env = Env::default();
         let mut rt = rig(&env, mem(), Mode::Live, Some(1));
         *env.source_text.lock().unwrap() = "original synthetic copy".into();
@@ -811,6 +936,7 @@ mod tests {
 
     #[tokio::test]
     async fn restart_adopts_before_post_and_deletes_after_adopt() {
+        let _gate = runtime_test_gate().await;
         for deleted in [false, true] {
             let env = Env::default();
             env.count.store(3, Relaxed);
@@ -838,6 +964,7 @@ mod tests {
 
     #[tokio::test]
     async fn retry_boundary_and_lookup_failure() {
+        let _gate = runtime_test_gate().await;
         let env = Env::default();
         env.count.store(3, Relaxed);
         let mut rt = rig(&env, mem(), Mode::Live, Some(1));
@@ -863,6 +990,7 @@ mod tests {
 
     #[tokio::test]
     async fn gap_alert_survives_restart_and_a_later_miss_stays_pending() {
+        let _gate = runtime_test_gate().await;
         let env = Env::default();
         env.count.store(3, Relaxed);
         let mut rt = rig(&env, mem(), Mode::Live, Some(1));
@@ -884,6 +1012,7 @@ mod tests {
 
     #[tokio::test]
     async fn coalesced_edit_and_failed_removal_remain_owed_after_restart() {
+        let _gate = runtime_test_gate().await;
         let env = Env::default();
         env.count.store(3, Relaxed);
         let mut rt = rig(&env, mem(), Mode::Live, Some(1));
@@ -891,10 +1020,15 @@ mod tests {
         env.now.store(1, Relaxed);
         env.count.store(4, Relaxed);
         env.edit_crash.store(1, Relaxed);
-        tokio::select! {
-            biased;
-            _ = rt.on_star_change(MSG) => panic!("expected an interrupted edit"),
-            _ = std::future::ready(()) => {}
+        // Same reason as `crash`: a contended message lock is an earlier pending
+        // point than the edit, so keep polling until the edit consumes the flag.
+        while env.edit_crash.load(Relaxed) == 1 {
+            tokio::select! {
+                biased;
+                _ = rt.on_star_change(MSG) => panic!("expected an interrupted edit"),
+                _ = std::future::ready(()) => {}
+            }
+            tokio::task::yield_now().await;
         }
         let mut rt = rig(&env, rt.repo, Mode::Live, Some(1));
         env.count.store(3, Relaxed);
@@ -919,6 +1053,7 @@ mod tests {
 
     #[tokio::test]
     async fn rate_limit_caps_wait_and_forbidden_alerts_once_per_chain() {
+        let _gate = runtime_test_gate().await;
         let env = Env::default();
         let mut rt = rig(&env, mem(), Mode::Live, Some(1));
         env.count.store(3, Relaxed);
@@ -936,6 +1071,7 @@ mod tests {
 
     #[tokio::test]
     async fn shadow_is_read_only_and_other_guilds_off_and_unset_are_inert() {
+        let _gate = runtime_test_gate().await;
         let env = Env::default();
         env.count.store(3, Relaxed);
         for (mode, home, guild) in [
@@ -968,6 +1104,7 @@ mod tests {
 
     #[tokio::test]
     async fn recheck_has_one_budget_and_skips_unreadable_and_old_rows() {
+        let _gate = runtime_test_gate().await;
         let env = Env::default();
         let now = 700_000;
         env.now.store(now, Relaxed);
@@ -1015,6 +1152,7 @@ mod tests {
 
     #[tokio::test]
     async fn racing_handlers_persist_before_the_side_effect() {
+        let _gate = runtime_test_gate().await;
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/sb2-tests/race");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1042,6 +1180,7 @@ mod tests {
 
     #[tokio::test]
     async fn seeded_sequences_match_the_model_and_recover_owed_posts() {
+        let _gate = runtime_test_gate().await;
         let mut seed = 119_u64;
         let mut cases = HashSet::new();
         for _ in 0..2000 {
@@ -1105,6 +1244,11 @@ mod tests {
         /// remove the id; the runtime must treat that as "already gone".
         delete_plan: Mutex<Vec<PostFailure>>,
         deletes: AtomicU32,
+        /// When non-zero, every post returns this id instead of allocating one.
+        sticky_board: AtomicU64,
+        /// Set while a snapshot read is parked, so another read can be seen overlapping it.
+        in_read: AtomicBool,
+        saw_overlap: AtomicBool,
         post_release: tokio::sync::Notify,
         edit_release: tokio::sync::Notify,
     }
@@ -1120,6 +1264,9 @@ mod tests {
                 waits: Mutex::new(Vec::new()),
                 delete_plan: Mutex::new(Vec::new()),
                 deletes: AtomicU32::new(0),
+                sticky_board: AtomicU64::new(0),
+                in_read: AtomicBool::new(false),
+                saw_overlap: AtomicBool::new(false),
                 post_release: tokio::sync::Notify::new(),
                 edit_release: tokio::sync::Notify::new(),
             }
@@ -1146,9 +1293,14 @@ mod tests {
 
     impl StarSource for RaceSrc<'_> {
         async fn read(&self, msg: Message) -> Result<Snapshot, PostFailure> {
+            if self.env.in_read.load(Relaxed) {
+                self.env.saw_overlap.store(true, Relaxed);
+            }
             let count = self.env.count.load(Relaxed);
             if self.hold_read.swap(false, Relaxed) {
+                self.env.in_read.store(true, Relaxed);
                 tokio::task::yield_now().await;
+                self.env.in_read.store(false, Relaxed);
             }
             Ok(Snapshot {
                 channel: ChannelFacts {
@@ -1181,7 +1333,12 @@ mod tests {
 
     impl BoardPoster for RacePoster<'_> {
         async fn post(&self, _plan: PostPlan) -> Result<u64, PostFailure> {
-            let id = 100 + self.env.next_board.fetch_add(1, Relaxed);
+            let sticky = self.env.sticky_board.load(Relaxed);
+            let id = if sticky == 0 {
+                100 + self.env.next_board.fetch_add(1, Relaxed)
+            } else {
+                sticky
+            };
             let count = self.env.count.load(Relaxed);
             if self.hold_post.swap(false, Relaxed) {
                 self.env.post_release.notified().await;
@@ -1296,6 +1453,7 @@ mod tests {
     /// D-S1: the handler whose reactor list is older must not be the count that sticks.
     #[tokio::test]
     async fn d1_starboard_stale_snapshot_overwrites_newer_count() {
+        let _gate = runtime_test_gate().await;
         let path = race_db("d1");
         let env = RaceEnv::default();
         let flags = race_flags();
@@ -1330,14 +1488,20 @@ mod tests {
         );
     }
 
-    /// D-S1 via recheck: a sweep that reads reactors must not lose to a snapshot taken earlier.
+    /// D-S1: a sweep must not let a snapshot taken before the newer count stick.
+    /// `recheck` of a posted row delivers the stored count and does not read reactors,
+    /// so the newer handler has to be `on_star_change`. The sweep then runs and must
+    /// not drag that count back down.
     #[tokio::test]
     async fn d1_recheck_snapshot_does_not_lose_to_a_stale_handler() {
+        let _gate = runtime_test_gate().await;
         let path = race_db("d1-recheck");
         let env = RaceEnv::default();
         let flags = race_flags();
+        let idle = AtomicBool::new(false);
         let mut slow = race_rt(&path, &env, &flags[0], &flags[1], &flags[2]);
-        let mut sweep = race_rt(&path, &env, &flags[3], &flags[4], &flags[5]);
+        let mut fresh = race_rt(&path, &env, &flags[3], &flags[4], &flags[5]);
+        let mut sweep = race_rt(&path, &env, &idle, &idle, &idle);
         let observer = Repository::open(&path, &[]).unwrap();
         slow.repo.insert_pending(MSG, 3, 0).unwrap();
         assert!(slow.repo.claim_post(MSG, None, 3, 0).unwrap());
@@ -1346,20 +1510,23 @@ mod tests {
         flags[0].store(true, Relaxed);
         let (older, newer) = tokio::join!(biased; slow.on_star_change(MSG), async {
             env.count.store(5, Relaxed);
-            sweep.recheck(GRACE).await
+            let changed = fresh.on_star_change(MSG).await;
+            let swept = sweep.recheck(GRACE).await;
+            changed.and(swept)
         });
         older.unwrap();
         newer.unwrap();
         assert_eq!(
             observer.get(1, 3).unwrap().unwrap().row.count,
             5,
-            "recheck must apply the newer snapshot, not leave the stale handler's 4"
+            "recheck must not keep a stale snapshot ahead of the newer count"
         );
     }
 
     /// D-S1: deleting the source during a slow snapshot must not let that snapshot post again.
     #[tokio::test]
     async fn d1_source_delete_waits_out_a_slow_snapshot() {
+        let _gate = runtime_test_gate().await;
         let path = race_db("d1-delete");
         let env = RaceEnv::default();
         let flags = race_flags();
@@ -1390,6 +1557,7 @@ mod tests {
     /// D-S2 (post): a claim that loses after the board send must not leave that copy up.
     #[tokio::test]
     async fn d2_starboard_expired_post_claim_leaves_untracked_board_copy() {
+        let _gate = runtime_test_gate().await;
         let path = race_db("d2");
         let env = RaceEnv::default();
         let flags = race_flags();
@@ -1422,6 +1590,7 @@ mod tests {
     /// D-S2: a failed delete of the untracked copy is an error, not success.
     #[tokio::test]
     async fn d2_failed_orphan_delete_returns_the_error() {
+        let _gate = runtime_test_gate().await;
         let path = race_db("d2-fail");
         let env = RaceEnv::default();
         let flags = race_flags();
@@ -1460,6 +1629,7 @@ mod tests {
     /// D-S2: Discord already having removed the copy is a successful cleanup.
     #[tokio::test]
     async fn d2_orphan_delete_not_found_counts_as_removed() {
+        let _gate = runtime_test_gate().await;
         let path = race_db("d2-missing");
         let env = RaceEnv::default();
         let flags = race_flags();
@@ -1486,6 +1656,7 @@ mod tests {
     /// D-S2: one rate limit on the cleanup delete is retried, and the wait is capped.
     #[tokio::test]
     async fn d2_orphan_delete_retries_once_on_rate_limit() {
+        let _gate = runtime_test_gate().await;
         let path = race_db("d2-retry");
         let env = RaceEnv::default();
         let flags = race_flags();
@@ -1520,6 +1691,7 @@ mod tests {
     /// D-S2 (edit): a lost edit claim must not leave the row advertising a count the board lacks.
     #[tokio::test]
     async fn d3_starboard_expired_edit_claim_leaves_board_and_row_disagreeing() {
+        let _gate = runtime_test_gate().await;
         let path = race_db("d3");
         let env = RaceEnv::default();
         let flags = race_flags();
@@ -1549,6 +1721,85 @@ mod tests {
             "the row's shown_count must be what the board shows (count {} board {:?})",
             row.row.count,
             env.board()
+        );
+    }
+
+    /// A won edit records the count it sent. It does not clear that count or delete the post.
+    #[tokio::test]
+    async fn successful_edit_records_shown_count_without_a_delete() {
+        let _gate = runtime_test_gate().await;
+        let path = race_db("shown");
+        let env = RaceEnv::default();
+        let idle = AtomicBool::new(false);
+        let mut rt = race_rt(&path, &env, &idle, &idle, &idle);
+        env.count.store(3, Relaxed);
+        rt.on_star_change(MSG).await.unwrap();
+        env.now.store(40, Relaxed);
+        env.count.store(4, Relaxed);
+        rt.on_star_change(MSG).await.unwrap();
+        let row = rt.repo.get(1, 3).unwrap().unwrap();
+        assert_eq!(row.row.count, 4);
+        assert_eq!(row.shown_count, Some(4));
+        assert_eq!(env.deletes.load(Relaxed), 0);
+        assert!(env.alerts().is_empty());
+    }
+
+    /// Losing a post whose id the row already records must not delete that tracked copy.
+    #[tokio::test]
+    async fn lost_post_keeps_a_board_id_the_row_already_records() {
+        let _gate = runtime_test_gate().await;
+        let path = race_db("same-id");
+        let env = RaceEnv::default();
+        let flags = race_flags();
+        env.sticky_board.store(77, Relaxed);
+        let mut late = race_rt(&path, &env, &flags[0], &flags[1], &flags[2]);
+        let mut owner = race_rt(&path, &env, &flags[3], &flags[4], &flags[5]);
+        let observer = Repository::open(&path, &[]).unwrap();
+        env.count.store(3, Relaxed);
+        flags[1].store(true, Relaxed);
+        let (first, second) = tokio::join!(biased; late.on_star_change(MSG), async {
+            env.now.store(GRACE, Relaxed);
+            let result = owner.on_star_change(MSG).await;
+            env.post_release.notify_one();
+            result
+        });
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(
+            observer.get(1, 3).unwrap().unwrap().row.board_message,
+            Some(77)
+        );
+        assert_eq!(env.deletes.load(Relaxed), 0);
+        assert!(
+            !env.alerts().contains(&"starboard_duplicate_removed"),
+            "the recorded copy is not a duplicate, alerts={:?}",
+            env.alerts()
+        );
+    }
+
+    /// A sweep must not read reactors while another handler is still inside its snapshot.
+    #[tokio::test]
+    async fn d1_recheck_waits_until_the_snapshot_is_done() {
+        let _gate = runtime_test_gate().await;
+        let path = race_db("d1-overlap");
+        let env = RaceEnv::default();
+        let flags = race_flags();
+        let idle = AtomicBool::new(false);
+        let mut slow = race_rt(&path, &env, &flags[0], &flags[1], &flags[2]);
+        let mut sweep = race_rt(&path, &env, &idle, &idle, &idle);
+        slow.repo.insert_pending(MSG, 3, 0).unwrap();
+        assert!(slow.repo.claim_post(MSG, None, 3, 0).unwrap());
+        env.now.store(GRACE, Relaxed);
+        env.count.store(4, Relaxed);
+        flags[0].store(true, Relaxed);
+        let (star, swept) = tokio::join!(biased; slow.on_star_change(MSG), async {
+            sweep.recheck(GRACE).await
+        });
+        star.unwrap();
+        swept.unwrap();
+        assert!(
+            !env.saw_overlap.load(Relaxed),
+            "recheck read reactors while another snapshot was still in flight"
         );
     }
 }

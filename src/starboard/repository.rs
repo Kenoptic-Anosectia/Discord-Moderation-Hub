@@ -308,6 +308,17 @@ impl Repository {
         )
     }
 
+    /// Drop the remembered display after a lost edit, so a later sweep can send it again.
+    ///
+    /// Only a posted row is changed. `true` means that row was updated, not that the board already matches.
+    pub fn clear_shown_count(&self, msg: Message) -> Result<bool, RepoError> {
+        self.change(
+            "UPDATE starboard_rows SET shown_count=NULL
+             WHERE guild=?1 AND source_message=?2 AND source_channel=?3 AND state='posted'",
+            params![id(msg.guild)?, id(msg.id)?, id(msg.channel)?],
+        )
+    }
+
     pub fn defer_edit(&self, msg: Message, claim: i64, not_before: i64) -> Result<bool, RepoError> {
         self.change(
             "UPDATE starboard_rows SET edit_at=MAX(edit_at, ?4) WHERE guild=?1 AND source_message=?2
@@ -435,5 +446,38 @@ mod tests {
             assert!(!format!("{err:?}").contains(value));
             repo.connection().execute("UPDATE starboard_rows SET state='pending', source_channel='2' WHERE guild='7777777'", []).unwrap();
         }
+    }
+
+    #[test]
+    fn clear_shown_count_only_updates_a_posted_row() {
+        let repo = Repository::open(":memory:", &[]).unwrap();
+        let pending = Message {
+            guild: 1,
+            channel: 2,
+            id: 3,
+        };
+        assert!(repo.insert_pending(pending, 4, 10).unwrap());
+        assert!(!repo.clear_shown_count(pending).unwrap());
+        let posted = Message {
+            guild: 1,
+            channel: 2,
+            id: 4,
+        };
+        assert!(repo.insert_pending(posted, 4, 10).unwrap());
+        assert!(repo.mark_posted(posted, 40, 11).unwrap());
+        assert_eq!(repo.get(1, 4).unwrap().unwrap().shown_count, Some(4));
+        assert!(repo.clear_shown_count(posted).unwrap());
+        assert_eq!(repo.get(1, 4).unwrap().unwrap().shown_count, None);
+        let removed = Message {
+            guild: 1,
+            channel: 2,
+            id: 5,
+        };
+        assert!(repo.insert_pending(removed, 6, 13).unwrap());
+        assert!(repo.mark_posted(removed, 50, 14).unwrap());
+        assert_eq!(repo.get(1, 5).unwrap().unwrap().shown_count, Some(6));
+        assert!(repo.mark_removed_by_staff(removed, 50, 15).unwrap());
+        assert!(!repo.clear_shown_count(removed).unwrap());
+        assert_eq!(repo.get(1, 5).unwrap().unwrap().shown_count, Some(6));
     }
 }
