@@ -1522,6 +1522,9 @@ mod tests {
         fail_clear: Option<RepoError>,
         /// Set to fail only `update_menu`.
         fail_update: Option<RepoError>,
+        /// How many more `update_menu` calls report a changed row before the
+        /// write lands.
+        changes_left: Mutex<usize>,
         calls: Mutex<Vec<String>>,
     }
 
@@ -1744,6 +1747,13 @@ mod tests {
             if let Some(error) = self.fail_update {
                 return Err(error);
             }
+            // The row changed under the read: the caller reads it again.
+            let mut changes = self.changes_left.lock().unwrap();
+            if *changes > 0 {
+                *changes -= 1;
+                return Err(RepoError::MenuChanged);
+            }
+            drop(changes);
             if let Some(error) = self.fail {
                 return Err(error);
             }
@@ -4825,5 +4835,47 @@ mod tests {
         store.menus.lock().unwrap()[0].max_select = 3;
         let outcome = edit(&store, &settings(), &edit_req("main", None, Some(1))).await;
         assert_eq!(outcome, Outcome::new(Code::InvalidMode));
+    }
+
+    #[tokio::test]
+    async fn a_change_that_lost_the_first_race_is_written_again_and_lands() {
+        let mut store = FakeStore::new();
+        seed_multi(&store, "main").await;
+        // The first write loses the race; the second one lands.
+        *store.changes_left.lock().unwrap() = 1;
+        let outcome = edit(&store, &settings(), &edit_req("main", None, Some(1))).await;
+        assert_eq!(
+            outcome,
+            Outcome::new(Code::MenuUpdated),
+            "the change is written again after the lost race"
+        );
+        // The change really landed.
+        assert_eq!(store.menu(GUILD, "main").unwrap().max_select, 1);
+        // The write was tried twice: once lost, once won.
+        let writes = store
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("update_menu"))
+            .count();
+        assert_eq!(writes, 2, "the lost race is written again");
+    }
+
+    #[tokio::test]
+    async fn a_change_that_lost_every_race_is_reported_as_busy_and_not_as_a_missing_menu() {
+        let mut store = FakeStore::new();
+        seed_multi(&store, "main").await;
+        // Every write loses the race, up to and past the number of attempts.
+        *store.changes_left.lock().unwrap() = MAX_EDIT_ATTEMPTS + 5;
+        let outcome = edit(&store, &settings(), &edit_req("main", None, Some(1))).await;
+        assert_eq!(outcome, Outcome::new(Code::Busy));
+        // The write was tried exactly as often as the card allows.
+        let writes = store
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("update_menu"))
+            .count();
+        assert_eq!(writes, MAX_EDIT_ATTEMPTS);
+        // The row is untouched.
+        assert_eq!(store.menu(GUILD, "main").unwrap().max_select, 3);
     }
 }
