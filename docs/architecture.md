@@ -378,7 +378,7 @@ logger's privacy guard said no, and a refused feature-lane event still reaches t
    (`src/main.rs:4268-4302`).
 7. **Shadow only, not live:** inside the guarded logger sink — after the ticket guard, the
    exclusion gate and the guild guard — the logger routing observer counts what the router
-   *would* do (`src/main.rs:3453`, `src/features.rs`: `compose_log_routing`). It owns **no
+   *would* do (`src/main.rs:3445`, `src/features.rs`: `compose_log_routing`). It owns **no
    sender**: no writer, no HTTP client and no database handle, so it never posts to Discord
    and never writes to SQLite, and the legacy logging path and its message order are
    unchanged. `LOGROUTE_MODE=live` is refused with the code `mode_not_supported`; only
