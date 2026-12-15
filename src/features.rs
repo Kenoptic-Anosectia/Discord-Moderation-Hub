@@ -1621,6 +1621,141 @@ where
     })
 }
 
+
+// ---------------------------------------------------------------------------
+// The log routing shadow composition (W8-LG-B)
+// ---------------------------------------------------------------------------
+
+/// The log routing feature, as planned from the settings (W8-LG-B).
+///
+/// The plan exists only for a valid `shadow` mode with a usable home guild.
+/// `live` is refused and `off` is silent, so the plan is never a live plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogRoutingPlan {
+    /// The parsed `LOGROUTE_*` keys.
+    pub settings: crate::log_routing::policy::RouteSettings,
+    /// `GUILD_ID`: the one guild the observer watches.
+    pub home_guild: u64,
+}
+
+/// The outcome of planning the log routing feature (W8-LG-B).
+///
+/// The plan and the lines travel together, so a caller cannot compose an
+/// observer without also being able to print why one was not composed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogRoutingOutcome {
+    /// The plan, present only for a valid shadow with a usable home guild.
+    pub plan: Option<LogRoutingPlan>,
+    /// Start-up lines: states and stable codes. Never an id, a value or a name.
+    pub lines: Vec<String>,
+}
+
+/// The shadow observer of the log router (W8-LG-B).
+///
+/// The observer owns NO sender: it has no writer, no HTTP client, no serenity
+/// type and no database handle, so it can never post to Discord and can never
+/// write to SQLite. It counts what the pure policy would have done.
+#[derive(Debug)]
+pub struct LogRoutingObserver {
+    settings: crate::log_routing::policy::RouteSettings,
+    counter: Mutex<crate::log_routing::shadow::ShadowCounter>,
+}
+
+impl LogRoutingObserver {
+    /// A new observer for the given settings.
+    pub fn new(settings: crate::log_routing::policy::RouteSettings) -> Self {
+        let mode = settings.mode();
+        Self {
+            settings,
+            counter: Mutex::new(crate::log_routing::shadow::ShadowCounter::new(mode)),
+        }
+    }
+
+    /// Whether the observer observes and emits at all.
+    pub fn is_active(&self) -> bool {
+        self.counter.lock().unwrap().is_active()
+    }
+
+    /// Observes one event.
+    ///
+    /// The facts are mapped by the pure mapper and decided by the pure policy;
+    /// the observer only counts the decision.
+    pub fn observe(&self, facts: &crate::log_routing::events::EventFacts) {
+        let mut counter = self.counter.lock().unwrap();
+        let mapped = crate::log_routing::events::map(facts);
+        let Some(context) = mapped.context() else {
+            return;
+        };
+        let Some(event) = mapped.event() else {
+            return;
+        };
+        let decision = crate::log_routing::policy::decide(&self.settings, event, &context);
+        counter.observe(decision);
+    }
+
+    /// The counts collected so far in the open hour.
+    pub fn counts(&self) -> crate::log_routing::shadow::Counts {
+        self.counter.lock().unwrap().counts().clone()
+    }
+
+    /// The aggregate of the hour that ended, if a new hour started.
+    pub fn aggregate(&self, now: i64) -> Option<crate::log_routing::shadow::Aggregate> {
+        self.counter.lock().unwrap().aggregate(now)
+    }
+}
+
+/// The composed log routing observer: the one observer the plan asked for.
+#[derive(Clone, Debug)]
+pub struct LogRoutingComposition {
+    observer: Arc<LogRoutingObserver>,
+}
+
+impl LogRoutingComposition {
+    /// The observer of the composition.
+    pub fn observer(&self) -> &Arc<LogRoutingObserver> {
+        &self.observer
+    }
+}
+
+impl fmt::Display for LogRoutingObserver {
+    /// The counts of the open hour, as `would_send=<n>` and one
+    /// `drop:<reason>=<n>` per drop reason that was counted.
+    ///
+    /// The line carries counts and stable codes only: no channel id, no user
+    /// id, no name and no message text.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let counts = self.counts();
+        let mut parts = vec![format!(
+            "would_send={}",
+            counts.would_send()
+        )];
+        for (outcome, count) in counts.outcomes() {
+            if let crate::log_routing::shadow::Outcome::Drop(reason) = outcome {
+                parts.push(format!("drop:{}={}", reason.code(), count));
+            }
+        }
+        f.write_str(&parts.join(" "))
+    }
+}
+
+/// Plans the log routing feature (W8-LG-B).
+pub fn plan_log_routing(
+    _lookup: &dyn Fn(&str) -> Option<String>,
+    _config: &Config,
+) -> LogRoutingOutcome {
+    LogRoutingOutcome::default()
+}
+
+/// Composes the log routing observer from the gated plan.
+pub fn compose_log_routing(_plan: &LogRoutingPlan) -> Option<LogRoutingComposition> {
+    None
+}
+
+/// True when the log routing feature needs the core database.
+pub fn log_routing_needs_core_db(_plan: &LogRoutingPlan) -> bool {
+    false
+}
+
 /// What [`start_gated`] needs.
 pub struct GatedStart<'a> {
     pub plan: &'a FeaturePlan,
@@ -2124,6 +2259,13 @@ mod w3b_tests;
 
 #[cfg(test)]
 mod w8_statdocks_tests;
+
+// ---------------------------------------------------------------------------
+// W8-LG-B: the logger routing shadow observer, composed from the gated plan.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod w8_log_routing_tests;
 
 #[cfg(test)]
 mod w3c_tests {
