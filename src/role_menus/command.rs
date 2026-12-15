@@ -4839,7 +4839,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_change_that_lost_the_first_race_is_written_again_and_lands() {
-        let mut store = FakeStore::new();
+        let store = FakeStore::new();
         seed_multi(&store, "main").await;
         // The first write loses the race; the second one lands.
         *store.changes_left.lock().unwrap() = 1;
@@ -4862,7 +4862,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_change_that_lost_every_race_is_reported_as_busy_and_not_as_a_missing_menu() {
-        let mut store = FakeStore::new();
+        let store = FakeStore::new();
         seed_multi(&store, "main").await;
         // Every write loses the race, up to and past the number of attempts.
         *store.changes_left.lock().unwrap() = MAX_EDIT_ATTEMPTS + 5;
