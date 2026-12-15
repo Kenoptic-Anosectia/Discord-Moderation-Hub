@@ -79,7 +79,7 @@ verification document.
 
 | Adapter | Source | Status on this base | Own document |
 | --- | --- | --- | --- |
-| `statdocks/shadow` | `src/statdocks/shadow.rs` | BUILT, NOT WIRED — no caller outside the module | `docs/verification/STATDOCKS-SHADOW.md` |
+| `statdocks/shadow` | `src/statdocks/shadow.rs` | BUILT, NOT WIRED — composed by `src/features.rs`: `compose_statdocks`, but no caller in `src/main.rs` starts it | `docs/verification/STATDOCKS-SHADOW.md` |
 | `data_requests/preview` | `src/data_requests/preview.rs` | BUILT, NOT WIRED — no caller outside the module | `docs/verification/DSR-PREVIEW.md` |
 | `role_memory/preview` | `src/role_memory/preview.rs` | BUILT, NOT WIRED — no caller outside the module | `docs/verification/ROLE-MEMORY-PREVIEW.md` |
 | `mod_tools/scoped_summary` | `src/mod_tools/scoped_summary.rs` | BUILT, NOT WIRED — no caller at all outside its own `pub mod` line | `docs/verification/MOD-TOOLS-POLICY.md` |
@@ -251,6 +251,43 @@ describe a unit or integration test as "verified live".
 5. **Rollback:** `BUMP_MODE=off`, restart, restore Bump Buddy. Core rows stay.
 6. **Evidence:** `src/features.rs`: `plan_bump`, `wire`; `src/bump/discord.rs`: `build`.
 
+## Statdocks voice-channel counters — SHADOW ONLY (composed, not started by the bot)
+
+The statdocks feature shows a member, human, bot, role, boost or channel count in the name of
+a voice channel. This card builds **the shadow only**: the composition reads the cache, plans
+the renames in memory and reports redacted counts. **Nothing is renamed, no channel name is
+touched, and no Discord call is made.** The live path is a separate card with its own port and
+its own owner gate; `STATDOCK_MODE=live` is refused here with the code `mode_not_supported`.
+
+**Status: BUILT, NOT WIRED.** `src/features.rs` plans and composes the shadow
+(`plan_statdocks`, `compose_statdocks`), but no caller in `src/main.rs` starts it, so the bot
+does not run a shadow yet. The next startup card wires the composition; the settings and the
+rollback below do not change when it does.
+
+1. **Pre-checks:** Set `GUILD_ID` to the home guild (one guild; the counts are read there only)
+   and `STATDOCK_DOCKS` to the dock list, for example
+   `1234567890=members:Members {n}|1234567891=role:55555:Role {n}`. Optional
+   `STATDOCK_INTERVAL_SECS` (600–86400, default 900), `STATDOCK_ROUNDING` (`exact` or
+   `compact`, default `exact`) and `STATDOCK_MAX_RENAMES_PER_HOUR` (1–12, default 6).
+2. **Shadow:** `STATDOCK_MODE=shadow`. Expect the line
+   `Feature statdocks planned: mode=shadow; docks=2.` and no channel name change. The shadow
+   ticks at most once per interval (never faster than every 600 s) and simulates at most the
+   configured number of renames per hour.
+3. **Handover:** none. The shadow has no Discord side effect, so there is no old writer to
+   disable and no handover.
+4. **Verify:** the planned line above. A refused setting gives one line naming the key and a
+   stable code and never the value: `STATDOCK_MODE: invalid_setting` (a mode word that is not
+   off/shadow), `STATDOCK_MODE: mode_not_supported` (live), `STATDOCK_DOCKS: malformed` or
+   `STATDOCK_DOCKS: duplicate`, `STATDOCK_ROUNDING: invalid`,
+   `STATDOCK_MAX_RENAMES_PER_HOUR: out_of_range`, `STATDOCK_INTERVAL_SECS: out_of_range`, or
+   `home_guild_missing` when `GUILD_ID` is unset or unusable. A shadow with no dock is refused
+   with `STATDOCK_DOCKS: no_docks`.
+5. **Rollback:** `STATDOCK_MODE=off`, restart. The shadow holds its memory in the task only:
+   there is no persisted state, no database row and no file, so nothing is left behind.
+6. **Evidence:** `src/features.rs`: `plan_statdocks`, `compose_statdocks`;
+   `src/statdocks/runtime.rs`: `ShadowScheduler`; `src/statdocks/policy.rs`: the rules.
+   The composition tests are `src/features/w8_statdocks_tests.rs`.
+
 ## Other bots — BUILT, NOT WIRED (wiring is planned; keep the old bot)
 - Pronoun Picker, role menus: `src/role_menus/interactions.rs`: `handle_press`; no component
   route in `src/main.rs`: `log_event_body`. Save the old menus and role lists.
@@ -273,8 +310,12 @@ describe a unit or integration test as "verified live".
 - Lockdown (locks, expiry, exact restore; applies nothing): `src/lockdown/policy.rs`; no caller.
 - Voice room states and setup decisions: `src/voice_rooms/states.rs`; no caller.
 - Log routing (destinations, presets, ignore lists): `src/log_routing/policy.rs`; no caller.
-- Statdocks (voice-channel-name counters): `src/statdocks/policy.rs`; no caller. The shadow
-  adapter `src/statdocks/shadow.rs` is built too: BUILT, NOT WIRED, like the policy.
+- Statdocks (voice-channel-name counters): `src/statdocks/policy.rs`. The shadow adapter
+  `src/statdocks/shadow.rs`, the cache adapter `src/statdocks/runtime.rs` and the composition
+  `src/features.rs`: `plan_statdocks` / `compose_statdocks` are built too. The composition
+  plans a `shadow` mode and builds exactly one shadow scheduler from the cache, and it writes
+  nothing to Discord — but no caller in `src/main.rs` starts it yet, so it is still
+  **BUILT, NOT WIRED**. See "Statdocks voice-channel counters" below.
 - Data requests (export, erasure, opt-out, deadline): `src/data_requests/policy.rs`; no caller.
   The preview adapter `src/data_requests/preview.rs` is built too: BUILT, NOT WIRED, like the
   policy.
