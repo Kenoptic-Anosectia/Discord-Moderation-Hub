@@ -838,6 +838,117 @@ mod tests {
         assert_eq!(store.due(GUILD, NOW + 1, 10).unwrap().len(), 1);
     }
 
+    #[test]
+    fn lo_claim_refuses_leases_ending_at_or_before_now() {
+        let mut store = mem();
+        let stored = store.insert(&row("message")).unwrap();
+        for lease_until in [NOW, NOW - 1] {
+            assert!(!store.claim(GUILD, stored.id, NOW, lease_until).unwrap());
+            assert_eq!(store.get(GUILD, stored.id).unwrap(), Some(stored.clone()));
+        }
+    }
+
+    #[test]
+    fn lo1a_stale_success_cannot_delete_the_takeover() {
+        let path = scratch("lo1a");
+        let path = path.to_str().unwrap();
+        let mut a = Store::open(path, &[]).unwrap();
+        let mut b = Store::open(path, &[]).unwrap();
+        let id = a.insert(&row("message")).unwrap().id;
+        let t1 = NOW + 600;
+        assert!(a.claim(GUILD, id, NOW, t1).unwrap());
+        assert!(b.claim(GUILD, id, t1, t1 + 600).unwrap());
+        let held = b.get(GUILD, id).unwrap().unwrap();
+
+        assert!(!a.delete(GUILD, id).unwrap());
+        assert_eq!(b.get(GUILD, id).unwrap(), Some(held));
+        assert!(b.delete(GUILD, id).unwrap());
+    }
+
+    #[test]
+    fn lo1b_stale_failure_cannot_reopen_the_takeover() {
+        let path = scratch("lo1b");
+        let path = path.to_str().unwrap();
+        let mut a = Store::open(path, &[]).unwrap();
+        let mut b = Store::open(path, &[]).unwrap();
+        let mut c = Store::open(path, &[]).unwrap();
+        let id = a.insert(&row("message")).unwrap().id;
+        let t1 = NOW + 600;
+        assert!(a.claim(GUILD, id, NOW, t1).unwrap());
+        assert!(b.claim(GUILD, id, t1, t1 + 600).unwrap());
+        let held = b.get(GUILD, id).unwrap().unwrap();
+
+        assert_eq!(
+            a.record_failure(GUILD, id, t1 + 30),
+            Err(StoreError::NotFound)
+        );
+        assert_eq!(c.get(GUILD, id).unwrap(), Some(held));
+        assert!(!c.claim(GUILD, id, t1 + 30, t1 + 630).unwrap());
+        assert_eq!(b.record_failure(GUILD, id, t1 + 60), Ok(1));
+    }
+
+    #[test]
+    fn lo_stale_success_cannot_delete_a_same_second_retry() {
+        let mut store = mem();
+        let id = store.insert(&row("message")).unwrap().id;
+        assert!(store.claim(GUILD, id, NOW, NOW + 600).unwrap());
+        assert_eq!(store.record_failure(GUILD, id, NOW), Ok(1));
+        assert!(store.claim(GUILD, id, NOW, NOW + 600).unwrap());
+        assert!(!store.delete(GUILD, id).unwrap());
+    }
+
+    #[test]
+    fn lo_replayed_failure_cannot_reopen_a_same_second_retry() {
+        let mut store = mem();
+        let id = store.insert(&row("message")).unwrap().id;
+        assert!(store.claim(GUILD, id, NOW, NOW + 600).unwrap());
+        assert_eq!(store.record_failure(GUILD, id, NOW), Ok(1));
+        assert!(store.claim(GUILD, id, NOW, NOW + 600).unwrap());
+        assert_eq!(
+            store.record_failure(GUILD, id, NOW),
+            Err(StoreError::NotFound)
+        );
+    }
+
+    #[test]
+    fn lo3_scans_and_purge_keep_working_past_corrupt_rows() {
+        let mut store = mem();
+        let mut old = row("old");
+        old.created_at = NOW - 400 * 86_400;
+        let expired = store.insert(&old).unwrap();
+        let bad = store.insert(&old).unwrap();
+        let bad_type = store.insert(&old).unwrap();
+        let good = store.insert(&row("good")).unwrap();
+        store
+            .connection()
+            .execute_batch("PRAGMA ignore_check_constraints = ON")
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE log_outbox SET channel = 'invalid' WHERE id = ?1",
+                [bad.id],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE log_outbox SET attempts = 'invalid' WHERE id = ?1",
+                [bad_type.id],
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.due_all(GUILD).unwrap(),
+            vec![expired.clone(), good.clone()]
+        );
+        assert_eq!(store.purge_expired(GUILD, NOW, 30).unwrap(), 1);
+        assert_eq!(store.due(GUILD, NOW, 1).unwrap(), vec![good]);
+        assert_eq!(store.get(GUILD, expired.id).unwrap(), None);
+        assert_eq!(store.count(GUILD).unwrap(), 3);
+        assert_eq!(store.get(GUILD, bad.id), Err(StoreError::CorruptRow));
+    }
+
     // ---- failure, delete, purge -----------------------------------------------
 
     #[test]

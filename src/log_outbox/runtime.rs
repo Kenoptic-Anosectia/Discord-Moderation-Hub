@@ -1687,6 +1687,96 @@ mod tests {
         assert_eq!(policy_for(&JOB_KINDS, "no_such_kind"), None);
     }
 
+    #[test]
+    fn lo3_reconcile_repairs_healthy_rows_and_emits_one_count_only_alert() {
+        let mut world = World::new(vec![]);
+        let mut insert = |created_at| {
+            world
+                .store
+                .insert(&NewLogRow {
+                    guild: GUILD,
+                    channel: CHANNEL,
+                    payload: "synthetic diagnostic marker",
+                    created_at,
+                    next_at: NOW,
+                    scope: EnqueueScope::Guild,
+                    excluded: false,
+                    max_rows: 500,
+                    max_payload_bytes: MAX_PAYLOAD_BYTES,
+                })
+                .unwrap()
+                .id
+        };
+        let expired = insert(NOW - 8 * 86_400);
+        let bad = insert(NOW - 8 * 86_400);
+        let another_bad = insert(NOW);
+        let good = insert(NOW);
+        world
+            .store
+            .connection()
+            .execute(
+                "UPDATE log_outbox SET channel = 'invalid' WHERE id IN (?1, ?2)",
+                [bad, another_bad],
+            )
+            .unwrap();
+
+        let report = world.runtime().reconcile(NOW).unwrap();
+        assert_eq!(report.expired, 1);
+        assert_eq!(report.rearmed, vec![good]);
+        assert_eq!(
+            world.scheduler.armed(),
+            vec![WakeRequest {
+                guild: GUILD,
+                row_id: good,
+                due_at: NOW
+            }]
+        );
+        assert_eq!(
+            *world.alerter.alerts.lock().unwrap(),
+            vec![(STAFF, "corrupt_row: 2".to_owned())]
+        );
+        assert_eq!(world.store.get(GUILD, expired).unwrap(), None);
+        for id in [bad, another_bad] {
+            assert_eq!(world.store.get(GUILD, id), Err(StoreError::CorruptRow));
+        }
+    }
+
+    #[tokio::test]
+    async fn lo_stale_terminal_send_does_not_alert() {
+        let path = scratch_db("lo-stale-terminal");
+        let path = path.to_str().unwrap();
+        let mut world = World::new(vec![Err(SendFailure::Forbidden)]);
+        world.store = Store::open(path, &[]).unwrap();
+        let mut other = Store::open(path, &[]).unwrap();
+        let EnqueueOutcome::Stored { row_id } = enqueue(&mut world, "message").await else {
+            panic!("fixture not stored");
+        };
+        let wake = world.scheduler.armed()[0];
+        let gate = world.sender.hold_sends();
+        {
+            use std::future::Future;
+            let mut runtime = world.runtime();
+            let call = runtime.handle_wakeup(&wake);
+            tokio::pin!(call);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(call.as_mut().poll(&mut cx).is_pending());
+            let now = NOW + CLAIM_LEASE_SECS;
+            assert!(other
+                .claim(GUILD, row_id, now, now + CLAIM_LEASE_SECS)
+                .unwrap());
+            gate.open();
+            call.await.unwrap();
+        }
+        assert!(
+            world.alerter.codes().is_empty(),
+            "stale terminal ack alerted staff"
+        );
+        assert_eq!(
+            other.get(GUILD, row_id).unwrap().unwrap().next_at,
+            NOW + 2 * CLAIM_LEASE_SECS
+        );
+    }
+
     // ---- the claim race --------------------------------------------------------
 
     /// A scratch database file, so two connections can open the SAME database.
