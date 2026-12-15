@@ -591,7 +591,7 @@ mod tests {
     use crate::starboard::policy::{Mode, RowState};
     use std::collections::{HashMap, HashSet};
     use std::sync::{
-        atomic::{AtomicI64, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed},
         Mutex,
     };
 
@@ -1090,5 +1090,465 @@ mod tests {
             assert_eq!(env.sends.load(Relaxed), 1);
         }
         assert_eq!(cases.len(), 9);
+    }
+
+    /// Shared board for the ported CLASS-M starboard races. Two `Runtime`s and an
+    /// observer open the same file so a lost claim is visible across connections.
+    struct RaceEnv {
+        now: AtomicI64,
+        count: AtomicU32,
+        next_board: AtomicU64,
+        board: Mutex<Vec<(u64, u32)>>,
+        alerts: Mutex<Vec<&'static str>>,
+        waits: Mutex<Vec<u64>>,
+        /// Delete outcomes returned before a successful delete. `NotFound` does not
+        /// remove the id; the runtime must treat that as "already gone".
+        delete_plan: Mutex<Vec<PostFailure>>,
+        deletes: AtomicU32,
+        post_release: tokio::sync::Notify,
+        edit_release: tokio::sync::Notify,
+    }
+
+    impl Default for RaceEnv {
+        fn default() -> Self {
+            Self {
+                now: AtomicI64::new(0),
+                count: AtomicU32::new(0),
+                next_board: AtomicU64::new(0),
+                board: Mutex::new(Vec::new()),
+                alerts: Mutex::new(Vec::new()),
+                waits: Mutex::new(Vec::new()),
+                delete_plan: Mutex::new(Vec::new()),
+                deletes: AtomicU32::new(0),
+                post_release: tokio::sync::Notify::new(),
+                edit_release: tokio::sync::Notify::new(),
+            }
+        }
+    }
+
+    impl RaceEnv {
+        fn board(&self) -> Vec<(u64, u32)> {
+            self.board.lock().unwrap().clone()
+        }
+
+        fn alerts(&self) -> Vec<&'static str> {
+            self.alerts.lock().unwrap().clone()
+        }
+    }
+
+    struct RaceSrc<'a> {
+        env: &'a RaceEnv,
+        /// When set, the snapshot is captured and then yields once so the other
+        /// handler can run. A notify from that handler would deadlock after the
+        /// per-message lock is held across this read.
+        hold_read: &'a AtomicBool,
+    }
+
+    impl StarSource for RaceSrc<'_> {
+        async fn read(&self, msg: Message) -> Result<Snapshot, PostFailure> {
+            let count = self.env.count.load(Relaxed);
+            if self.hold_read.swap(false, Relaxed) {
+                tokio::task::yield_now().await;
+            }
+            Ok(Snapshot {
+                channel: ChannelFacts {
+                    channel_id: msg.channel,
+                    category_id: None,
+                    is_dm: false,
+                    is_ticket: false,
+                    is_log_excluded: false,
+                    is_unknown: false,
+                },
+                author: 1,
+                reactors: (1..=u64::from(count)).map(Reactor::human).collect(),
+                source: SourceFacts {
+                    content: "synthetic copy".into(),
+                    attachments: Vec::new(),
+                },
+            })
+        }
+
+        async fn exists(&self, _msg: Message) -> Result<bool, PostFailure> {
+            Ok(true)
+        }
+    }
+
+    struct RacePoster<'a> {
+        env: &'a RaceEnv,
+        hold_post: &'a AtomicBool,
+        hold_edit: &'a AtomicBool,
+    }
+
+    impl BoardPoster for RacePoster<'_> {
+        async fn post(&self, _plan: PostPlan) -> Result<u64, PostFailure> {
+            let id = 100 + self.env.next_board.fetch_add(1, Relaxed);
+            let count = self.env.count.load(Relaxed);
+            if self.hold_post.swap(false, Relaxed) {
+                self.env.post_release.notified().await;
+            }
+            self.env.board.lock().unwrap().push((id, count));
+            Ok(id)
+        }
+
+        async fn edit_count(&self, board: u64, count: u32) -> Result<(), PostFailure> {
+            if self.hold_edit.swap(false, Relaxed) {
+                self.env.edit_release.notified().await;
+            }
+            for entry in self.env.board.lock().unwrap().iter_mut() {
+                if entry.0 == board {
+                    entry.1 = count;
+                }
+            }
+            Ok(())
+        }
+
+        async fn delete(&self, board: u64) -> Result<(), PostFailure> {
+            self.env.deletes.fetch_add(1, Relaxed);
+            if !self.env.delete_plan.lock().unwrap().is_empty() {
+                let err = self.env.delete_plan.lock().unwrap().remove(0);
+                return Err(err);
+            }
+            self.env
+                .board
+                .lock()
+                .unwrap()
+                .retain(|entry| entry.0 != board);
+            Ok(())
+        }
+
+        async fn find_post_for_source(
+            &self,
+            _attempt: Attempt,
+            _limit: u8,
+        ) -> Result<Option<u64>, PostFailure> {
+            Ok(self.env.board.lock().unwrap().first().map(|entry| entry.0))
+        }
+    }
+
+    impl Clock for &RaceEnv {
+        fn now(&self) -> i64 {
+            self.now.load(Relaxed)
+        }
+
+        async fn sleep(&self, seconds: u64) {
+            self.waits.lock().unwrap().push(seconds);
+            self.now.fetch_add(i64::try_from(seconds).unwrap(), Relaxed);
+        }
+    }
+
+    impl StaffAlerter for &RaceEnv {
+        fn alert(&mut self, code: &'static str) {
+            self.alerts.lock().unwrap().push(code);
+        }
+    }
+
+    type RaceRt<'a> = Runtime<RaceSrc<'a>, RacePoster<'a>, &'a RaceEnv, &'a RaceEnv>;
+
+    fn race_db(name: &str) -> String {
+        let root = std::env::var("CARGO_TARGET_DIR")
+            .unwrap_or_else(|_| format!("{}/target", env!("CARGO_MANIFEST_DIR")));
+        let dir = std::path::Path::new(&root)
+            .join("starboard-race")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("core.sqlite").to_str().unwrap().to_string()
+    }
+
+    fn race_rt<'a>(
+        path: &str,
+        env: &'a RaceEnv,
+        hold_read: &'a AtomicBool,
+        hold_post: &'a AtomicBool,
+        hold_edit: &'a AtomicBool,
+    ) -> RaceRt<'a> {
+        Runtime::new(
+            Repository::open(path, &[]).unwrap(),
+            RaceSrc { env, hold_read },
+            RacePoster {
+                env,
+                hold_post,
+                hold_edit,
+            },
+            env,
+            env,
+            StarboardSettings {
+                mode: Mode::Live,
+                channel_id: Some(9),
+                threshold: 3,
+                excluded_channel_ids: vec![],
+            },
+            Some(1),
+        )
+    }
+
+    fn race_flags() -> [AtomicBool; 6] {
+        [
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+        ]
+    }
+
+    /// D-S1: the handler whose reactor list is older must not be the count that sticks.
+    #[tokio::test]
+    async fn d1_starboard_stale_snapshot_overwrites_newer_count() {
+        let path = race_db("d1");
+        let env = RaceEnv::default();
+        let flags = race_flags();
+        let mut slow = race_rt(&path, &env, &flags[0], &flags[1], &flags[2]);
+        let mut fresh = race_rt(&path, &env, &flags[3], &flags[4], &flags[5]);
+        let observer = Repository::open(&path, &[]).unwrap();
+
+        env.count.store(3, Relaxed);
+        fresh.on_star_change(MSG).await.unwrap();
+        assert_eq!(
+            observer.get(1, 3).unwrap().unwrap().row.state,
+            RowState::Posted
+        );
+
+        env.now.store(100, Relaxed);
+        env.count.store(4, Relaxed);
+        flags[0].store(true, Relaxed);
+        let (older, newer) = tokio::join!(biased; slow.on_star_change(MSG), async {
+            env.count.store(5, Relaxed);
+            fresh.on_star_change(MSG).await
+        });
+        older.unwrap();
+        newer.unwrap();
+        env.now.store(131, Relaxed);
+        slow.recheck(131).await.unwrap();
+        let stored = observer.get(1, 3).unwrap().unwrap();
+        assert_eq!(
+            stored.row.count,
+            5,
+            "stored count must reflect the newest reactor snapshot (5), board={:?}",
+            env.board()
+        );
+    }
+
+    /// D-S1 via recheck: a sweep that reads reactors must not lose to a snapshot taken earlier.
+    #[tokio::test]
+    async fn d1_recheck_snapshot_does_not_lose_to_a_stale_handler() {
+        let path = race_db("d1-recheck");
+        let env = RaceEnv::default();
+        let flags = race_flags();
+        let mut slow = race_rt(&path, &env, &flags[0], &flags[1], &flags[2]);
+        let mut sweep = race_rt(&path, &env, &flags[3], &flags[4], &flags[5]);
+        let observer = Repository::open(&path, &[]).unwrap();
+        slow.repo.insert_pending(MSG, 3, 0).unwrap();
+        assert!(slow.repo.claim_post(MSG, None, 3, 0).unwrap());
+        env.now.store(GRACE, Relaxed);
+        env.count.store(4, Relaxed);
+        flags[0].store(true, Relaxed);
+        let (older, newer) = tokio::join!(biased; slow.on_star_change(MSG), async {
+            env.count.store(5, Relaxed);
+            sweep.recheck(GRACE).await
+        });
+        older.unwrap();
+        newer.unwrap();
+        assert_eq!(
+            observer.get(1, 3).unwrap().unwrap().row.count,
+            5,
+            "recheck must apply the newer snapshot, not leave the stale handler's 4"
+        );
+    }
+
+    /// D-S1: deleting the source during a slow snapshot must not let that snapshot post again.
+    #[tokio::test]
+    async fn d1_source_delete_waits_out_a_slow_snapshot() {
+        let path = race_db("d1-delete");
+        let env = RaceEnv::default();
+        let flags = race_flags();
+        let mut slow = race_rt(&path, &env, &flags[0], &flags[1], &flags[2]);
+        let mut deleter = race_rt(&path, &env, &flags[3], &flags[4], &flags[5]);
+        let observer = Repository::open(&path, &[]).unwrap();
+        env.count.store(3, Relaxed);
+        deleter.on_star_change(MSG).await.unwrap();
+        env.count.store(4, Relaxed);
+        flags[0].store(true, Relaxed);
+        let (star, deleted) = tokio::join!(biased; slow.on_star_change(MSG), async {
+            deleter.on_source_deleted(MSG).await
+        });
+        star.unwrap();
+        deleted.unwrap();
+        assert!(
+            observer.get(1, 3).unwrap().is_none(),
+            "a snapshot already in flight must not recreate a post after source deletion, board={:?}",
+            env.board()
+        );
+        assert!(
+            env.board().is_empty(),
+            "the board copy must be gone with the source, board={:?}",
+            env.board()
+        );
+    }
+
+    /// D-S2 (post): a claim that loses after the board send must not leave that copy up.
+    #[tokio::test]
+    async fn d2_starboard_expired_post_claim_leaves_untracked_board_copy() {
+        let path = race_db("d2");
+        let env = RaceEnv::default();
+        let flags = race_flags();
+        let mut late = race_rt(&path, &env, &flags[0], &flags[1], &flags[2]);
+        let mut owner = race_rt(&path, &env, &flags[3], &flags[4], &flags[5]);
+        let observer = Repository::open(&path, &[]).unwrap();
+        env.count.store(3, Relaxed);
+        flags[1].store(true, Relaxed);
+        let (first, second) = tokio::join!(biased; late.on_star_change(MSG), async {
+            env.now.store(GRACE, Relaxed);
+            let result = owner.on_star_change(MSG).await;
+            env.post_release.notify_one();
+            result
+        });
+        first.unwrap();
+        second.unwrap();
+        owner.on_source_deleted(MSG).await.unwrap();
+        assert!(
+            observer.get(1, 3).unwrap().is_none(),
+            "the tracked row is removed with the source"
+        );
+        assert!(
+            env.board().is_empty(),
+            "after the source is deleted no copy of it may stay on the board, board={:?} alerts={:?}",
+            env.board(),
+            env.alerts()
+        );
+    }
+
+    /// D-S2: a failed delete of the untracked copy is an error, not success.
+    #[tokio::test]
+    async fn d2_failed_orphan_delete_returns_the_error() {
+        let path = race_db("d2-fail");
+        let env = RaceEnv::default();
+        let flags = race_flags();
+        let mut late = race_rt(&path, &env, &flags[0], &flags[1], &flags[2]);
+        let mut owner = race_rt(&path, &env, &flags[3], &flags[4], &flags[5]);
+        env.count.store(3, Relaxed);
+        env.delete_plan.lock().unwrap().push(PostFailure::Transient);
+        flags[1].store(true, Relaxed);
+        let (first, second) = tokio::join!(biased; late.on_star_change(MSG), async {
+            env.now.store(GRACE, Relaxed);
+            let result = owner.on_star_change(MSG).await;
+            env.post_release.notify_one();
+            result
+        });
+        assert!(
+            second.is_ok(),
+            "the handler that won the claim still records its post"
+        );
+        assert!(
+            first.is_err(),
+            "a failed delete of the untracked copy must not return Ok, alerts={:?}",
+            env.alerts()
+        );
+        assert!(
+            !env.alerts().contains(&"starboard_duplicate_removed"),
+            "success is not reported when the copy is still on the board, alerts={:?}",
+            env.alerts()
+        );
+        assert!(
+            env.board().len() >= 2,
+            "the untracked copy must still be listed when delete failed, board={:?}",
+            env.board()
+        );
+    }
+
+    /// D-S2: Discord already having removed the copy is a successful cleanup.
+    #[tokio::test]
+    async fn d2_orphan_delete_not_found_counts_as_removed() {
+        let path = race_db("d2-missing");
+        let env = RaceEnv::default();
+        let flags = race_flags();
+        let mut late = race_rt(&path, &env, &flags[0], &flags[1], &flags[2]);
+        let mut owner = race_rt(&path, &env, &flags[3], &flags[4], &flags[5]);
+        env.count.store(3, Relaxed);
+        env.delete_plan.lock().unwrap().push(PostFailure::NotFound);
+        flags[1].store(true, Relaxed);
+        let (first, second) = tokio::join!(biased; late.on_star_change(MSG), async {
+            env.now.store(GRACE, Relaxed);
+            let result = owner.on_star_change(MSG).await;
+            env.post_release.notify_one();
+            result
+        });
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(
+            env.alerts(),
+            ["starboard_duplicate_removed"],
+            "NotFound means the untracked copy is already gone"
+        );
+    }
+
+    /// D-S2: one rate limit on the cleanup delete is retried, and the wait is capped.
+    #[tokio::test]
+    async fn d2_orphan_delete_retries_once_on_rate_limit() {
+        let path = race_db("d2-retry");
+        let env = RaceEnv::default();
+        let flags = race_flags();
+        let mut late = race_rt(&path, &env, &flags[0], &flags[1], &flags[2]);
+        let mut owner = race_rt(&path, &env, &flags[3], &flags[4], &flags[5]);
+        let observer = Repository::open(&path, &[]).unwrap();
+        env.count.store(3, Relaxed);
+        env.delete_plan
+            .lock()
+            .unwrap()
+            .push(PostFailure::RateLimited(900));
+        flags[1].store(true, Relaxed);
+        let (first, second) = tokio::join!(biased; late.on_star_change(MSG), async {
+            env.now.store(GRACE, Relaxed);
+            let result = owner.on_star_change(MSG).await;
+            env.post_release.notify_one();
+            result
+        });
+        first.unwrap();
+        second.unwrap();
+        owner.on_source_deleted(MSG).await.unwrap();
+        assert_eq!(*env.waits.lock().unwrap(), [60]);
+        assert_eq!(env.alerts(), ["starboard_duplicate_removed"]);
+        assert!(observer.get(1, 3).unwrap().is_none());
+        assert!(
+            env.board().is_empty(),
+            "the retried delete must remove the untracked copy, board={:?}",
+            env.board()
+        );
+    }
+
+    /// D-S2 (edit): a lost edit claim must not leave the row advertising a count the board lacks.
+    #[tokio::test]
+    async fn d3_starboard_expired_edit_claim_leaves_board_and_row_disagreeing() {
+        let path = race_db("d3");
+        let env = RaceEnv::default();
+        let flags = race_flags();
+        let mut late = race_rt(&path, &env, &flags[0], &flags[1], &flags[2]);
+        let mut owner = race_rt(&path, &env, &flags[3], &flags[4], &flags[5]);
+        let observer = Repository::open(&path, &[]).unwrap();
+        env.count.store(3, Relaxed);
+        owner.on_star_change(MSG).await.unwrap();
+        env.now.store(100, Relaxed);
+        env.count.store(4, Relaxed);
+        flags[2].store(true, Relaxed);
+        let (first, second) = tokio::join!(biased; late.on_star_change(MSG), async {
+            env.now.store(131, Relaxed);
+            env.count.store(5, Relaxed);
+            let result = owner.on_star_change(MSG).await;
+            env.edit_release.notify_one();
+            result
+        });
+        first.unwrap();
+        second.unwrap();
+        env.now.store(200, Relaxed);
+        owner.recheck(200).await.unwrap();
+        let row = observer.get(1, 3).unwrap().unwrap();
+        assert_eq!(
+            env.board()[0].1,
+            row.shown_count.unwrap(),
+            "the row's shown_count must be what the board shows (count {} board {:?})",
+            row.row.count,
+            env.board()
+        );
     }
 }
