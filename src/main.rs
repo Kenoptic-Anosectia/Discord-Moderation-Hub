@@ -1907,9 +1907,7 @@ mod tests {
             || async {
                 // The observer runs inside the guarded logger sink, exactly as
                 // the production `log_event` does.
-                if let Some(observer) = observer {
-                    observer.observe_event(event, cache);
-                }
+                observe_log_routing(observer, event, cache);
                 sink.lock().unwrap().push("sink");
                 Ok(())
             },
@@ -1979,7 +1977,7 @@ mod tests {
         let observer = lgb_observer();
         let cache = lgb_cache();
         let event = synthetic_delete(LGB_PLAIN, Some(LGB_GUILD + 1));
-        observer.observe_event(&event, &cache);
+        observe_log_routing(Some(&observer), &event, &cache);
         assert_eq!(observer.counts().would_send(), 0, "{observer}");
         assert_eq!(
             observer
@@ -1998,7 +1996,7 @@ mod tests {
         let cache = lgb_cache();
         // The cache knows the home guild and its two channels only.
         let event = synthetic_delete(LGB_PLAIN + 500, Some(LGB_GUILD));
-        observer.observe_event(&event, &cache);
+        observe_log_routing(Some(&observer), &event, &cache);
         assert_eq!(observer.counts().would_send(), 0, "{observer}");
         assert_eq!(
             observer
@@ -2053,7 +2051,7 @@ mod tests {
         let dm = synthetic_delete(LGB_PLAIN, None);
         let dm_sink: LgbSink = Arc::new(std::sync::Mutex::new(Vec::new()));
         with_audit_scope(&dm, None, || async {
-            observer.observe_event(&dm, &cache);
+            observe_log_routing(Some(&observer), &dm, &cache);
             dm_sink.lock().unwrap().push("sink");
             Ok::<(), Error>(())
         })
@@ -3378,16 +3376,25 @@ async fn log_event(
     with_audit_scope(event, data.wired.log_outbox.as_ref(), || {
         let observer = data.wired.log_routing.clone();
         async move {
-            // The shadow observer (W8-LG-B) runs inside the guarded logger sink
-            // only: it counts what the router would do and sends nothing.
-            if let Some(observer) = observer {
-                observer.observe_event(event, &ctx.cache);
-            }
+            observe_log_routing(observer.as_ref(), event, &ctx.cache);
             log_event_body(ctx, event, data).await
         }
     })
     .await
     .unwrap_or(Ok(()))
+}
+
+/// The shadow observer (W8-LG-B): it counts what the router would do and sends
+/// nothing. It runs inside the guarded logger sink only, so a DM, a ticket
+/// event and an excluded channel never reach it.
+fn observe_log_routing(
+    observer: Option<&Arc<features::LogRoutingObserver>>,
+    event: &serenity::FullEvent,
+    cache: &serenity::Cache,
+) {
+    if let Some(observer) = observer {
+        observer.observe_event(event, cache);
+    }
 }
 
 async fn with_audit_scope<T, F, Fut>(
