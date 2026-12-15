@@ -2,6 +2,12 @@
 
 use super::{ProbeReport, ProbeStatus};
 
+const MAX_INPUT_BYTES: usize = 1024;
+const MAX_TOKENS: usize = 32;
+const MAX_FEATURE_LEN: usize = 32;
+const MAX_VERSION: u32 = 9999;
+const DESTRUCTIVE_MARKER: &str = "destructive";
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Approval<'a> {
     feature: &'a str,
@@ -10,6 +16,7 @@ pub(crate) struct Approval<'a> {
     destructive: bool,
 }
 
+/// Fieldless so neither `Display` nor `Debug` can carry the input.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) enum ApprovalError {
     TooLong,
@@ -22,10 +29,18 @@ pub(crate) enum ApprovalError {
 
 impl ApprovalError {
     pub(crate) fn code(self) -> &'static str {
-        ""
+        match self {
+            Self::TooLong => "too_long",
+            Self::TooMany => "too_many",
+            Self::Malformed => "malformed",
+            Self::BadFeature => "bad_feature",
+            Self::BadVersion => "bad_version",
+            Self::Duplicate => "duplicate",
+        }
     }
+
     pub(crate) fn operator_code(self) -> &'static str {
-        ""
+        "migration_approvals_invalid"
     }
 }
 
@@ -37,24 +52,143 @@ impl std::fmt::Display for ApprovalError {
 
 impl std::error::Error for ApprovalError {}
 
-pub(crate) fn parse_approvals(_input: &str) -> Result<Vec<Approval<'_>>, ApprovalError> {
-    Ok(Vec::new())
+fn ascii_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t'..='\r')
 }
 
-pub(crate) fn backup_verified(_input: Option<&str>) -> bool {
-    false
+/// Parse the entire setting or return one input-free error. Never return a partial list.
+pub(crate) fn parse_approvals(input: &str) -> Result<Vec<Approval<'_>>, ApprovalError> {
+    if input.len() > MAX_INPUT_BYTES {
+        return Err(ApprovalError::TooLong);
+    }
+    if input.trim_matches(ascii_whitespace).is_empty() {
+        return Ok(Vec::new());
+    }
+    let tokens = input.split(',');
+    if tokens.clone().count() > MAX_TOKENS {
+        return Err(ApprovalError::TooMany);
+    }
+    let mut approvals: Vec<Approval<'_>> = Vec::new();
+    for raw in tokens {
+        let approval = parse_token(raw.trim_matches(ascii_whitespace))?;
+        if approvals.iter().any(|a| a.feature == approval.feature) {
+            return Err(ApprovalError::Duplicate);
+        }
+        approvals.push(approval);
+    }
+    Ok(approvals)
 }
 
-pub(crate) struct PendingStep;
+fn parse_token(token: &str) -> Result<Approval<'_>, ApprovalError> {
+    use ApprovalError::{BadFeature, BadVersion, Malformed};
+    if !token.is_ascii() || token.contains(ascii_whitespace) {
+        return Err(Malformed);
+    }
+    let (transition, destructive) = match token.split_once('!') {
+        None => (token, false),
+        Some((prefix, DESTRUCTIVE_MARKER)) => (prefix, true),
+        Some(_) => return Err(Malformed),
+    };
+    let (feature, versions) = transition.split_once('@').ok_or(Malformed)?;
+    let (from, to) = versions.split_once('>').ok_or(Malformed)?;
+    if feature.is_empty()
+        || from.is_empty()
+        || to.is_empty()
+        || versions.contains('@')
+        || to.contains('>')
+    {
+        return Err(Malformed);
+    }
+    if !valid_feature(feature) {
+        return Err(BadFeature);
+    }
+    let from = parse_version(from)?;
+    let to = parse_version(to)?;
+    if !valid_transition(from, to) {
+        return Err(BadVersion);
+    }
+    Ok(Approval {
+        feature,
+        from,
+        to,
+        destructive,
+    })
+}
+
+fn valid_feature(feature: &str) -> bool {
+    feature.len() <= MAX_FEATURE_LEN
+        && feature
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase())
+        && feature
+            .bytes()
+            .skip(1)
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn parse_version(version: &str) -> Result<u32, ApprovalError> {
+    if (version.len() > 1 && version.starts_with('0'))
+        || !version.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(ApprovalError::BadVersion);
+    }
+    version.parse().map_err(|_| ApprovalError::BadVersion)
+}
+
+fn valid_transition(from: u32, to: u32) -> bool {
+    from < to && to <= MAX_VERSION
+}
+
+pub(crate) fn backup_verified(input: Option<&str>) -> bool {
+    input == Some("true")
+}
+
+/// A versioned pending transition whose suggestion can be parsed back.
+#[derive(Clone, Copy)]
+pub(crate) struct PendingStep {
+    feature: &'static str,
+    from: u32,
+    to: u32,
+    destructive: bool,
+}
 
 impl PendingStep {
-    pub(crate) fn from_report(_report: &ProbeReport) -> Option<Self> {
-        None
+    pub(crate) fn from_report(report: &ProbeReport) -> Option<Self> {
+        if !needs_migration(report.status) {
+            return None;
+        }
+        let from = report.from.unwrap_or(0);
+        let to = report.to?;
+        if !valid_feature(report.feature) || !valid_transition(from, to) {
+            return None;
+        }
+        Some(Self {
+            feature: report.feature,
+            from,
+            to,
+            destructive: report.destructive,
+        })
     }
 }
 
-pub(crate) fn suggest_token(_step: PendingStep) -> String {
-    String::new()
+fn needs_migration(status: ProbeStatus) -> bool {
+    matches!(status, ProbeStatus::Absent | ProbeStatus::Pending)
+}
+
+pub(crate) fn suggest_token(step: PendingStep) -> String {
+    let PendingStep {
+        feature,
+        from,
+        to,
+        destructive,
+    } = step;
+    let mut token = format!("{feature}@{from}>{to}");
+    if destructive {
+        token.push('!');
+        token.push_str(DESTRUCTIVE_MARKER);
+    }
+    token
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -64,20 +198,51 @@ pub(crate) enum Decision {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum NonApproval {}
+pub(crate) enum NonApproval {
+    NoMatchingToken,
+    DestructiveUnmarked,
+    DestructiveMismatch,
+    BackupMissing,
+}
 
 impl NonApproval {
     pub(crate) fn code(&self) -> &'static str {
-        ""
+        match self {
+            Self::NoMatchingToken => "migration_not_approved",
+            Self::DestructiveUnmarked => "migration_destructive_unmarked",
+            Self::DestructiveMismatch => "migration_destructive_mismatch",
+            Self::BackupMissing => "migration_backup_missing",
+        }
     }
 }
 
+/// Evaluate one probe row. `None` preserves a Current or Refused probe outcome;
+/// a pending unversioned layout has no expressible token and is not approved.
 pub(crate) fn decide(
-    _report: &ProbeReport,
-    _approvals: &[Approval<'_>],
-    _has_backup: bool,
+    report: &ProbeReport,
+    approvals: &[Approval<'_>],
+    has_backup: bool,
 ) -> Option<Decision> {
-    None
+    use Decision::{Approved, NotApproved};
+    use NonApproval::{BackupMissing, DestructiveMismatch, DestructiveUnmarked, NoMatchingToken};
+    if !needs_migration(report.status) {
+        return None;
+    }
+    let Some(step) = PendingStep::from_report(report) else {
+        return Some(NotApproved(NoMatchingToken));
+    };
+    let Some(token) = approvals
+        .iter()
+        .find(|a| a.feature == step.feature && a.from == step.from && a.to == step.to)
+    else {
+        return Some(NotApproved(NoMatchingToken));
+    };
+    Some(match (step.destructive, token.destructive) {
+        (true, false) => NotApproved(DestructiveUnmarked),
+        (false, true) => NotApproved(DestructiveMismatch),
+        _ if (step.from >= 1 || step.destructive) && !has_backup => NotApproved(BackupMissing),
+        _ => Approved,
+    })
 }
 
 #[cfg(test)]

@@ -2,8 +2,8 @@
 
 The owner approved the design for **all stores**. The inventory and its source drift check are
 landed, and `storage::probe` now reports a store's state without writing. Nothing calls the
-probe: startup, store opens and `storage::migrate` are unchanged, and no gate, approval setting
-or migration runner is active.
+probe or the pure approval policy: startup, store opens and `storage::migrate` are unchanged.
+The approval keys are reserved but not read yet; the gate is not active.
 
 ## Inventory
 
@@ -66,8 +66,8 @@ first creation, a current store or a refusal.
 | --- | --- |
 | `unreadable` | Path is a directory or cannot be read. |
 | `corrupt_store` | Not a SQLite file, truncated header or SQLite reports damage. |
-| `unversioned_schema` | Tables exist but no marker (`schema_versions` or `ticket_schema`) names them. |
-| `unknown_layout` | Marker or table shape differs from the code (columns, types, key, extra ticket column). |
+| `unversioned_schema` | Tables exist without a `schema_versions` or `ticket_schema` marker. |
+| `unknown_layout` | Marker or table shape differs (columns, types or key). |
 | `corrupt_stored_version` | Version is not a whole number in range, or is duplicated. |
 | `stored_version_newer` | Stored version is above the latest the code knows. |
 | `ambiguous_wal` | Leftover log or journal that cannot be read without recovery (which writes). |
@@ -99,29 +99,41 @@ own reader runs and may update that index; no test covers a crash leftover pair.
 mtime and directory equality only on quiescent synthetic fixtures. A real store must be probed as a
 restored copy, never in place.
 
-## Planned approval grammar (roadmap section 4)
+## Approval grammar (implemented, unwired)
 
-The roadmap illustrates a non-secret list of exact `feature@target` tokens (`voice_rooms@1`),
-with an additional explicit destructive acknowledgement (`tickets@2!destructive` style).
-These are design examples, not usable settings. The parser card must define unambiguous syntax
-for the exact `(family, feature, from, to)` observed by the probe and a separate destructive
-acknowledgement. A target-only token cannot by itself encode that scope. No wildcard approvals,
-implicit initial creation, or inference of a destructive approval from an ordinary one. An
-approval applies to one pending transition on startup and is inert once the store is current.
+`MIGRATION_APPROVALS` is a comma-separated ASCII list of `FEATURE@FROM>TO[!destructive]` tokens.
+Ignore ASCII whitespace around each token. A blank list is valid; empty comma entries are not.
+Use at most 32 tokens and 1024 bytes, including separators and whitespace. Each feature can
+appear only once: start with `a`–`z`, then up to 31 characters from `[a-z0-9_]`.
+Versions are unsigned decimal `0`–`9999`, with no leading zeros and `TO` strictly above `FROM`.
+Match the feature (which implies the family), observed version (`0` if absent), and inventory
+latest exactly. Partial jumps and refused or unversioned reports cannot be approved.
+
+An invalid list authorizes nothing (`migration_approvals_invalid`); no raw input is logged.
+An exact transition is approved only with the correct suffix and backup attestation:
+
+| Decision code | Cause |
+| --- | --- |
+| `migration_not_approved` | No exact transition token. |
+| `migration_destructive_unmarked` | Inventory says destructive, but `!destructive` is absent. |
+| `migration_destructive_mismatch` | `!destructive` is present on a non-destructive transition. |
+| `migration_backup_missing` | Backup required (FROM ≥ 1 or destructive), but not attested. |
+
+Once wired, an ordinary restart needs no approval or migration write; stale tokens are inert.
+For first creation, paste the suggested FROM=0 token; non-destructive creation needs no backup.
+For an update, verify a backup, set `MIGRATION_BACKUP_VERIFIED` to `true`, paste the suggested
+token, and restart. Only the exact word `true` counts; a suggestion does not grant approval.
 
 ## Follow-up cards
 
 1. **Probe (landed, unwired):** see above. A later startup card calls it before writable open.
-2. **Parser:** define and test exact scope, transition, destructive acknowledgement and backup
-   attestation; absent, malformed or mismatched approval authorizes nothing. Log no raw tokens,
-   paths, values or row data. Register a config key only on the later config card.
-3. **Startup:** gate every required step, including queue initialization, before writes. Recheck
+2. **Startup:** gate every required step, including queue initialization, before writes. Recheck
    the expected version under the migration lock before DDL. Current stores do not run the
    no-op migration transaction. Pending unapproved stores keep the affected feature off with
    `migration_not_approved`; pending or unknown ticket schema disables only tickets. Move lazy
    migration behind the gate. Cover already-wired jobs, embeds, bump, log_outbox and safeword,
    plus both legacy file families; the first wiring slice does not establish blanket coverage.
-4. **Backup and rollback:** require a verified backup before execution and rehearse destructive
+3. **Backup and rollback:** require a verified backup before execution and rehearse destructive
    steps on a restored copy. The owner owns any real-file work; automatic backups need separate
    design and approval. For procedure see [Offline backup tool](OFFLINE-BACKUP-TOOL.md).
    Rollback is restoring the verified backup and the prior pinned binary, not a down-migration.
