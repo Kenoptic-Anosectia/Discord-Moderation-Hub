@@ -503,16 +503,12 @@ fn missing_job_error(conn: &Connection, id: i64) -> Result<QueueError, QueueErro
 /// `running` -> `done` for the run that was claimed with `attempts` (the value
 /// in [`ClaimedJob::attempts`]). Refused (`NotRunning`/`NotFound`) for any other
 /// state, and `NotRunning` when the row is `running` under a different claim.
-pub fn complete_run(
-    conn: &Connection,
-    id: i64,
-    _attempts: i64,
-    now: i64,
-) -> Result<(), QueueError> {
+pub fn complete_run(conn: &Connection, id: i64, attempts: i64, now: i64) -> Result<(), QueueError> {
     check_time(now)?;
     let n = conn.execute(
-        "UPDATE jobs SET state = 'done', updated_at = ?2 WHERE id = ?1 AND state = 'running'",
-        params![id, now],
+        "UPDATE jobs SET state = 'done', updated_at = ?2 \
+         WHERE id = ?1 AND state = 'running' AND attempts = ?3",
+        params![id, now, attempts],
     )?;
     if n == 1 {
         Ok(())
@@ -587,7 +583,7 @@ pub(super) const CODE_OUTCOME_UNKNOWN: &str = "job_outcome_unknown";
 pub(super) fn fail_after(
     conn: &Connection,
     id: i64,
-    _run_attempts: i64,
+    run_attempts: i64,
     code: &str,
     now: i64,
     policy: &RetryPolicy,
@@ -598,12 +594,12 @@ pub(super) fn fail_after(
     check_time(now)?;
     let row = conn
         .query_row(
-            "SELECT attempts, last_error_code FROM jobs WHERE id = ?1 AND state = 'running'",
+            "SELECT last_error_code FROM jobs WHERE id = ?1 AND state = 'running'",
             [id],
-            |r| Ok((r.get::<_, i64>(0)?, text_col(r, 1)?)),
+            |r| text_col(r, 0),
         )
         .optional()?;
-    let Some((attempts, previous)) = row else {
+    let Some(previous) = row else {
         return Err(missing_job_error(conn, id)?);
     };
     let uncertain = track_uncertainty
@@ -615,11 +611,14 @@ pub(super) fn fail_after(
     } else {
         CODE_INVALID_CODE
     };
+    // The run's own claim count, as handed out by `claim_due`. It is never
+    // re-read from the row: that would adopt a newer claim's count.
+    let attempts = run_attempts;
     let exhausted = attempts >= i64::from(policy.max_attempts);
     let due_at = now.saturating_add(policy.backoff_secs(attempts).max(min_delay_secs));
-    // `attempts = ?3` makes this a CAS on the run we just read: if the row
-    // changed between the read and this write, nothing is updated. It does not
-    // identify the worker: a stale `fail` from an earlier run is not detectable.
+    // `attempts = ?3` binds this write to the claim that produced it: a stale
+    // `fail` from an earlier claim of the same job matches no row and is
+    // refused, whatever state the row is in now.
     let n = if exhausted {
         conn.execute(
             "UPDATE jobs SET state = ?5, last_error_code = ?4, updated_at = ?2 \
