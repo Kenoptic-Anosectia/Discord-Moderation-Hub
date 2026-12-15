@@ -1916,7 +1916,7 @@ mod tests {
                 // The production logger body: the observer runs inside the
                 // guarded scope of `log_event_guarded`, and the legacy sink
                 // runs after it.
-                log_event_guarded(data, event, None, cache, || async {
+                log_event_guarded(data, event, cache, || async {
                     sink.lock().unwrap().push("sink");
                     Ok(())
                 })
@@ -2086,7 +2086,7 @@ mod tests {
         // A DM: no guild id, so the guild guard of `log_event_guarded` refuses.
         let dm = synthetic_delete(LGB_PLAIN, None);
         let dm_sink: LgbSink = Arc::new(std::sync::Mutex::new(Vec::new()));
-        log_event_guarded(&data, &dm, None, &cache, || async {
+        log_event_guarded(&data, &dm, &cache, || async {
             dm_sink.lock().unwrap().push("sink");
             Ok::<(), Error>(())
         })
@@ -3418,15 +3418,9 @@ async fn log_event(
     event: &serenity::FullEvent,
     data: &Data,
 ) -> Result<(), Error> {
-    log_event_guarded(
-        data,
-        event,
-        data.wired.log_outbox.as_ref(),
-        &ctx.cache,
-        || log_event_body(ctx, event, data),
-    )
-    .await
-    .unwrap_or(Ok(()))
+    log_event_guarded(data, event, &ctx.cache, || log_event_body(ctx, event, data))
+        .await
+        .unwrap_or(Ok(()))
 }
 
 /// The guarded body of the general logger (W8-LG-B).
@@ -3434,15 +3428,12 @@ async fn log_event(
 /// The logger routing shadow observer runs INSIDE the guild guard of
 /// `with_audit_scope` and BEFORE the legacy sink, so the observer sees
 /// exactly what the legacy logger sees: no DM, no ticket-lockdown event and
-/// no excluded channel reaches it.
-///
-/// The observer is read out of `data`, so the wiring decision (which
-/// observer, if any) is part of this seam and not of the caller. The
+/// no excluded channel reaches it. The observer is read out of `data`, so
+/// the wiring decision is part of this seam and not of the caller. The
 /// observer owns no sender: it counts the decision and sends nothing.
 async fn log_event_guarded<T, F, Fut>(
     data: &Data,
     event: &serenity::FullEvent,
-    outbox: Option<&Arc<log_outbox::wiring::Handle>>,
     cache: &serenity::Cache,
     sink: F,
 ) -> Option<T>
@@ -3450,7 +3441,7 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    with_audit_scope(event, outbox, || async {
+    with_audit_scope(event, data.wired.log_outbox.as_ref(), || async {
         features::observe_log_routing(data.wired.log_routing.as_ref(), event, cache);
         sink().await
     })
