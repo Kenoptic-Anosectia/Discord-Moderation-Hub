@@ -502,6 +502,10 @@ const TERMINAL: RetryPolicy = RetryPolicy {
 /// A handler result waiting to be written to the queue.
 struct Ack {
     id: i64,
+    /// `ClaimedJob::attempts` of the claim that produced this result. The
+    /// queue only accepts the acknowledgement while the row is still
+    /// `running` under this same claim.
+    attempts: i64,
     entry: Option<Arc<Entry>>,
     result: HandlerResult,
 }
@@ -532,11 +536,18 @@ enum TaskEnd {
     TimedOut,
 }
 
+/// A claimed job whose handler task is running.
+struct InFlight {
+    id: i64,
+    attempts: i64,
+    entry: Arc<Entry>,
+}
+
 /// Mutable state of one `run`.
 struct Live {
     set: JoinSet<TaskEnd>,
-    /// task id -> (job id, registry entry of its kind)
-    tasks: HashMap<tokio::task::Id, (i64, Arc<Entry>)>,
+    /// task id -> the claim it runs for and the registry entry of its kind
+    tasks: HashMap<tokio::task::Id, InFlight>,
     acks: Vec<Ack>,
     sum: RunSummary,
 }
@@ -556,7 +567,12 @@ impl Live {
                 (join_err.id(), Err(code))
             }
         };
-        let Some((id, entry)) = self.tasks.remove(&tid) else {
+        let Some(InFlight {
+            id,
+            attempts,
+            entry,
+        }) = self.tasks.remove(&tid)
+        else {
             return;
         };
         // An interruption may follow the effect; AtMostOnce must not run again.
@@ -571,6 +587,7 @@ impl Live {
         });
         self.acks.push(Ack {
             id,
+            attempts,
             entry: Some(entry),
             result,
         });
@@ -609,7 +626,7 @@ impl<C: Clock> Runner<C> {
 
     async fn write_ack(&self, ack: &Ack) -> Result<AckDone, AckError> {
         let now = self.clock.now();
-        let (id, result) = (ack.id, ack.result);
+        let (id, attempts, result) = (ack.id, ack.attempts, ack.result);
         let retry = ack
             .entry
             .as_ref()
@@ -626,7 +643,7 @@ impl<C: Clock> Runner<C> {
                     } else {
                         None
                     };
-                    queue::complete(c, id, now)?;
+                    queue::complete_run(c, id, attempts, now)?;
                     Ok(AckDone::Completed(previous_error))
                 }
                 Err(error) => {
@@ -634,6 +651,7 @@ impl<C: Clock> Runner<C> {
                     queue::fail_after(
                         c,
                         id,
+                        attempts,
                         error.code,
                         now,
                         policy,
@@ -717,9 +735,11 @@ impl<C: Clock> Runner<C> {
     fn dispatch(&self, live: &mut Live, job: ClaimedJob) {
         live.sum.claimed += 1;
         let id = job.id;
+        let attempts = job.attempts;
         let Some(entry) = self.registry.entries.get(&job.kind) else {
             live.acks.push(Ack {
                 id,
+                attempts,
                 entry: None,
                 result: Err(HandlerError::terminal(CODE_NO_HANDLER)),
             });
@@ -741,7 +761,14 @@ impl<C: Clock> Runner<C> {
                 () = clock.sleep(timeout) => TaskEnd::TimedOut,
             }
         });
-        live.tasks.insert(handle.id(), (id, entry.clone()));
+        live.tasks.insert(
+            handle.id(),
+            InFlight {
+                id,
+                attempts,
+                entry: entry.clone(),
+            },
+        );
     }
 
     /// Deadline (unix seconds) to sleep until when nothing can be claimed now.
@@ -878,7 +905,7 @@ impl<C: Clock> Started<C> {
         let mut left: Vec<i64> = live
             .tasks
             .values()
-            .map(|(id, _)| *id)
+            .map(|run| run.id)
             .chain(live.acks.iter().map(|ack| ack.id))
             .collect();
         left.sort_unstable();
@@ -2569,6 +2596,75 @@ mod tests {
         assert_eq!(summary.completed, 0);
         assert!(summary.left_running.is_empty());
         assert_eq!(view(&db, id).await.state, JobState::Done);
+    }
+
+    // ---- an acknowledgement belongs to the claim that produced it ----
+
+    /// Run one job whose handler, while it runs, lets "another process" take
+    /// the job over (startup reconcile requeues it and a second claim wins:
+    /// attempts 2). The handler then returns `result` for its own, now stale,
+    /// claim. Returns the runner's summary and the row afterwards.
+    async fn ack_after_takeover(result: HandlerResult) -> (RunSummary, JobView) {
+        let db = mem_db();
+        let clock = FakeClock::new();
+        let id = sched(&db, "t", "a", "{}", T0).await;
+        let taken = Arc::new(AtomicBool::new(false));
+        let mut reg = Registry::new();
+        let (db2, flag) = (db.clone(), taken.clone());
+        reg.register("t", RestartPolicy::RunAgain, move |j| {
+            let (db2, flag) = (db2.clone(), flag.clone());
+            async move {
+                assert_eq!(j.attempts, 1, "the runner's own claim is the first");
+                let jid = j.id;
+                let second = db2
+                    .call(move |c| {
+                        c.execute("UPDATE jobs SET state = 'pending' WHERE id = ?1", [jid])?;
+                        queue::claim_due(c, T0, 1)
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(second.claimed.len(), 1);
+                assert_eq!(second.claimed[0].attempts, 2);
+                flag.store(true, SeqCst);
+                result
+            }
+        })
+        .unwrap();
+        let up = boot(&db, &clock, reg, cfg(1)).await;
+        eventually("the takeover", || taken.load(SeqCst)).await;
+        let summary = up.stop_idle().await;
+        assert!(summary.left_running.is_empty());
+        (summary, view(&db, id).await)
+    }
+
+    fn assert_still_running_under_the_second_claim(v: &JobView) {
+        assert_eq!(v.state, JobState::Running, "the stale ack moved the job");
+        assert_eq!(v.attempts, 2);
+        assert_eq!(v.last_error_code, None);
+    }
+
+    #[tokio::test]
+    async fn a_stale_success_does_not_finish_the_job_another_claim_is_running() {
+        let (summary, v) = ack_after_takeover(Ok(())).await;
+        assert_eq!(summary.refused_acks, 1);
+        assert_eq!(summary.completed, 0);
+        assert_still_running_under_the_second_claim(&v);
+    }
+
+    #[tokio::test]
+    async fn a_stale_retryable_failure_does_not_requeue_the_job_another_claim_is_running() {
+        let (summary, v) = ack_after_takeover(Err(HandlerError::new("unavailable"))).await;
+        assert_eq!(summary.refused_acks, 1);
+        assert_eq!(summary.retried, 0);
+        assert_still_running_under_the_second_claim(&v);
+    }
+
+    #[tokio::test]
+    async fn a_stale_terminal_failure_does_not_fail_the_job_another_claim_is_running() {
+        let (summary, v) = ack_after_takeover(Err(HandlerError::terminal("rejected"))).await;
+        assert_eq!(summary.refused_acks, 1);
+        assert_eq!(summary.failed, 0);
+        assert_still_running_under_the_second_claim(&v);
     }
 
     // ---- liveness ----
