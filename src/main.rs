@@ -2183,8 +2183,9 @@ mod tests {
             )
             .await;
         }
-        // The control: the off run observed nothing at all.
-        assert_eq!(off_data.wired.log_routing.is_none(), true);
+        // The control: the off run had no observer at all, so the two runs
+        // really differ.
+        assert!(off_data.wired.log_routing.is_none());
         // The shadow run really observed: the comparison is not vacuous.
         assert_eq!(
             shadow_observer.counts().total(),
