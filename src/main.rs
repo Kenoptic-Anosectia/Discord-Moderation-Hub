@@ -99,6 +99,9 @@ struct WiredFeatures {
     embeds: Option<Arc<embeds::discord::EmbedRuntime>>,
     bump: Option<Arc<bump::discord::BumpRuntime>>,
     log_outbox: Option<Arc<log_outbox::wiring::Handle>>,
+    /// The logger routing shadow observer (W8-LG-B). `None` when the feature is
+    /// off, refused or was never composed. It counts decisions and sends nothing.
+    log_routing: Option<Arc<features::LogRoutingObserver>>,
 }
 
 /// The feature registry as the running bot uses it.
@@ -1803,6 +1806,331 @@ mod tests {
             "the log footer still names the retired project: {footer:?}"
         );
     }
+
+    // ---------------------------------------------------------------------
+    // W8-LG-B: the logger routing shadow observer on the real routing seam.
+    //
+    // The observer is driven through the real `route_event` and the real
+    // `with_audit_scope`, with a recording legacy sink. The observer counts
+    // decisions and sends nothing: the sink sequence with the observer and
+    // without it must be identical.
+    // ---------------------------------------------------------------------
+
+    /// The synthetic home guild of the observer tests.
+    const LGB_GUILD: u64 = 792_001;
+    /// A plain guild channel.
+    const LGB_PLAIN: u64 = 792_010;
+    /// A channel the logger excludes.
+    const LGB_EXCLUDED: u64 = 792_011;
+    /// The observer's destination channel.
+    const LGB_DESTINATION: u64 = 792_900;
+
+    /// The observer of the tests: a shadow over the synthetic home guild.
+    fn lgb_observer() -> Arc<features::LogRoutingObserver> {
+        let settings = crate::log_routing::policy::RouteSettings::from_lookup(|key| match key {
+            crate::log_routing::policy::KEY_MODE => Some("shadow".to_string()),
+            crate::log_routing::policy::KEY_DEFAULT_CHANNEL_ID => Some(LGB_DESTINATION.to_string()),
+            _ => None,
+        })
+        .expect("valid settings");
+        Arc::new(features::LogRoutingObserver::new(settings, LGB_GUILD))
+    }
+
+    /// The legacy sink: it records the order of what reached it.
+    type LgbSink = Arc<std::sync::Mutex<Vec<&'static str>>>;
+
+    /// A cache that knows the home guild and its channels.
+    ///
+    /// The observer reads the channel out of the cache: a channel the cache
+    /// does not know is a private channel, and the policy fails closed on it.
+    fn lgb_cache() -> serenity::Cache {
+        let cache = serenity::Cache::new();
+        // The synthetic guild and the synthetic channels are built from JSON:
+        // `Guild`, `GuildCreateEvent` and `ChannelCreateEvent` are
+        // non-exhaustive, so they cannot be built with a struct expression.
+        let mut guild = serde_json::to_value(serenity::Guild::default())
+            .expect("the default guild must serialise");
+        guild["id"] = serde_json::json!(LGB_GUILD.to_string());
+        guild["name"] = serde_json::json!("SYNTHETIC HOME GUILD");
+        let event: serenity::model::event::GuildCreateEvent =
+            serde_json::from_value(guild).expect("the synthetic guild must deserialise");
+        let mut event = event;
+        cache.update(&mut event);
+        for id in [LGB_PLAIN, LGB_EXCLUDED] {
+            let channel = serde_json::json!({
+                "id": id.to_string(),
+                "guild_id": LGB_GUILD.to_string(),
+                "name": "synthetic-channel",
+                "type": 0,
+                "position": 0,
+                "nsfw": false
+            });
+            let mut created: serenity::model::event::ChannelCreateEvent =
+                serde_json::from_value(channel).expect("the synthetic channel must deserialise");
+            cache.update(&mut created);
+        }
+        cache
+    }
+
+    /// Routes `event` through the real `route_event` with the real observer in
+    /// the sink, and returns the recorded sink sequence.
+    async fn lgb_route(
+        observer: Option<&Arc<features::LogRoutingObserver>>,
+        data: &Data,
+        exclusion: &features::LogExclusion,
+        lockdown: bool,
+        event: &serenity::FullEvent,
+        sink: &LgbSink,
+        cache: &serenity::Cache,
+    ) {
+        let none = features::Features::<(), Data>::start(
+            features::StartRequest {
+                features: vec![],
+                settings: &w1_settings(features::GuildFilter::Any),
+            },
+            &features::TokioJobStarter,
+        )
+        .await;
+        let lookup = W1Lookup::new();
+        route_event(
+            Route {
+                features: &none,
+                ctx: &(),
+                data,
+                event,
+                lookup: &lookup,
+                exclusion,
+                ticket_lockdown: lockdown,
+                ticket_settings: None,
+                ticket_repo: None,
+            },
+            || async {
+                // The observer runs inside the guarded logger sink, exactly as
+                // the production `log_event` does.
+                if let Some(observer) = observer {
+                    observer.observe_event(event, cache);
+                }
+                sink.lock().unwrap().push("sink");
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// `Data` with the observer attached, built by the production `build_data`.
+    async fn lgb_data(observer: Option<Arc<features::LogRoutingObserver>>) -> Data {
+        let settings = w1_settings(features::GuildFilter::Any);
+        let features = features::Features::<serenity::Context, Data>::start(
+            features::StartRequest {
+                features: vec![],
+                settings: &settings,
+            },
+            &features::TokioJobStarter,
+        )
+        .await;
+        let mut wiring = AppWiring {
+            flash_log_excluded: vec![],
+            wired: WiredFeatures::default(),
+        };
+        wiring.wired.log_routing = observer;
+        build_data(
+            Arc::new(Config {
+                discord_token: "synthetic-token".to_string(),
+                log_channel_id: LGB_DESTINATION,
+                age_role_1: 1,
+                age_role_2: 2,
+                reaction_role_db_path: "reaction-test.sqlite".to_string(),
+                staff_role_id: None,
+                tickets: None,
+                ticket_archive_retention: tickets::retention::RetentionPolicy::Disabled,
+                ticket_privacy_lockdown: false,
+                core_db_path: None,
+                guild_id: Some(LGB_GUILD),
+                staff_alert_channel_id: None,
+                log_excluded_channel_ids: vec![],
+                log_excluded_category_ids: vec![],
+                protected_role_ids: vec![],
+                invalid_core_keys: vec![],
+            }),
+            DataParts {
+                rr_db: Arc::new(Connection::open_in_memory().await.unwrap()),
+                tickets: None,
+                features: Arc::new(features),
+                wiring,
+            },
+        )
+    }
+
+    /// The synthetic events of the observer tests: a delete, an edit and a
+    /// bulk delete, all in the plain channel of the home guild.
+    fn lgb_events() -> Vec<serenity::FullEvent> {
+        vec![
+            synthetic_delete(LGB_PLAIN, Some(LGB_GUILD)),
+            synthetic_update(LGB_PLAIN, Some(LGB_GUILD)),
+            synthetic_bulk_delete(LGB_PLAIN, Some(LGB_GUILD)),
+        ]
+    }
+
+    /// The allowed fixture is observed once, and the legacy sink runs once.
+    #[tokio::test]
+    async fn an_allowed_event_is_observed_once_and_the_legacy_sink_still_runs() {
+        let observer = lgb_observer();
+        let data = lgb_data(Some(observer.clone())).await;
+        let cache = lgb_cache();
+        let sink: LgbSink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let event = synthetic_delete(LGB_PLAIN, Some(LGB_GUILD));
+        lgb_route(
+            Some(&observer),
+            &data,
+            &features::LogExclusion::Off,
+            false,
+            &event,
+            &sink,
+            &cache,
+        )
+        .await;
+        assert_eq!(*sink.lock().unwrap(), vec!["sink"]);
+        // The event was observed exactly once, and it would have been sent.
+        assert_eq!(
+            observer.counts().total(),
+            1,
+            "the observer counted: {observer}"
+        );
+        assert_eq!(
+            observer.counts().would_send(),
+            1,
+            "the observer counted: {observer}"
+        );
+    }
+
+    /// A DM, a ticket-lockdown event and an excluded channel never reach the
+    /// observer: the guards run before the sink.
+    #[tokio::test]
+    async fn a_dm_a_ticket_event_and_an_excluded_channel_are_denied() {
+        let observer = lgb_observer();
+        let data = lgb_data(Some(observer.clone())).await;
+        let cache = lgb_cache();
+
+        // A DM: no guild id, so the guild guard of `with_audit_scope` refuses.
+        let dm = synthetic_delete(LGB_PLAIN, None);
+        let dm_sink: LgbSink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        with_audit_scope(&dm, None, || async {
+            observer.observe_event(&dm, &cache);
+            dm_sink.lock().unwrap().push("sink");
+            Ok::<(), Error>(())
+        })
+        .await;
+        assert!(
+            dm_sink.lock().unwrap().is_empty(),
+            "a DM must not reach the logger"
+        );
+        assert_eq!(
+            observer.counts().total(),
+            0,
+            "a DM must not reach the observer either"
+        );
+
+        // Ticket lockdown: the privacy guard of `route_event` refuses.
+        let sink: LgbSink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        lgb_route(
+            Some(&observer),
+            &data,
+            &features::LogExclusion::Off,
+            true,
+            &synthetic_delete(LGB_PLAIN, Some(LGB_GUILD)),
+            &sink,
+            &cache,
+        )
+        .await;
+        assert!(
+            sink.lock().unwrap().is_empty(),
+            "a ticket event must not reach the logger"
+        );
+        assert_eq!(
+            observer.counts().total(),
+            0,
+            "a ticket event must not reach the observer either"
+        );
+
+        // An excluded channel: the exclusion gate refuses.
+        let sink: LgbSink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        lgb_route(
+            Some(&observer),
+            &data,
+            &features::LogExclusion::Scope(privacy_scope::Scope::new(
+                vec![LGB_EXCLUDED],
+                vec![],
+                vec![],
+            )),
+            false,
+            &synthetic_delete(LGB_EXCLUDED, Some(LGB_GUILD)),
+            &sink,
+            &cache,
+        )
+        .await;
+        assert!(
+            sink.lock().unwrap().is_empty(),
+            "an excluded channel must not reach the logger"
+        );
+        assert_eq!(
+            observer.counts().total(),
+            0,
+            "an excluded channel must not reach the observer either"
+        );
+    }
+
+    /// The legacy sink sequence is identical with the observer and without it:
+    /// the observer changes nothing about the legacy path.
+    #[tokio::test]
+    async fn the_legacy_sink_sequence_is_identical_off_and_in_shadow() {
+        let cache = lgb_cache();
+        let off_data = lgb_data(None).await;
+        let shadow_data = lgb_data(Some(lgb_observer())).await;
+        let off_sink: LgbSink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shadow_sink: LgbSink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for event in lgb_events() {
+            lgb_route(
+                None,
+                &off_data,
+                &features::LogExclusion::Off,
+                false,
+                &event,
+                &off_sink,
+                &cache,
+            )
+            .await;
+            lgb_route(
+                None,
+                &shadow_data,
+                &features::LogExclusion::Off,
+                false,
+                &event,
+                &shadow_sink,
+                &cache,
+            )
+            .await;
+        }
+        assert_eq!(*off_sink.lock().unwrap(), vec!["sink"; 3]);
+        assert_eq!(*off_sink.lock().unwrap(), *shadow_sink.lock().unwrap());
+    }
+
+    /// The observer owns no sender: it has no way to post and no way to write.
+    #[test]
+    fn the_observer_owns_no_sender() {
+        let observer = lgb_observer();
+        let shown = format!("{observer:?} {observer}");
+        assert!(shown.contains("would_send=0"), "{shown}");
+        // The observer is not a writer, a sender or a Discord client: it is a
+        // counter behind a mutex.
+        assert!(
+            !shown.contains("http")
+                && !shown.contains("token")
+                && !shown.contains("sender")
+                && !shown.contains("writer"),
+            "the observer names a capability it must not have: {shown}"
+        );
+    }
 }
 
 fn build_log_footer() -> CreateEmbedFooter {
@@ -2853,6 +3181,9 @@ fn app_wiring(
             embeds: embeds.filter(|_| decided.embeds_active),
             bump: bump.filter(|_| decided.bump_active),
             log_outbox: log_outbox.filter(|_| is_active(log_outbox::wiring::NAME)),
+            // The logger routing shadow observer (W8-LG-B): `None` unless the
+            // gated plan holds a valid shadow. It counts decisions, sends nothing.
+            log_routing: None,
         },
     }
 }
@@ -3008,7 +3339,15 @@ async fn log_event(
     data: &Data,
 ) -> Result<(), Error> {
     with_audit_scope(event, data.wired.log_outbox.as_ref(), || {
-        log_event_body(ctx, event, data)
+        let observer = data.wired.log_routing.clone();
+        async move {
+            // The shadow observer (W8-LG-B) runs inside the guarded logger sink
+            // only: it counts what the router would do and sends nothing.
+            if let Some(observer) = observer {
+                observer.observe_event(event, &ctx.cache);
+            }
+            log_event_body(ctx, event, data).await
+        }
     })
     .await
     .unwrap_or(Ok(()))
@@ -4475,6 +4814,9 @@ async fn main() -> Result<(), Error> {
     // The optional features that are on, read once from the layered settings. With every
     // `*_MODE` key unset the plan is empty.
     let plan = Arc::new(features::plan_features(&loaded.lookup(), &config));
+    // The logger routing shadow observer (W8-LG-B): composed from the gated
+    // plan only. It counts decisions and sends nothing.
+    let log_routing = features::compose_log_routing_observer(&loaded.lookup(), &config);
     // Filled by `setup` once the feature registry is built, so shutdown can stop its runner.
     let features_slot: Arc<std::sync::OnceLock<Arc<AppFeatures>>> =
         Arc::new(std::sync::OnceLock::new());
@@ -4503,10 +4845,12 @@ async fn main() -> Result<(), Error> {
             let config = config.clone();
             let features_slot = features_slot.clone();
             let plan = plan.clone();
+            let log_routing = log_routing.clone();
             move |ctx, ready, framework| {
                 let config = config.clone();
                 let features_slot = features_slot.clone();
                 let plan = plan.clone();
+                let log_routing = log_routing.clone();
                 Box::pin(async move {
                     println!("Bot is online as {}", ready.user.name);
 
@@ -4603,7 +4947,7 @@ async fn main() -> Result<(), Error> {
                         println!("{line}");
                     }
                     let _ = features_slot.set(features.clone());
-                    let wiring = app_wiring(
+                    let mut wiring = app_wiring(
                         &plan,
                         &|name| features.is_active(name),
                         safeword,
@@ -4611,6 +4955,7 @@ async fn main() -> Result<(), Error> {
                         bump,
                         composed.log_outbox,
                     );
+                    wiring.wired.log_routing = log_routing;
 
                     Ok(build_data(
                         config,

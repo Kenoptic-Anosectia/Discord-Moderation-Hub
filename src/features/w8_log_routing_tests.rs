@@ -70,10 +70,7 @@ fn outcome_for(pairs: &[(&str, &str)]) -> LogRoutingOutcome {
 
 /// A valid shadow configuration: the mode plus a default destination.
 fn shadow_pairs() -> Vec<(&'static str, &'static str)> {
-    vec![
-        (KEY_MODE, "shadow"),
-        (KEY_DEFAULT_CHANNEL_ID, "791900"),
-    ]
+    vec![(KEY_MODE, "shadow"), (KEY_DEFAULT_CHANNEL_ID, "791900")]
 }
 
 /// A mapped member-ban fixture with the given ids.
@@ -118,28 +115,35 @@ fn allowed_facts() -> EventFacts {
 // The planning rules.
 // ---------------------------------------------------------------------------
 
-// 1. The mode key absent, blank, `off` or a word that is not a mode: the
-//    feature is absent and says nothing at all.
+// 1. The mode key absent, blank or `off`: the feature is absent and says
+//    nothing at all.
 #[test]
-fn absent_off_and_a_typo_leave_the_observer_absent_and_silent() {
+fn absent_and_off_leave_the_observer_absent_and_silent() {
     for pairs in [
         vec![],
         vec![(KEY_MODE, "")],
         vec![(KEY_MODE, "   ")],
         vec![(KEY_MODE, "off")],
-        vec![(KEY_MODE, "shadw")],
-        vec![(KEY_MODE, "SHADOWISH")],
+        vec![(KEY_MODE, "OFF")],
+        vec![(KEY_MODE, " off ")],
     ] {
         let outcome = outcome_for(&pairs);
-        assert!(
-            outcome.plan.is_none(),
-            "{pairs:?} must leave no plan"
-        );
+        assert!(outcome.plan.is_none(), "{pairs:?} must leave no plan");
         assert!(
             outcome.lines.is_empty(),
             "{pairs:?} must stay silent, got {:?}",
             outcome.lines
         );
+    }
+}
+
+// 1b. A word that is not a mode leaves no plan either, and says why.
+#[test]
+fn a_typo_leaves_no_plan() {
+    for word in ["shadw", "SHADOWISH", "shadowed", "on"] {
+        let outcome = outcome_for(&[(KEY_MODE, word)]);
+        assert!(outcome.plan.is_none(), "{word} must leave no plan");
+        assert_eq!(outcome.lines.len(), 1, "{word} must say exactly one thing");
     }
 }
 
@@ -153,8 +157,14 @@ fn a_typo_names_the_key_and_a_stable_code_and_never_the_value() {
     );
     let shown = outcome.lines.join(" ");
     assert!(!shown.contains("shadw"), "the value leaked: {shown}");
-    assert!(shown.contains("LOGROUTE_MODE"), "the key is missing: {shown}");
-    assert!(shown.contains("invalid_setting"), "the code is missing: {shown}");
+    assert!(
+        shown.contains("LOGROUTE_MODE"),
+        "the key is missing: {shown}"
+    );
+    assert!(
+        shown.contains("invalid_setting"),
+        "the code is missing: {shown}"
+    );
 }
 
 // 3. `live` is refused with a stable code, never with the value.
@@ -180,7 +190,10 @@ fn a_bad_active_setting_is_off_with_a_stable_key_and_code() {
     assert!(outcome.plan.is_none());
     assert_eq!(outcome.lines.len(), 1);
     let shown = outcome.lines.join(" ");
-    assert!(shown.contains("LOGROUTE_PRESET"), "the key is missing: {shown}");
+    assert!(
+        shown.contains("LOGROUTE_PRESET"),
+        "the key is missing: {shown}"
+    );
     assert!(shown.contains("invalid"), "the code is missing: {shown}");
     assert!(!shown.contains("nope"), "the value leaked: {shown}");
 }
@@ -233,10 +246,7 @@ fn every_key_the_observer_reads_is_registered() {
         KEY_IGNORE_USER_IDS,
         KEY_IGNORE_BOTS,
     ] {
-        assert!(
-            KNOWN_KEYS.contains(&key),
-            "the key {key} is not registered"
-        );
+        assert!(KNOWN_KEYS.contains(&key), "the key {key} is not registered");
     }
 }
 
@@ -286,7 +296,7 @@ fn settings_for(mode: &str) -> RouteSettings {
 #[test]
 fn the_observer_is_inert_outside_shadow_mode() {
     for mode in ["off", "live"] {
-        let observer = LogRoutingObserver::new(settings_for(mode));
+        let observer = LogRoutingObserver::new(settings_for(mode), HOME);
         assert!(!observer.is_active(), "{mode} must not be active");
         observer.observe(&allowed_facts());
         assert_eq!(observer.counts().total(), 0, "{mode} counted something");
@@ -322,9 +332,9 @@ fn a_dm_a_foreign_guild_and_an_excluded_channel_are_denied() {
     let composed = compose_log_routing(plan).expect("composed");
     let observer = composed.observer();
 
-    // A DM: no guild, private source.
+    // A DM: the source is private even when the guild is the home one.
     observer.observe(&ban_facts(
-        Tri::Unknown,
+        Tri::Yes,
         None,
         None,
         Some(ACTOR),
@@ -353,7 +363,10 @@ fn a_dm_a_foreign_guild_and_an_excluded_channel_are_denied() {
     assert_eq!(observer.counts().dropped(DropReason::PrivateSource), 1);
     assert_eq!(observer.counts().dropped(DropReason::ForeignGuild), 1);
     assert_eq!(
-        excluded.observer().counts().dropped(DropReason::IgnoredChannel),
+        excluded
+            .observer()
+            .counts()
+            .dropped(DropReason::IgnoredChannel),
         1
     );
     assert_eq!(excluded.observer().counts().would_send(), 0);
@@ -442,8 +455,28 @@ fn the_shadow_adds_no_command_and_no_core_database_file() {
     assert!(!baseline.reaction_roles_owned());
     assert!(!with_shadow.reaction_roles_owned());
 
-    // The plan of the other features is unchanged by the log-routing keys.
-    assert_eq!(baseline.lines, with_shadow.lines);
+    // The plan of the other features is unchanged by the log-routing keys: the
+    // only line the shadow adds is its own plan line.
+    let other_lines = |lines: &[String]| -> Vec<String> {
+        lines
+            .iter()
+            .filter(|line| !line.starts_with("Feature log_routing"))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(
+        other_lines(&baseline.lines),
+        other_lines(&with_shadow.lines)
+    );
+    assert!(
+        baseline.lines.is_empty(),
+        "the baseline must say nothing at all: {:?}",
+        baseline.lines
+    );
+    assert_eq!(
+        with_shadow.lines,
+        vec!["Feature log_routing planned: mode=shadow.".to_string()]
+    );
 
     // The observer needs no core database: it registers no job kind.
     let outcome = outcome_for(&shadow_pairs());
@@ -479,7 +512,10 @@ fn the_observer_counts_the_policy_decision() {
         panic!("the fixture must map");
     };
     let decision = crate::log_routing::policy::decide(&plan.settings, event, &context);
-    assert!(matches!(decision, crate::log_routing::policy::Decision::Send { .. }));
+    assert!(matches!(
+        decision,
+        crate::log_routing::policy::Decision::Send { .. }
+    ));
 
     observer.observe(&facts);
     assert_eq!(observer.counts().would_send(), 1);
@@ -497,7 +533,7 @@ fn the_observer_wraps_the_landed_shadow_counter() {
     assert_eq!(counter.counts().dropped(DropReason::ForeignGuild), 1);
 
     // The observer's own counter behaves the same way.
-    let observer = LogRoutingObserver::new(settings_for("shadow"));
+    let observer = LogRoutingObserver::new(settings_for("shadow"), HOME);
     observer.observe(&ban_facts(
         Tri::No,
         Some(CHANNEL),

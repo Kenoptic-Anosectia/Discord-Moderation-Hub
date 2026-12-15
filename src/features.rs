@@ -873,6 +873,7 @@ pub fn plan_features(lookup: &dyn Fn(&str) -> Option<String>, config: &Config) -
     plan_embeds(&mut plan, lookup, config, home);
     plan_bump(&mut plan, lookup, config.staff_role_id);
     plan_log_outbox(&mut plan, lookup, config);
+    plan_log_routing_feature(&mut plan, lookup, config);
     plan
 }
 
@@ -1621,7 +1622,6 @@ where
     })
 }
 
-
 // ---------------------------------------------------------------------------
 // The log routing shadow composition (W8-LG-B)
 // ---------------------------------------------------------------------------
@@ -1650,23 +1650,314 @@ pub struct LogRoutingOutcome {
     pub lines: Vec<String>,
 }
 
+/// What one Serenity event proves to the log routing observer (W8-LG-B).
+///
+/// The struct holds plain facts only: ids, counts and flags. It carries no
+/// message text, no user name, no channel name and no title, so no user
+/// content can enter the observer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogRoutingFacts {
+    /// The guild the event belongs to, when the event proved one.
+    pub guild_id: Option<u64>,
+    /// The channel the event happened in, when the facts know it.
+    pub source_channel: Option<u64>,
+    /// The category the source channel sits in, when the facts know it.
+    pub category: Option<u64>,
+    /// The member or user the event is about, when the facts know it.
+    pub actor: Option<u64>,
+    /// The roles the actor holds.
+    pub actor_roles: Vec<u64>,
+    /// Whether the actor is a bot, when the facts know it.
+    pub actor_is_bot: Option<bool>,
+    /// Whether the source is private (a DM or a group DM), when the facts know it.
+    pub private_source: Option<bool>,
+    /// How many messages the event affected, when the facts count them.
+    pub message_count: Option<u64>,
+}
+
+/// The facts the observer needs, read from one Serenity event.
+///
+/// The adapter is deliberately conservative: it reports only what the event
+/// payload itself proves. An event whose kind cannot be proven becomes
+/// [`EventKind::Unknown`], and the mapper then skips it, so the observer never
+/// invents a kind.
+pub fn log_routing_facts(
+    event: &serenity::FullEvent,
+    facts: &LogRoutingFacts,
+    home_guild: u64,
+) -> crate::log_routing::events::EventFacts {
+    use crate::log_routing::events::{EventFacts, EventKind, EventProof};
+    use crate::log_routing::policy::Tri;
+
+    let tri = |value: Option<bool>| match value {
+        Some(true) => Tri::Yes,
+        Some(false) => Tri::No,
+        None => Tri::Unknown,
+    };
+    // Fail closed: the guild is the home one only when the event proved the
+    // home guild itself. An event with no guild id is never the home guild.
+    let guild_is_home = match facts.guild_id {
+        Some(id) if id == home_guild => Tri::Yes,
+        Some(_) => Tri::No,
+        None => Tri::Unknown,
+    };
+    let (kind, proof) = match event {
+        serenity::FullEvent::MessageDelete { .. } => {
+            let count = facts.message_count.unwrap_or(1);
+            if count > 1 {
+                (
+                    EventKind::MessagesBulkDeleted,
+                    EventProof::MessageBulkDelete,
+                )
+            } else {
+                (EventKind::MessageDeleted, EventProof::MessageDelete)
+            }
+        }
+        serenity::FullEvent::MessageDeleteBulk { .. } => (
+            EventKind::MessagesBulkDeleted,
+            EventProof::MessageBulkDelete,
+        ),
+        serenity::FullEvent::MessageUpdate { .. } => {
+            (EventKind::MessageEdited, EventProof::MessageEdit)
+        }
+        serenity::FullEvent::GuildMemberAddition { .. } => {
+            (EventKind::MemberJoined, EventProof::MemberJoin)
+        }
+        serenity::FullEvent::GuildMemberRemoval { .. } => {
+            (EventKind::MemberLeft, EventProof::MemberLeave)
+        }
+        serenity::FullEvent::GuildBanAddition { .. } => {
+            (EventKind::MemberBanned, EventProof::MemberBan)
+        }
+        serenity::FullEvent::GuildBanRemoval { .. } => {
+            (EventKind::MemberUnbanned, EventProof::MemberUnban)
+        }
+        serenity::FullEvent::GuildMemberUpdate { .. } => {
+            (EventKind::RolesChanged, EventProof::RoleChange)
+        }
+        serenity::FullEvent::ChannelCreate { .. } => {
+            (EventKind::ChannelCreated, EventProof::ChannelCreate)
+        }
+        serenity::FullEvent::ChannelDelete { .. } => {
+            (EventKind::ChannelDeleted, EventProof::ChannelDelete)
+        }
+        serenity::FullEvent::ChannelUpdate { .. } => {
+            (EventKind::ChannelUpdated, EventProof::ChannelUpdate)
+        }
+        serenity::FullEvent::VoiceStateUpdate { .. } => {
+            (EventKind::VoiceJoined, EventProof::VoiceJoin)
+        }
+        serenity::FullEvent::InviteCreate { .. } => {
+            (EventKind::InviteCreated, EventProof::InviteCreate)
+        }
+        serenity::FullEvent::InviteDelete { .. } => {
+            (EventKind::InviteDeleted, EventProof::InviteDelete)
+        }
+        serenity::FullEvent::GuildEmojisUpdate { .. } => {
+            (EventKind::EmojiChanged, EventProof::EmojiChange)
+        }
+        // Every other event: the shape is not known, so no kind is proven.
+        _ => (EventKind::Unknown, EventProof::None),
+    };
+    EventFacts {
+        kind,
+        guild_is_home,
+        source_channel: facts.source_channel,
+        category: facts.category,
+        actor: facts.actor,
+        actor_roles: facts.actor_roles.clone(),
+        actor_is_bot: tri(facts.actor_is_bot),
+        private_source: tri(facts.private_source),
+        message_count: facts.message_count,
+        proof,
+    }
+}
+
+/// Reads the facts of one Serenity event out of the cache.
+///
+/// The reader is deliberately conservative: it reports only what the event
+/// payload or the cache proves. A fact that is not proven stays `None`, and
+/// the policy then fails closed on it.
+///
+/// It reads the cache only: it makes no HTTP call, writes nothing and holds no
+/// sender.
+pub fn read_log_routing_facts(
+    event: &serenity::FullEvent,
+    cache: &serenity::Cache,
+) -> LogRoutingFacts {
+    use serenity::FullEvent as E;
+    let mut facts = LogRoutingFacts::default();
+    let (guild, channel, actor, count) = match event {
+        E::Message { new_message } => (
+            new_message.guild_id.map(|g| g.get()),
+            Some(new_message.channel_id.get()),
+            Some(new_message.author.id.get()),
+            Some(1),
+        ),
+        E::MessageUpdate { event, new, .. } => (
+            event
+                .guild_id
+                .or_else(|| new.as_ref().and_then(|m| m.guild_id))
+                .map(|g| g.get()),
+            Some(event.channel_id.get()),
+            event.author.as_ref().map(|a| a.id.get()),
+            Some(1),
+        ),
+        E::MessageDelete {
+            channel_id,
+            guild_id,
+            ..
+        } => (
+            guild_id.map(|g| g.get()),
+            Some(channel_id.get()),
+            None,
+            Some(1),
+        ),
+        E::MessageDeleteBulk {
+            channel_id,
+            guild_id,
+            ..
+        } => (
+            guild_id.map(|g| g.get()),
+            Some(channel_id.get()),
+            None,
+            Some(1),
+        ),
+        E::GuildMemberAddition { new_member } => (
+            Some(new_member.guild_id.get()),
+            None,
+            Some(new_member.user.id.get()),
+            None,
+        ),
+        E::GuildMemberRemoval { guild_id, user, .. } => {
+            (Some(guild_id.get()), None, Some(user.id.get()), None)
+        }
+        E::GuildBanAddition {
+            guild_id,
+            banned_user,
+        } => (Some(guild_id.get()), None, Some(banned_user.id.get()), None),
+        E::GuildBanRemoval {
+            guild_id,
+            unbanned_user,
+        } => (
+            Some(guild_id.get()),
+            None,
+            Some(unbanned_user.id.get()),
+            None,
+        ),
+        E::GuildMemberUpdate { event, .. } => (
+            Some(event.guild_id.get()),
+            None,
+            Some(event.user.id.get()),
+            None,
+        ),
+        E::ChannelCreate { channel } => (Some(channel.guild_id.get()), None, None, None),
+        E::ChannelDelete { channel, .. } => (Some(channel.guild_id.get()), None, None, None),
+        E::ChannelUpdate { old, .. } => (old.as_ref().map(|c| c.guild_id.get()), None, None, None),
+        E::VoiceStateUpdate { new, .. } => (
+            new.guild_id.map(|g| g.get()),
+            new.channel_id.map(|c| c.get()),
+            Some(new.user_id.get()),
+            None,
+        ),
+        E::InviteCreate { data } => (data.guild_id.map(|g| g.get()), None, None, None),
+        E::InviteDelete { data } => (data.guild_id.map(|g| g.get()), None, None, None),
+        E::GuildEmojisUpdate { guild_id, .. } => (Some(guild_id.get()), None, None, None),
+        // Every other event: the facts stay empty, so the mapper skips it.
+        _ => (None, None, None, None),
+    };
+    facts.guild_id = guild;
+    facts.message_count = count;
+    // A channel id of zero is "no channel", not the channel with id zero.
+    facts.source_channel = channel.filter(|id| *id != 0);
+    facts.actor = actor;
+    // The roles the actor holds and whether it is a bot, when the cache knows
+    // the member.
+    if let (Some(guild_id), Some(actor)) = (guild, actor) {
+        if let Some(cached) = cache.guild(serenity::GuildId::new(guild_id)) {
+            if let Some(member) = cached.members.get(&serenity::UserId::new(actor)) {
+                facts.actor_roles = member.roles.iter().map(|r| r.get()).collect();
+                facts.actor_is_bot = Some(member.user.bot);
+            }
+        }
+    }
+    // A private source: an event with no guild id is never a guild event, and
+    // a channel the cache does not know is a private channel, not a guild one.
+    facts.private_source = match guild {
+        None => Some(true),
+        Some(_) => facts.source_channel.map(|id| !is_guild_channel(cache, id)),
+    };
+    // The category of the source channel, when the cache knows the channel.
+    facts.category = facts
+        .source_channel
+        .and_then(|id| category_of(cache, id))
+        .filter(|id| *id != 0);
+    facts
+}
+
+/// The category a channel sits in, when the cache knows the channel.
+fn category_of(cache: &serenity::Cache, channel_id: u64) -> Option<u64> {
+    let channel = serenity::ChannelId::new(channel_id);
+    for guild in cache.guilds() {
+        let Some(guild) = cache.guild(guild) else {
+            continue;
+        };
+        if let Some(found) = guild.channels.get(&channel) {
+            return found.parent_id.map(|p| p.get());
+        }
+    }
+    None
+}
+
+/// Whether the cache knows the channel as a guild channel.
+///
+/// A channel the cache does not know is not widened into a guild channel: the
+/// source is treated as private, so the policy fails closed.
+fn is_guild_channel(cache: &serenity::Cache, channel_id: u64) -> bool {
+    let channel = serenity::ChannelId::new(channel_id);
+    for guild in cache.guilds() {
+        let Some(guild) = cache.guild(guild) else {
+            continue;
+        };
+        if guild.channels.contains_key(&channel) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The shadow observer of the log router (W8-LG-B).
 ///
-/// The observer owns NO sender: it has no writer, no HTTP client, no serenity
-/// type and no database handle, so it can never post to Discord and can never
+/// The observer owns NO sender: it has no writer, no HTTP client, no database
+/// handle and no way to reach Discord, so it can never post and can never
 /// write to SQLite. It counts what the pure policy would have done.
-#[derive(Debug)]
 pub struct LogRoutingObserver {
     settings: crate::log_routing::policy::RouteSettings,
+    home_guild: u64,
     counter: Mutex<crate::log_routing::shadow::ShadowCounter>,
 }
 
+impl fmt::Debug for LogRoutingObserver {
+    /// The `Debug` form of the observer.
+    ///
+    /// It prints counts and stable codes only: the home guild id, the settings
+    /// and the counted destinations are never written out.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LogRoutingObserver")
+            .field("mode", &self.settings.mode())
+            .field("is_active", &self.is_active())
+            .field("counts", &self.counts())
+            .finish()
+    }
+}
+
 impl LogRoutingObserver {
-    /// A new observer for the given settings.
-    pub fn new(settings: crate::log_routing::policy::RouteSettings) -> Self {
+    /// A new observer for the given settings and home guild.
+    pub fn new(settings: crate::log_routing::policy::RouteSettings, home_guild: u64) -> Self {
         let mode = settings.mode();
         Self {
             settings,
+            home_guild,
             counter: Mutex::new(crate::log_routing::shadow::ShadowCounter::new(mode)),
         }
     }
@@ -1676,7 +1967,18 @@ impl LogRoutingObserver {
         self.counter.lock().unwrap().is_active()
     }
 
-    /// Observes one event.
+    /// Observes one Serenity event.
+    ///
+    /// The facts are read from the cache, mapped by the pure mapper and
+    /// decided by the pure policy. The observer only counts the decision: it
+    /// sends nothing and writes nothing.
+    pub fn observe_event(&self, event: &serenity::FullEvent, cache: &serenity::Cache) {
+        let facts = read_log_routing_facts(event, cache);
+        let built = log_routing_facts(event, &facts, self.home_guild);
+        self.observe(&built);
+    }
+
+    /// Observes one already-mapped event.
     ///
     /// The facts are mapped by the pure mapper and decided by the pure policy;
     /// the observer only counts the decision.
@@ -1699,8 +2001,31 @@ impl LogRoutingObserver {
     }
 
     /// The aggregate of the hour that ended, if a new hour started.
+    ///
+    /// The hourly emission is not wired yet: the counter's own window is
+    /// opened by the first call, and the aggregate of the hour that ended is
+    /// handed out by the first call in the next hour.
+    #[allow(dead_code)] // the hourly emission is wired by a later card
     pub fn aggregate(&self, now: i64) -> Option<crate::log_routing::shadow::Aggregate> {
         self.counter.lock().unwrap().aggregate(now)
+    }
+}
+
+impl fmt::Display for LogRoutingObserver {
+    /// The counts of the open hour, as `would_send=<n>` and one
+    /// `drop:<reason>=<n>` per drop reason that was counted.
+    ///
+    /// The line carries counts and stable codes only: no channel id, no user
+    /// id, no name and no message text.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let counts = self.counts();
+        let mut parts = vec![format!("would_send={}", counts.would_send())];
+        for (outcome, count) in counts.outcomes() {
+            if let crate::log_routing::shadow::Outcome::Drop(reason) = outcome {
+                parts.push(format!("drop:{}={}", reason.code(), count));
+            }
+        }
+        f.write_str(&parts.join(" "))
     }
 }
 
@@ -1717,41 +2042,159 @@ impl LogRoutingComposition {
     }
 }
 
-impl fmt::Display for LogRoutingObserver {
-    /// The counts of the open hour, as `would_send=<n>` and one
-    /// `drop:<reason>=<n>` per drop reason that was counted.
-    ///
-    /// The line carries counts and stable codes only: no channel id, no user
-    /// id, no name and no message text.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let counts = self.counts();
-        let mut parts = vec![format!(
-            "would_send={}",
-            counts.would_send()
-        )];
-        for (outcome, count) in counts.outcomes() {
-            if let crate::log_routing::shadow::Outcome::Drop(reason) = outcome {
-                parts.push(format!("drop:{}={}", reason.code(), count));
-            }
-        }
-        f.write_str(&parts.join(" "))
+/// Plans the log routing feature (W8-LG-B).
+///
+/// The rules are the composition rules of the card:
+/// * the mode key absent, blank, `off` or a word that is not a mode -> the
+///   feature is absent and silent;
+/// * `live` -> refused with a stable code, because this card builds the shadow
+///   only and the live path is a separate, separately gated card;
+/// * a refused setting -> absent with one line naming the key and a stable
+///   code, never the value;
+/// * no usable home guild -> absent with the `home_guild_missing` code.
+///
+/// Pure: it reads the settings through `lookup` and the guild through
+/// `config`, and it touches no file, no clock and no Discord.
+pub fn plan_log_routing(
+    lookup: &dyn Fn(&str) -> Option<String>,
+    config: &Config,
+) -> LogRoutingOutcome {
+    use crate::log_routing::policy as route_policy;
+    let mut outcome = LogRoutingOutcome::default();
+    let raw = lookup(route_policy::KEY_MODE);
+    let word = raw.as_deref().map(str::trim).unwrap_or("");
+    if word.is_empty() {
+        // Absent: the feature was not asked for, so it says nothing at all.
+        return outcome;
     }
+    match crate::settings::parse_mode(route_policy::KEY_MODE, Some(word)) {
+        // The shared parser returns Off for both a typo and an explicit off, so
+        // the raw word decides which one it is.
+        Ok(Mode::Off) if !word.eq_ignore_ascii_case("off") => {
+            // The mode key is named, the word is not.
+            outcome.lines.push(stays_off(
+                "log_routing",
+                &format!("{}: invalid_setting", route_policy::KEY_MODE),
+            ));
+            return outcome;
+        }
+        Ok(Mode::Off) => {
+            // Explicitly off: silent, like every other feature.
+            return outcome;
+        }
+        Ok(Mode::Live) => {
+            // The live path is a separate card with its own port and its own gate.
+            // Refusing it here keeps this card shadow-only. The code names the
+            // refusal, not the mode word, so the value never reaches the line.
+            outcome.lines.push(stays_off(
+                "log_routing",
+                &format!(
+                    "setting refused ({}: mode_not_supported)",
+                    route_policy::KEY_MODE
+                ),
+            ));
+            return outcome;
+        }
+        Ok(Mode::Shadow) => {}
+        Err(_) => {
+            // An unreadable mode word is off. The mode key is named, the word is not.
+            outcome.lines.push(stays_off(
+                "log_routing",
+                &format!("{}: invalid_setting", route_policy::KEY_MODE),
+            ));
+            return outcome;
+        }
+    }
+    let home = match guild_filter(config.guild_id, &config.invalid_core_keys) {
+        GuildFilter::Only(guild) => Some(guild),
+        GuildFilter::Any | GuildFilter::Closed => None,
+    };
+    let Some(home_guild) = home.filter(|id| *id != 0) else {
+        outcome.lines.push(stays_off(
+            "log_routing",
+            "home guild missing (home_guild_missing)",
+        ));
+        return outcome;
+    };
+    match route_policy::RouteSettings::from_lookup(|key| lookup(key)) {
+        Err(error) => {
+            outcome.lines.push(stays_off(
+                "log_routing",
+                &format!("setting refused ({}: {})", error.key(), error.kind().code()),
+            ));
+        }
+        Ok(settings) => {
+            outcome.lines.push(format!(
+                "Feature log_routing planned: mode={}.",
+                mode_word(settings.mode())
+            ));
+            outcome.plan = Some(LogRoutingPlan {
+                settings,
+                home_guild,
+            });
+        }
+    }
+    outcome
 }
 
-/// Plans the log routing feature (W8-LG-B).
-pub fn plan_log_routing(
-    _lookup: &dyn Fn(&str) -> Option<String>,
-    _config: &Config,
-) -> LogRoutingOutcome {
-    LogRoutingOutcome::default()
+/// Plans the logger routing feature and merges its lines into the plan.
+///
+/// The lines become the lines of the plan, so the caller that prints the
+/// plan's lines prints the log routing line too. The plan of the feature
+/// itself stays separate: only the composition reads it.
+pub fn plan_log_routing_feature(
+    plan: &mut FeaturePlan,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    config: &Config,
+) {
+    let outcome = plan_log_routing(lookup, config);
+    plan.lines.extend(outcome.lines);
+}
+
+/// Composes the logger routing shadow observer (W8-LG-B) from the gated plan.
+///
+/// `None` when the feature is absent, off, refused or `live`. Otherwise
+/// exactly one observer is built. The observer counts decisions and sends
+/// nothing.
+pub fn compose_log_routing_observer(
+    lookup: &dyn Fn(&str) -> Option<String>,
+    config: &Config,
+) -> Option<Arc<LogRoutingObserver>> {
+    plan_log_routing(lookup, config)
+        .plan
+        .as_ref()
+        .and_then(compose_log_routing)
+        .map(|composed| composed.observer().clone())
 }
 
 /// Composes the log routing observer from the gated plan.
-pub fn compose_log_routing(_plan: &LogRoutingPlan) -> Option<LogRoutingComposition> {
-    None
+///
+/// `None` when the plan does not hold a log routing feature: an absent, off,
+/// refused or `live` feature composes nothing, starts no task and reads no
+/// event. Otherwise exactly one observer is built.
+///
+/// The composition is deliberately free of any write capability: the observer
+/// holds the policy settings and the shadow counter and nothing else, so it
+/// owns no sender and can never post.
+pub fn compose_log_routing(plan: &LogRoutingPlan) -> Option<LogRoutingComposition> {
+    // Only a shadow runs here. A plan that somehow holds another mode composes
+    // nothing rather than an observer that would do nothing.
+    if plan.settings.mode() != Mode::Shadow {
+        return None;
+    }
+    Some(LogRoutingComposition {
+        observer: Arc::new(LogRoutingObserver::new(
+            plan.settings.clone(),
+            plan.home_guild,
+        )),
+    })
 }
 
 /// True when the log routing feature needs the core database.
+///
+/// The observer is a counter in memory: it reads no store and writes none, so
+/// it never needs the core database.
+#[allow(dead_code)] // the startup card reads this seam; the observer needs no store
 pub fn log_routing_needs_core_db(_plan: &LogRoutingPlan) -> bool {
     false
 }
