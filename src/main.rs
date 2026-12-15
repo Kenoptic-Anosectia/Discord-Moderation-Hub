@@ -1972,6 +1972,43 @@ mod tests {
         ]
     }
 
+    /// The adapter reads the guild out of the event: an event of another guild
+    /// is dropped as a foreign guild, never as a would-send.
+    #[test]
+    fn an_event_of_another_guild_is_dropped_as_a_foreign_guild() {
+        let observer = lgb_observer();
+        let cache = lgb_cache();
+        let event = synthetic_delete(LGB_PLAIN, Some(LGB_GUILD + 1));
+        observer.observe_event(&event, &cache);
+        assert_eq!(observer.counts().would_send(), 0, "{observer}");
+        assert_eq!(
+            observer
+                .counts()
+                .dropped(crate::log_routing::policy::DropReason::ForeignGuild),
+            1,
+            "{observer}"
+        );
+    }
+
+    /// The adapter reads the source out of the cache: a channel the cache does
+    /// not know is a private source, so the event is dropped rather than sent.
+    #[test]
+    fn an_event_in_an_unknown_channel_is_dropped_as_a_private_source() {
+        let observer = lgb_observer();
+        let cache = lgb_cache();
+        // The cache knows the home guild and its two channels only.
+        let event = synthetic_delete(LGB_PLAIN + 500, Some(LGB_GUILD));
+        observer.observe_event(&event, &cache);
+        assert_eq!(observer.counts().would_send(), 0, "{observer}");
+        assert_eq!(
+            observer
+                .counts()
+                .dropped(crate::log_routing::policy::DropReason::PrivateSource),
+            1,
+            "{observer}"
+        );
+    }
+
     /// The allowed fixture is observed once, and the legacy sink runs once.
     #[tokio::test]
     async fn an_allowed_event_is_observed_once_and_the_legacy_sink_still_runs() {
