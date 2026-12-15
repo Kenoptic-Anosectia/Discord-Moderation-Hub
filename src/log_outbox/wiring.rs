@@ -11,8 +11,8 @@ use super::config::LogOutboxSettings;
 use super::discord::{self, SerenityLogSender};
 use super::policy::{EnqueueScope, SendFailure, MAX_PAYLOAD_BYTES};
 use super::runtime::{
-    Clock, EnqueueOutcome, EnqueueRequest, JobScheduler, LogPayload, LogSender, Runtime,
-    RuntimeError, StaffAlerter, WakeOutcome, WakeRequest, KIND,
+    corrupt_row_summary, Clock, EnqueueOutcome, EnqueueRequest, JobScheduler, LogPayload,
+    LogSender, Runtime, RuntimeError, StaffAlerter, WakeOutcome, WakeRequest, KIND,
 };
 use super::store::{Store, StoreError};
 use crate::features::{self, Feature, JobSignal, LogExclusion};
@@ -512,8 +512,15 @@ impl Handle {
         let live = self.live.get().ok_or(RuntimeError::SchedulerRefused)?;
         let mut store = live.store.lock().map_err(|_| StoreError::Sqlite)?;
         let mut alerts = Alerts(self.post.clone());
-        self.runtime(live, &mut store, &mut alerts)
+        let report = self
+            .runtime(live, &mut store, &mut alerts)
             .reconcile(self.clock.now())?;
+        if report.corrupt_rows != 0 && self.plan.staff_channel.is_none() {
+            eprintln!(
+                "Audit-log outbox: {}",
+                corrupt_row_summary(report.corrupt_rows)
+            );
+        }
         self.ready.store(true, Ordering::Release);
         Ok(())
     }

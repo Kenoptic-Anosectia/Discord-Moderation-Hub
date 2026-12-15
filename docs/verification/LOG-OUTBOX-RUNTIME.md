@@ -11,10 +11,12 @@ history. Every query is guild-scoped: a row of one guild cannot be read, changed
 another guild's id. `insert` re-checks `may_enqueue`, `log_channel_usable` and `over_row_cap` and
 truncates the payload with `truncate_text` (marker ` [truncated]`); a payload with a control
 character, a line separator or an invisible format character is refused as a class
-(`hostile_payload`). A row that cannot be read back exactly is `corrupt_row`, never a panic. `claim`
-is the compare-and-swap that marks the row BEFORE the send: it moves the row's due time to the end
-of the lease, and only when the row is due. The runtime's traits are `LogSender` (one payload, one
-channel, `Result<(), SendFailure>`), `StaffAlerter` (a stable code only), `Clock` (unix seconds) and
+(`hostile_payload`). A row that cannot be read back exactly is `corrupt_row`, never a panic. Scans
+skip and count such rows without deleting them. `claim` is the compare-and-swap before the send:
+it moves a due row's `next_at` to a lease end strictly after `now` and returns the attempt count and
+lease end. Send acknowledgements require that both still match. The runtime's traits are `LogSender`
+(one payload, one channel, `Result<(), SendFailure>`), `StaffAlerter` (a stable code, with a count
+for a corrupt-row scan), `Clock` (unix seconds) and
 `JobScheduler` (arm a wake-up for a row at a time). The job kind is `log_send`; it is NOT
 `AtMostOnce`, so a restart may run it again. The retry is driven by the row's own `next_at`, not by
 the queue's attempt counter. `JOB_KINDS` publishes that kind with its restart policy (`RunAgain`),
@@ -22,14 +24,15 @@ the way `flash::JOB_KINDS` and `voice_rooms::JOB_KINDS` do: a kind missing from 
 abandoned after a restart as `restart_unregistered_kind`, which would strand a pending row with no
 live job. `enqueue` stores the row and arms a wake-up; nothing is stored for a DM, a ticket channel,
 an excluded channel, an unset channel id or another guild. `handle_wakeup` re-reads the row: a row
-that is gone, of another guild or not due yet is a no-op, and the row is claimed before the send, so
-a stale, duplicate or abandoned wake-up never sends twice. On success the row is deleted at once; on
-a retryable failure its `next_at` moves and a new wake-up is armed; on a terminal failure the row is
-deleted and staff are told once with the code only. An expired row is deleted with the alert
-`log_expired`. `reconcile` purges the expired rows and re-arms a wake-up for every row still owed; a
-repeated reconcile re-arms the same rows for the same times, so it creates no extra work. **Delivery
-is at-least-once:** the send happens BEFORE the delete, so a crash between the two never loses a
-record (the row is still there and the next reconcile sends it again) but can log one line twice.
+that is gone, of another guild or not due yet is a no-op. A wake cannot send the row while another
+worker holds an unexpired lease. The current holder deletes on success, updates `next_at` and arms a
+wake on retryable failure, or deletes and alerts staff on terminal failure. An expired row is deleted
+with the alert `log_expired`. A stale acknowledgement after takeover cannot delete, retry or alert.
+`reconcile` purges healthy expired rows and re-arms the healthy rows still owed; a repeated reconcile
+re-arms the same rows for the same times, so it creates no extra work. Each reconcile that finds
+corrupt rows reports only `corrupt_row` and the total count, in one staff alert (or a local diagnostic
+if there is no staff channel). The fence does **not** guarantee exactly-once delivery: a crash after
+sending but before acknowledgement, or a send that outlives its lease, can still produce duplicates.
 
 ## The serenity adapter (`src/log_outbox/discord.rs`)
 `failure_for_status` turns an HTTP status into the policy's failure: 429 is rate limited, 403 is

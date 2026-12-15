@@ -160,7 +160,8 @@ pub trait LogSender: Send + Sync {
 
 /// Reports a failure to the staff alert channel.
 ///
-/// The alert carries a stable code only, never message text, a name or an id.
+/// The alert carries a stable code (and a count for a corrupt-row scan), never
+/// message text, a name or a row id.
 pub trait StaffAlerter {
     fn alert(&mut self, channel_id: u64, code: &str);
 }
@@ -212,6 +213,8 @@ pub enum WakeOutcome {
     WrongGuild,
     /// Another worker claimed the row first: nothing to do.
     AlreadyClaimed,
+    /// The acknowledgement no longer matches the claim: no write or alert was made.
+    StaleClaim,
     /// The row aged out: it was deleted and staff were told.
     Expired,
     /// The send failed and the row will be tried again at the given time.
@@ -313,7 +316,8 @@ where
     ///
     /// The send happens before the delete, so a crash in between loses nothing: the
     /// row is still there and the next reconcile sends it again. The price is that
-    /// such a crash can log one line twice.
+    /// such a crash or a lease takeover can log one line twice. The claim fences
+    /// acknowledgement, not delivery, and does not provide exactly-once delivery.
     pub async fn handle_wakeup(
         &mut self,
         request: &WakeRequest,
@@ -332,18 +336,20 @@ where
             // Early or stale: the row is not owed yet.
             return Ok(WakeOutcome::NotDue);
         }
-        if is_expired(row.created_at, now, self.max_age_days) {
-            // The row aged out: it is dropped and staff are told.
-            self.store.delete(home, row.id)?;
-            self.alert(CODE_EXPIRED);
-            return Ok(WakeOutcome::Expired);
-        }
         // Claim the row BEFORE the side effect: the claim moves the due time to the
         // end of the lease, so a second wake-up for the same row finds a row that is
         // not due and does nothing.
         let lease_until = now.saturating_add(CLAIM_LEASE_SECS);
-        if !self.store.claim(home, row.id, now, lease_until)? {
+        let Some(claim) = self.store.claim(home, row.id, now, lease_until)? else {
             return Ok(WakeOutcome::AlreadyClaimed);
+        };
+        if is_expired(row.created_at, now, self.max_age_days) {
+            // The row aged out: alert only if we removed it under our claim.
+            if !self.store.delete(home, row.id, claim)? {
+                return Ok(WakeOutcome::StaleClaim);
+            }
+            self.alert(CODE_EXPIRED);
+            return Ok(WakeOutcome::Expired);
         }
         let payload = LogPayload {
             channel: row.channel,
@@ -352,15 +358,22 @@ where
         match self.sender.send(&payload).await {
             Ok(()) => {
                 // Sent: the row goes at once. There is no history.
-                self.store.delete(home, row.id)?;
-                Ok(WakeOutcome::Sent)
+                if self.store.delete(home, row.id, claim)? {
+                    Ok(WakeOutcome::Sent)
+                } else {
+                    Ok(WakeOutcome::StaleClaim)
+                }
             }
             Err(failure) => {
-                let disposition = classify(failure, row.attempts);
+                let disposition = classify(failure, claim.attempts);
                 match disposition {
                     Disposition::RetryIn(secs) => {
                         let due_at = now.saturating_add(secs);
-                        self.store.record_failure(home, row.id, due_at)?;
+                        match self.store.record_failure(home, row.id, claim, due_at) {
+                            Ok(_) => (),
+                            Err(StoreError::NotFound) => return Ok(WakeOutcome::StaleClaim),
+                            Err(error) => return Err(error.into()),
+                        }
                         self.scheduler.arm(&WakeRequest {
                             guild: home,
                             row_id: row.id,
@@ -370,7 +383,9 @@ where
                     }
                     Disposition::Terminal(code) => {
                         // Given up for good: the row goes and staff are told once.
-                        self.store.delete(home, row.id)?;
+                        if !self.store.delete(home, row.id, claim)? {
+                            return Ok(WakeOutcome::StaleClaim);
+                        }
                         self.alert(code);
                         Ok(WakeOutcome::Terminal { code })
                     }
@@ -388,10 +403,13 @@ where
         let Some(home) = self.home_guild() else {
             return Ok(ReconcileReport::default());
         };
-        let expired = self.store.purge_expired(home, now, self.max_age_days)?;
-        let rows = self.store.due_all(home)?;
+        let purge = self.store.purge_expired(home, now, self.max_age_days)?;
+        let corrupt_rows = purge.remaining.corrupt_rows;
+        if corrupt_rows != 0 {
+            self.alert(&corrupt_row_summary(corrupt_rows));
+        }
         let mut rearmed = Vec::new();
-        for row in rows {
+        for row in purge.remaining.rows {
             self.scheduler.arm(&WakeRequest {
                 guild: home,
                 row_id: row.id,
@@ -399,15 +417,15 @@ where
             })?;
             rearmed.push(row.id);
         }
-        Ok(ReconcileReport { expired, rearmed })
+        Ok(ReconcileReport {
+            expired: purge.expired,
+            rearmed,
+            corrupt_rows,
+        })
     }
 
-    /// Raise one staff alert for a stable code.
-    ///
-    /// The code is the only thing that leaves this module: no id, no name and no
-    /// message text. When there is no staff channel the outcome still names the code,
-    /// so the caller can log it: a failure is never silently discarded.
-    fn alert(&mut self, code: &'static str) {
+    /// Raise one staff alert carrying only a stable code and, for a scan, a count.
+    fn alert(&mut self, code: &str) {
         if let Some(channel) = self.staff_channel {
             self.alerter.alert(channel, code);
         }
@@ -421,6 +439,12 @@ pub struct ReconcileReport {
     pub expired: u32,
     /// The ids of the rows that were re-armed, in order.
     pub rearmed: Vec<i64>,
+    /// How many corrupt rows were skipped and left in the store.
+    pub corrupt_rows: usize,
+}
+
+pub(crate) fn corrupt_row_summary(count: usize) -> String {
+    format!("{}: {count}", StoreError::CorruptRow.code())
 }
 
 /// The stable code of an expired row.
@@ -896,7 +920,7 @@ mod tests {
         let big = "x".repeat(MAX_PAYLOAD_BYTES + 100);
         let outcome = enqueue(&mut world, &big).await;
         assert!(matches!(outcome, EnqueueOutcome::Stored { .. }));
-        let row = world.store.due_all(GUILD).unwrap().pop().unwrap();
+        let row = world.store.due_all(GUILD).unwrap().rows.pop().unwrap();
         assert!(row.payload.len() <= MAX_PAYLOAD_BYTES);
         assert!(row.payload.ends_with(" [truncated]"));
     }
@@ -1629,7 +1653,7 @@ mod tests {
 
             // The invariant: no row is left pending without a wake-up armed for it.
             let pending = world.scheduler.pending();
-            for row in world.store.due_all(GUILD).unwrap() {
+            for row in world.store.due_all(GUILD).unwrap().rows {
                 assert!(
                     pending.contains_key(&row.id),
                     "seed {seed}: row {} is pending with no wake-up armed",
@@ -1723,6 +1747,7 @@ mod tests {
         let report = world.runtime().reconcile(NOW).unwrap();
         assert_eq!(report.expired, 1);
         assert_eq!(report.rearmed, vec![good]);
+        assert_eq!(report.corrupt_rows, 2);
         assert_eq!(
             world.scheduler.armed(),
             vec![WakeRequest {
@@ -1763,9 +1788,10 @@ mod tests {
             let now = NOW + CLAIM_LEASE_SECS;
             assert!(other
                 .claim(GUILD, row_id, now, now + CLAIM_LEASE_SECS)
-                .unwrap());
+                .unwrap()
+                .is_some());
             gate.open();
-            call.await.unwrap();
+            assert_eq!(call.await.unwrap(), WakeOutcome::StaleClaim);
         }
         assert!(
             world.alerter.codes().is_empty(),
@@ -1998,10 +2024,16 @@ mod tests {
 
         // The first worker claims the row and wins it.
         let lease_until = NOW + CLAIM_LEASE_SECS;
-        assert!(store_a.claim(GUILD, row_id, NOW, lease_until).unwrap());
+        assert!(store_a
+            .claim(GUILD, row_id, NOW, lease_until)
+            .unwrap()
+            .is_some());
         // The second worker claims the same row and loses it.
         assert!(
-            !store_b.claim(GUILD, row_id, NOW, lease_until).unwrap(),
+            store_b
+                .claim(GUILD, row_id, NOW, lease_until)
+                .unwrap()
+                .is_none(),
             "two workers claimed the same row"
         );
         // So the second worker's wake-up finds a row that is not due and does
@@ -2065,10 +2097,16 @@ mod tests {
 
         // Worker one claims the row first.
         let lease_until = NOW + CLAIM_LEASE_SECS;
-        assert!(store_a.claim(GUILD, row_id, NOW, lease_until).unwrap());
+        assert!(store_a
+            .claim(GUILD, row_id, NOW, lease_until)
+            .unwrap()
+            .is_some());
 
         // Worker two's claim now loses: the row is not due any more.
-        assert!(!store_b.claim(GUILD, row_id, NOW, lease_until).unwrap());
+        assert!(store_b
+            .claim(GUILD, row_id, NOW, lease_until)
+            .unwrap()
+            .is_none());
 
         // So worker two's wake-up does nothing: it does not send.
         let sender = FakeSender::new(vec![Ok(())]);

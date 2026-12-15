@@ -17,7 +17,7 @@ use super::policy::{
 };
 use crate::storage::{self, Migration, StorageError};
 use rusqlite::types::ValueRef;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Rows, Transaction, TransactionBehavior};
 
 /// Feature name used with `storage::migrate`.
 pub const FEATURE: &str = "log_outbox";
@@ -58,7 +58,7 @@ pub enum StoreError {
     HostilePayload,
     /// The table already holds as many rows as the cap allows.
     RowCapReached,
-    /// The row does not exist (in this guild).
+    /// The row does not exist in this guild, or no longer matches the caller's claim.
     NotFound,
 }
 
@@ -128,6 +128,33 @@ impl std::fmt::Debug for LogRow {
             .field("attempts", &self.attempts)
             .finish()
     }
+}
+
+/// The values written by a successful claim, required to acknowledge that claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Claim {
+    /// The attempt count at the time of the claim.
+    pub attempts: u32,
+    /// The due time set by the claim.
+    pub lease_until: i64,
+}
+
+/// Readable rows in scan order, and how many examined rows could not be decoded.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RowScan {
+    /// The healthy rows.
+    pub rows: Vec<LogRow>,
+    /// Number of skipped rows with the stable `corrupt_row` code.
+    pub corrupt_rows: usize,
+}
+
+/// Result of the startup scan and purge under one write transaction.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PurgeReport {
+    /// Number of healthy expired rows removed.
+    pub expired: u32,
+    /// Healthy survivors and the count of corrupt rows left untouched.
+    pub remaining: RowScan,
 }
 
 /// What a caller wants stored.
@@ -311,66 +338,56 @@ impl Store {
                     ))
                 },
             )
-            .optional()?;
+            .optional()
+            .map_err(|error| match error {
+                rusqlite::Error::InvalidColumnType(..)
+                | rusqlite::Error::IntegralValueOutOfRange(..) => StoreError::CorruptRow,
+                other => other.into(),
+            })?;
         let Some(raw) = raw else {
             return Ok(None);
         };
         Ok(Some(row_from_raw(raw, guild)?))
     }
 
-    /// The rows of `guild` that are due at `now`, earliest first, at most `limit` of them.
-    pub fn due(&self, guild: u64, now: i64, limit: u32) -> Result<Vec<LogRow>, StoreError> {
+    /// The readable rows of `guild` that are due at `now`, earliest first, at most `limit`
+    /// of them. Also counts any corrupt rows encountered before reaching that limit.
+    pub fn due(&self, guild: u64, now: i64, limit: u32) -> Result<RowScan, StoreError> {
         if limit == 0 {
-            return Ok(Vec::new());
+            return Ok(RowScan::default());
         }
         let mut stmt = self.conn.prepare(
-            "SELECT id, guild, channel, payload, created_at, attempts, next_at, state \
-             FROM log_outbox WHERE guild = ?1 AND next_at <= ?2 AND state = 'pending' \
-             ORDER BY next_at, id LIMIT ?3",
+            "SELECT id FROM log_outbox WHERE guild = ?1 AND next_at <= ?2 AND state = 'pending' \
+             ORDER BY next_at, id",
         )?;
-        let rows = stmt.query_map(params![guild.to_string(), now, i64::from(limit)], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                text_col(r, 1)?,
-                text_col(r, 2)?,
-                text_col(r, 3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, i64>(6)?,
-                text_col(r, 7)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row_from_raw(row?, guild)?);
-        }
-        Ok(out)
+        let ids = stmt.query(params![guild.to_string(), now])?;
+        self.scan_ids(guild, ids, limit as usize)
     }
 
     /// Claim one row of `guild` for a send.
     ///
-    /// The claim moves the row's due time from its current value to `lease_until`, and
-    /// only when the row is due at `now`. `true` means this caller won the row;
-    /// `false` means the row was already claimed, is not due, or is gone.
-    ///
-    /// The compare-and-swap is on `(attempts, next_at)`: a second worker that read the
-    /// same row sees the changed due time and does not win. The claim is made BEFORE
-    /// the side effect, so a duplicate wake-up never sends twice.
+    /// The compare-and-swap on `(attempts, next_at)` moves the row's due time to
+    /// `lease_until` only if it is due and the lease ends strictly after `now`.
+    /// Returns the winning claim, or `None` when no claim was made. The claim fences
+    /// the acknowledgement, not the external send: this is not exactly-once delivery.
     pub fn claim(
         &mut self,
         guild: u64,
         id: i64,
         now: i64,
         lease_until: i64,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Option<Claim>, StoreError> {
         if lease_until < 0 {
             return Err(StoreError::CorruptRow);
         }
+        if lease_until <= now {
+            return Ok(None);
+        }
         let Some(row) = self.get(guild, id)? else {
-            return Ok(false);
+            return Ok(None);
         };
         if row.next_at > now {
-            return Ok(false);
+            return Ok(None);
         }
         let n = self.conn.execute(
             "UPDATE log_outbox SET next_at = ?4 \
@@ -384,44 +401,57 @@ impl Store {
                 i64::from(row.attempts)
             ],
         )?;
-        Ok(n == 1)
+        Ok((n == 1).then_some(Claim {
+            attempts: row.attempts,
+            lease_until,
+        }))
     }
 
     /// Record a failed attempt: `attempts` grows by one and the row becomes due again
     /// at `next_at`.
     ///
-    /// Returns the new attempt count, or [`StoreError::NotFound`] when the row is gone.
-    pub fn record_failure(&mut self, guild: u64, id: i64, next_at: i64) -> Result<u32, StoreError> {
+    /// Returns the new attempt count, or [`StoreError::NotFound`] if the row no longer
+    /// matches `claim`.
+    pub fn record_failure(
+        &mut self,
+        guild: u64,
+        id: i64,
+        claim: Claim,
+        next_at: i64,
+    ) -> Result<u32, StoreError> {
         if next_at < 0 {
             return Err(StoreError::CorruptRow);
         }
         let n = self.conn.execute(
             "UPDATE log_outbox SET attempts = attempts + 1, next_at = ?3 \
-             WHERE guild = ?1 AND id = ?2 AND state = 'pending'",
-            params![guild.to_string(), id, next_at],
+             WHERE guild = ?1 AND id = ?2 AND state = 'pending' \
+             AND next_at = ?4 AND attempts = ?5",
+            params![
+                guild.to_string(),
+                id,
+                next_at,
+                claim.lease_until,
+                claim.attempts
+            ],
         )?;
         if n == 0 {
             return Err(StoreError::NotFound);
         }
-        let attempts: i64 = self.conn.query_row(
-            "SELECT attempts FROM log_outbox WHERE guild = ?1 AND id = ?2",
-            params![guild.to_string(), id],
-            |r| r.get(0),
-        )?;
-        u32::try_from(attempts).map_err(|_| StoreError::CorruptRow)
+        // The matched update writes this value. A re-read could see a later holder.
+        claim.attempts.checked_add(1).ok_or(StoreError::CorruptRow)
     }
 
-    /// Delete one row of `guild`. `true` when a row was deleted.
-    pub fn delete(&mut self, guild: u64, id: i64) -> Result<bool, StoreError> {
+    /// Delete one row of `guild` only if it still matches `claim`.
+    pub fn delete(&mut self, guild: u64, id: i64, claim: Claim) -> Result<bool, StoreError> {
         let n = self.conn.execute(
-            "DELETE FROM log_outbox WHERE guild = ?1 AND id = ?2",
-            params![guild.to_string(), id],
+            "DELETE FROM log_outbox WHERE guild = ?1 AND id = ?2 AND next_at = ?3 AND attempts = ?4",
+            params![guild.to_string(), id, claim.lease_until, claim.attempts],
         )?;
         Ok(n == 1)
     }
 
-    /// Delete every row of `guild` that reached the maximum age, and return how many
-    /// rows were deleted.
+    /// Delete readable rows of `guild` that reached the maximum age, and return the
+    /// number removed, the readable survivors, and the count of unreadable rows.
     ///
     /// The age is the policy's: `now - created_at >= max_age_days * 86_400`.
     pub fn purge_expired(
@@ -429,40 +459,56 @@ impl Store {
         guild: u64,
         now: i64,
         max_age_days: u32,
-    ) -> Result<u32, StoreError> {
-        let rows = self.due_all(guild)?;
-        let mut removed = 0u32;
+    ) -> Result<PurgeReport, StoreError> {
+        // Hold the writer lock from validation through deletion. Another connection
+        // cannot change a row between the scan and the purge.
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let RowScan { rows, corrupt_rows } = self.due_all(guild)?;
+        let mut expired = 0;
+        let mut remaining = RowScan {
+            rows: Vec::new(),
+            corrupt_rows,
+        };
         for row in rows {
-            if is_expired(row.created_at, now, max_age_days) && self.delete(guild, row.id)? {
-                removed += 1;
+            if is_expired(row.created_at, now, max_age_days) {
+                let removed = tx.execute(
+                    "DELETE FROM log_outbox WHERE guild = ?1 AND id = ?2",
+                    params![guild.to_string(), row.id],
+                )?;
+                if removed == 1 {
+                    expired += 1;
+                }
+            } else {
+                remaining.rows.push(row);
             }
         }
-        Ok(removed)
+        tx.commit()?;
+        Ok(PurgeReport { expired, remaining })
     }
 
-    /// Every row of `guild`, oldest first. Used by the purge and by the reconcile.
-    pub fn due_all(&self, guild: u64) -> Result<Vec<LogRow>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, guild, channel, payload, created_at, attempts, next_at, state \
-             FROM log_outbox WHERE guild = ?1 ORDER BY created_at, id",
-        )?;
-        let rows = stmt.query_map(params![guild.to_string()], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                text_col(r, 1)?,
-                text_col(r, 2)?,
-                text_col(r, 3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, i64>(6)?,
-                text_col(r, 7)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row_from_raw(row?, guild)?);
+    /// Every readable row of `guild`, oldest first, and a count of corrupt rows.
+    pub fn due_all(&self, guild: u64) -> Result<RowScan, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM log_outbox WHERE guild = ?1 ORDER BY created_at, id")?;
+        let ids = stmt.query(params![guild.to_string()])?;
+        self.scan_ids(guild, ids, usize::MAX)
+    }
+
+    fn scan_ids(&self, guild: u64, mut ids: Rows<'_>, limit: usize) -> Result<RowScan, StoreError> {
+        let mut scan = RowScan::default();
+        // Keep the ID cursor open: point reads on the same connection see the same
+        // snapshot. Corruption does not consume space in the healthy-row limit.
+        while scan.rows.len() < limit {
+            let Some(candidate) = ids.next()? else { break };
+            match self.get(guild, candidate.get(0)?) {
+                Ok(Some(row)) => scan.rows.push(row),
+                Ok(None) => (),
+                Err(StoreError::CorruptRow) => scan.corrupt_rows += 1,
+                Err(error) => return Err(error),
+            }
         }
-        Ok(out)
+        Ok(scan)
     }
 
     /// How many rows `guild` holds.
@@ -756,7 +802,11 @@ mod tests {
     fn a_row_of_another_guild_is_not_deletable() {
         let mut store = mem();
         let stored = store.insert(&row("hello")).unwrap();
-        assert!(!store.delete(OTHER_GUILD, stored.id).unwrap());
+        let claim = store
+            .claim(GUILD, stored.id, NOW, NOW + 600)
+            .unwrap()
+            .unwrap();
+        assert!(!store.delete(OTHER_GUILD, stored.id, claim).unwrap());
         assert_eq!(store.count(GUILD).unwrap(), 1);
     }
 
@@ -764,8 +814,12 @@ mod tests {
     fn a_row_of_another_guild_cannot_record_a_failure() {
         let mut store = mem();
         let stored = store.insert(&row("hello")).unwrap();
+        let claim = store
+            .claim(GUILD, stored.id, NOW, NOW + 600)
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            store.record_failure(OTHER_GUILD, stored.id, NOW + 5),
+            store.record_failure(OTHER_GUILD, stored.id, claim, NOW + 5),
             Err(StoreError::NotFound)
         );
         assert_eq!(store.get(GUILD, stored.id).unwrap().unwrap().attempts, 0);
@@ -788,7 +842,8 @@ mod tests {
             store.get(OTHER_GUILD, b.id).unwrap().unwrap().payload,
             "second"
         );
-        store.delete(GUILD, a.id).unwrap();
+        let claim = store.claim(GUILD, a.id, NOW, NOW + 600).unwrap().unwrap();
+        store.delete(GUILD, a.id, claim).unwrap();
         assert_eq!(store.count(OTHER_GUILD).unwrap(), 1);
     }
 
@@ -799,7 +854,7 @@ mod tests {
         other.guild = OTHER_GUILD;
         let a = store.insert(&row("first")).unwrap();
         store.insert(&other).unwrap();
-        let due = store.due(GUILD, NOW, 10).unwrap();
+        let due = store.due(GUILD, NOW, 10).unwrap().rows;
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].id, a.id);
     }
@@ -818,14 +873,14 @@ mod tests {
         let late_id = store.insert(&late).unwrap().id;
         let early_id = store.insert(&early).unwrap().id;
         let tie_id = store.insert(&tie).unwrap().id;
-        let due = store.due(GUILD, NOW, 10).unwrap();
+        let due = store.due(GUILD, NOW, 10).unwrap().rows;
         assert_eq!(
             due.iter().map(|r| r.id).collect::<Vec<_>>(),
             vec![early_id, late_id, tie_id]
         );
-        let limited = store.due(GUILD, NOW, 2).unwrap();
+        let limited = store.due(GUILD, NOW, 2).unwrap().rows;
         assert_eq!(limited.len(), 2);
-        assert_eq!(store.due(GUILD, NOW, 0).unwrap().len(), 0);
+        assert_eq!(store.due(GUILD, NOW, 0).unwrap().rows.len(), 0);
     }
 
     #[test]
@@ -834,8 +889,8 @@ mod tests {
         let mut later = row("later");
         later.next_at = NOW + 1;
         store.insert(&later).unwrap();
-        assert_eq!(store.due(GUILD, NOW, 10).unwrap().len(), 0);
-        assert_eq!(store.due(GUILD, NOW + 1, 10).unwrap().len(), 1);
+        assert_eq!(store.due(GUILD, NOW, 10).unwrap().rows.len(), 0);
+        assert_eq!(store.due(GUILD, NOW + 1, 10).unwrap().rows.len(), 1);
     }
 
     #[test]
@@ -843,7 +898,10 @@ mod tests {
         let mut store = mem();
         let stored = store.insert(&row("message")).unwrap();
         for lease_until in [NOW, NOW - 1] {
-            assert!(!store.claim(GUILD, stored.id, NOW, lease_until).unwrap());
+            assert_eq!(
+                store.claim(GUILD, stored.id, NOW, lease_until).unwrap(),
+                None
+            );
             assert_eq!(store.get(GUILD, stored.id).unwrap(), Some(stored.clone()));
         }
     }
@@ -856,13 +914,13 @@ mod tests {
         let mut b = Store::open(path, &[]).unwrap();
         let id = a.insert(&row("message")).unwrap().id;
         let t1 = NOW + 600;
-        assert!(a.claim(GUILD, id, NOW, t1).unwrap());
-        assert!(b.claim(GUILD, id, t1, t1 + 600).unwrap());
+        let stale = a.claim(GUILD, id, NOW, t1).unwrap().unwrap();
+        let current = b.claim(GUILD, id, t1, t1 + 600).unwrap().unwrap();
         let held = b.get(GUILD, id).unwrap().unwrap();
 
-        assert!(!a.delete(GUILD, id).unwrap());
+        assert!(!a.delete(GUILD, id, stale).unwrap());
         assert_eq!(b.get(GUILD, id).unwrap(), Some(held));
-        assert!(b.delete(GUILD, id).unwrap());
+        assert!(b.delete(GUILD, id, current).unwrap());
     }
 
     #[test]
@@ -874,40 +932,49 @@ mod tests {
         let mut c = Store::open(path, &[]).unwrap();
         let id = a.insert(&row("message")).unwrap().id;
         let t1 = NOW + 600;
-        assert!(a.claim(GUILD, id, NOW, t1).unwrap());
-        assert!(b.claim(GUILD, id, t1, t1 + 600).unwrap());
+        let stale = a.claim(GUILD, id, NOW, t1).unwrap().unwrap();
+        let current = b.claim(GUILD, id, t1, t1 + 600).unwrap().unwrap();
         let held = b.get(GUILD, id).unwrap().unwrap();
 
         assert_eq!(
-            a.record_failure(GUILD, id, t1 + 30),
+            a.record_failure(GUILD, id, stale, t1 + 30),
             Err(StoreError::NotFound)
         );
         assert_eq!(c.get(GUILD, id).unwrap(), Some(held));
-        assert!(!c.claim(GUILD, id, t1 + 30, t1 + 630).unwrap());
-        assert_eq!(b.record_failure(GUILD, id, t1 + 60), Ok(1));
+        assert_eq!(c.claim(GUILD, id, t1 + 30, t1 + 630).unwrap(), None);
+        assert_eq!(b.record_failure(GUILD, id, current, t1 + 60), Ok(1));
     }
 
     #[test]
     fn lo_stale_success_cannot_delete_a_same_second_retry() {
         let mut store = mem();
         let id = store.insert(&row("message")).unwrap().id;
-        assert!(store.claim(GUILD, id, NOW, NOW + 600).unwrap());
-        assert_eq!(store.record_failure(GUILD, id, NOW), Ok(1));
-        assert!(store.claim(GUILD, id, NOW, NOW + 600).unwrap());
-        assert!(!store.delete(GUILD, id).unwrap());
+        let stale = store.claim(GUILD, id, NOW, NOW + 600).unwrap().unwrap();
+        assert_eq!(store.record_failure(GUILD, id, stale, NOW), Ok(1));
+        let current = store.claim(GUILD, id, NOW, NOW + 600).unwrap().unwrap();
+        assert_eq!(
+            current,
+            Claim {
+                attempts: 1,
+                lease_until: NOW + 600
+            }
+        );
+        assert!(!store.delete(GUILD, id, stale).unwrap());
+        assert!(store.delete(GUILD, id, current).unwrap());
     }
 
     #[test]
     fn lo_replayed_failure_cannot_reopen_a_same_second_retry() {
         let mut store = mem();
         let id = store.insert(&row("message")).unwrap().id;
-        assert!(store.claim(GUILD, id, NOW, NOW + 600).unwrap());
-        assert_eq!(store.record_failure(GUILD, id, NOW), Ok(1));
-        assert!(store.claim(GUILD, id, NOW, NOW + 600).unwrap());
+        let stale = store.claim(GUILD, id, NOW, NOW + 600).unwrap().unwrap();
+        assert_eq!(store.record_failure(GUILD, id, stale, NOW), Ok(1));
+        let current = store.claim(GUILD, id, NOW, NOW + 600).unwrap().unwrap();
         assert_eq!(
-            store.record_failure(GUILD, id, NOW),
+            store.record_failure(GUILD, id, stale, NOW),
             Err(StoreError::NotFound)
         );
+        assert_eq!(store.record_failure(GUILD, id, current, NOW), Ok(2));
     }
 
     #[test]
@@ -938,15 +1005,20 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(
-            store.due_all(GUILD).unwrap(),
-            vec![expired.clone(), good.clone()]
-        );
-        assert_eq!(store.purge_expired(GUILD, NOW, 30).unwrap(), 1);
-        assert_eq!(store.due(GUILD, NOW, 1).unwrap(), vec![good]);
+        let scan = store.due_all(GUILD).unwrap();
+        assert_eq!(scan.rows, vec![expired.clone(), good.clone()]);
+        assert_eq!(scan.corrupt_rows, 2);
+        let purge = store.purge_expired(GUILD, NOW, 30).unwrap();
+        assert_eq!(purge.expired, 1);
+        assert_eq!(purge.remaining.rows, vec![good.clone()]);
+        assert_eq!(purge.remaining.corrupt_rows, 2);
+        let due = store.due(GUILD, NOW, 1).unwrap();
+        assert_eq!(due.rows, vec![good]);
+        assert_eq!(due.corrupt_rows, 2);
         assert_eq!(store.get(GUILD, expired.id).unwrap(), None);
         assert_eq!(store.count(GUILD).unwrap(), 3);
         assert_eq!(store.get(GUILD, bad.id), Err(StoreError::CorruptRow));
+        assert_eq!(store.get(GUILD, bad_type.id), Err(StoreError::CorruptRow));
     }
 
     // ---- failure, delete, purge -----------------------------------------------
@@ -955,8 +1027,26 @@ mod tests {
     fn a_failure_grows_the_attempt_count_and_moves_the_due_time() {
         let mut store = mem();
         let stored = store.insert(&row("hello")).unwrap();
-        assert_eq!(store.record_failure(GUILD, stored.id, NOW + 5).unwrap(), 1);
-        assert_eq!(store.record_failure(GUILD, stored.id, NOW + 10).unwrap(), 2);
+        let first = store
+            .claim(GUILD, stored.id, NOW, NOW + 600)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store
+                .record_failure(GUILD, stored.id, first, NOW + 5)
+                .unwrap(),
+            1
+        );
+        let second = store
+            .claim(GUILD, stored.id, NOW + 5, NOW + 605)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store
+                .record_failure(GUILD, stored.id, second, NOW + 10)
+                .unwrap(),
+            2
+        );
         let read = store.get(GUILD, stored.id).unwrap().unwrap();
         assert_eq!(read.attempts, 2);
         assert_eq!(read.next_at, NOW + 10);
@@ -967,16 +1057,26 @@ mod tests {
         let mut store = mem();
         let stored = store.insert(&row("hello")).unwrap();
         // The first claim wins and moves the due time to the end of the lease.
-        assert!(store.claim(GUILD, stored.id, NOW, NOW + 600).unwrap());
+        assert_eq!(
+            store.claim(GUILD, stored.id, NOW, NOW + 600).unwrap(),
+            Some(Claim {
+                attempts: 0,
+                lease_until: NOW + 600
+            })
+        );
         let after = store.get(GUILD, stored.id).unwrap().unwrap();
         assert_eq!(after.next_at, NOW + 600);
         assert_eq!(after.attempts, 0, "a claim is not an attempt");
         // The second claim (a duplicate wake-up) loses: the row is not due any more.
-        assert!(!store.claim(GUILD, stored.id, NOW, NOW + 600).unwrap());
+        assert!(store
+            .claim(GUILD, stored.id, NOW, NOW + 600)
+            .unwrap()
+            .is_none());
         // And it is still not due one second before the lease runs out.
-        assert!(!store
+        assert!(store
             .claim(GUILD, stored.id, NOW + 599, NOW + 1200)
-            .unwrap());
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -985,16 +1085,28 @@ mod tests {
         let mut later = row("later");
         later.next_at = NOW + 10;
         let stored = store.insert(&later).unwrap();
-        assert!(!store.claim(GUILD, stored.id, NOW, NOW + 600).unwrap());
-        assert!(!store.claim(GUILD, 999_999, NOW, NOW + 600).unwrap());
-        assert!(!store.claim(OTHER_GUILD, stored.id, NOW, NOW + 600).unwrap());
+        assert!(store
+            .claim(GUILD, stored.id, NOW, NOW + 600)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .claim(GUILD, 999_999, NOW, NOW + 600)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .claim(OTHER_GUILD, stored.id, NOW, NOW + 600)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
     fn a_claim_of_another_guilds_row_loses() {
         let mut store = mem();
         let stored = store.insert(&row("hello")).unwrap();
-        assert!(!store.claim(OTHER_GUILD, stored.id, NOW, NOW + 600).unwrap());
+        assert!(store
+            .claim(OTHER_GUILD, stored.id, NOW, NOW + 600)
+            .unwrap()
+            .is_none());
         // The row of its own guild is untouched.
         let after = store.get(GUILD, stored.id).unwrap().unwrap();
         assert_eq!(after.next_at, NOW);
@@ -1004,7 +1116,15 @@ mod tests {
     fn a_failure_on_an_unknown_row_is_refused() {
         let mut store = mem();
         assert_eq!(
-            store.record_failure(GUILD, 999_999, NOW + 5),
+            store.record_failure(
+                GUILD,
+                999_999,
+                Claim {
+                    attempts: 0,
+                    lease_until: NOW + 600
+                },
+                NOW + 5
+            ),
             Err(StoreError::NotFound)
         );
     }
@@ -1013,11 +1133,15 @@ mod tests {
     fn a_deleted_row_is_gone() {
         let mut store = mem();
         let stored = store.insert(&row("hello")).unwrap();
-        assert!(store.delete(GUILD, stored.id).unwrap());
+        let claim = store
+            .claim(GUILD, stored.id, NOW, NOW + 600)
+            .unwrap()
+            .unwrap();
+        assert!(store.delete(GUILD, stored.id, claim).unwrap());
         assert_eq!(store.get(GUILD, stored.id).unwrap(), None);
         assert_eq!(store.count(GUILD).unwrap(), 0);
         // A second delete changes nothing.
-        assert!(!store.delete(GUILD, stored.id).unwrap());
+        assert!(!store.delete(GUILD, stored.id, claim).unwrap());
     }
 
     #[test]
@@ -1031,7 +1155,7 @@ mod tests {
         other.guild = OTHER_GUILD;
         other.created_at = NOW - 8 * 86_400;
         store.insert(&other).unwrap();
-        assert_eq!(store.purge_expired(GUILD, NOW, 7).unwrap(), 1);
+        assert_eq!(store.purge_expired(GUILD, NOW, 7).unwrap().expired, 1);
         assert_eq!(store.get(GUILD, old_id).unwrap(), None);
         assert!(store.get(GUILD, fresh_id).unwrap().is_some());
         assert_eq!(store.count(OTHER_GUILD).unwrap(), 1);
@@ -1041,7 +1165,7 @@ mod tests {
     fn the_purge_of_a_fresh_table_removes_nothing() {
         let mut store = mem();
         store.insert(&row("hello")).unwrap();
-        assert_eq!(store.purge_expired(GUILD, NOW, 7).unwrap(), 0);
+        assert_eq!(store.purge_expired(GUILD, NOW, 7).unwrap().expired, 0);
         assert_eq!(store.count(GUILD).unwrap(), 1);
     }
 
