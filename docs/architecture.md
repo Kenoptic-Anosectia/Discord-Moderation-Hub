@@ -378,7 +378,7 @@ logger's privacy guard said no, and a refused feature-lane event still reaches t
    (`src/main.rs:4268-4302`).
 7. **Shadow only, not live:** inside the guarded logger sink — after the ticket guard, the
    exclusion gate and the guild guard — the logger routing observer counts what the router
-   *would* do (`src/main.rs:3376`, `src/features.rs`: `compose_log_routing`). It owns **no
+   *would* do (`src/main.rs:3453`, `src/features.rs`: `compose_log_routing`). It owns **no
    sender**: no writer, no HTTP client and no database handle, so it never posts to Discord
    and never writes to SQLite, and the legacy logging path and its message order are
    unchanged. `LOGROUTE_MODE=live` is refused with the code `mode_not_supported`; only
@@ -394,7 +394,7 @@ flowchart TB
   nofeat["No feature sees the event"]
   priv["tickets::privacy::guarded<br/>lockdown when TICKETS_ENABLED is true"]
   gate["features::message_gate<br/>excluded channels, categories, flash"]
-  scope["with_audit_scope and guarded_log<br/>exclude DM logging paths"]
+  scope["log_event_guarded<br/>with_audit_scope and guarded_log<br/>exclude DM logging paths"]
   body["log_event_body<br/>event-specific handling"]
   obs["Logger routing observer<br/>SHADOW ONLY, no sender<br/>counts what the router would do"]
   send["Audit sends<br/>outbox fallback when active and eligible"]

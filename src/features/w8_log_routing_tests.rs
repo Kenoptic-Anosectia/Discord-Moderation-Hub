@@ -3,7 +3,13 @@
 //! The composition rules come from the card's `composition_tests` default:
 //! absent / off / typo -> no observer and no task; a bad active setting or a
 //! missing guild -> off with a stable key and code and without the value;
-//! `live` -> refused; only a valid home shadow survives the gated start.
+//! `live` -> refused; only a valid home shadow is composed.
+//!
+//! What these tests do NOT cover: the gated start itself. The observer is
+//! composed from the plan in `main`, not from a `FeaturePlan`, so
+//! `start_gated` never clears it. That is deliberate: the observer reads the
+//! cache only and needs no Discord permission, so the gate has nothing to
+//! clear. The routing-seam tests in `src/main.rs` drive the production seam.
 //!
 //! The observer has NO sender: it counts decisions and holds no writer, no
 //! HTTP client, no serenity type and no database handle, so it can never post
@@ -572,4 +578,35 @@ fn the_mapped_context_carries_the_facts() {
     assert_eq!(actor_roles, &[ROLE]);
     assert_eq!(actor_is_bot, Tri::No);
     assert_eq!(private_source, Tri::No);
+}
+
+// 19. A bulk delete carries the count of the messages it removed. The mapper
+//     refuses a bulk delete whose count contradicts its proof, so a reader
+//     that reports one would make every bulk delete unprovable.
+#[test]
+fn a_bulk_delete_reports_the_count_of_the_messages_it_removed() {
+    let event = serenity::FullEvent::MessageDeleteBulk {
+        channel_id: serenity::ChannelId::new(CHANNEL),
+        multiple_deleted_messages_ids: vec![
+            serenity::MessageId::new(791_051),
+            serenity::MessageId::new(791_052),
+            serenity::MessageId::new(791_053),
+        ],
+        guild_id: Some(serenity::GuildId::new(HOME)),
+    };
+    let facts = read_log_routing_facts(&event, &serenity::Cache::new());
+    assert_eq!(
+        facts.message_count,
+        Some(3),
+        "the reader must report the real count of a bulk delete"
+    );
+
+    // The count is what makes the kind provable: with the real count the
+    // mapper proves a bulk delete instead of refusing it.
+    let built = log_routing_facts(&event, &facts, HOME);
+    let mapped = crate::log_routing::events::map(&built);
+    let MapOutcome::Mapped { event, .. } = mapped else {
+        panic!("a bulk delete with its real count must map");
+    };
+    assert_eq!(event, LogEvent::MessageBulkDelete);
 }

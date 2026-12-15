@@ -320,11 +320,14 @@ separate card with its own port and its own owner gate.
    `LogRoutingObserver`; `src/log_routing/policy.rs`: the rules;
    `src/log_routing/shadow.rs`: the counter. The composition tests are
    `src/features/w8_log_routing_tests.rs`; the routing-seam tests are in `src/main.rs`.
-7. **Not executed by any test:** the one production call of the observer inside `log_event`
-   (`src/main.rs:3376`) needs a live `serenity::Context`, which cannot be built offline. The
-   offline tests drive the real `route_event` and the real `with_audit_scope` and call the
-   same `features::observe_log_routing` with a synthetic cache; the call site itself is not
-   run.
+7. **Not executed by any test:** the observer call itself is inside the production seam
+   `log_event_guarded` (`src/main.rs:3453`), and the offline tests drive that seam, so the
+   call and its position behind the guards ARE executed. What no test executes is the
+   hand-off in `log_event` (`src/main.rs:3420-3426`), which passes `data` and `&ctx.cache`
+   to the seam: it needs a live `serenity::Context`, and serenity's `Context::new` is
+   `pub(crate)` and needs a `ShardRunner`, so it cannot be built offline. The seam reads
+   the observer out of `data` itself, so the choice of observer is inside the executed
+   code, not in the hand-off.
 
 ## Other bots — BUILT, NOT WIRED (wiring is planned; keep the old bot)
 - Pronoun Picker, role menus: `src/role_menus/interactions.rs`: `handle_press`; no component
