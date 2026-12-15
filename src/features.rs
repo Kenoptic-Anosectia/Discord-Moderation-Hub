@@ -2042,6 +2042,21 @@ impl LogRoutingComposition {
     }
 }
 
+/// Observes one Serenity event with the observer, if there is one.
+///
+/// `None` means the feature is off, refused or was never composed: the event
+/// is then not observed at all. The observer counts what the router would do
+/// and sends nothing.
+pub fn observe_log_routing(
+    observer: Option<&Arc<LogRoutingObserver>>,
+    event: &serenity::FullEvent,
+    cache: &serenity::Cache,
+) {
+    if let Some(observer) = observer {
+        observer.observe_event(event, cache);
+    }
+}
+
 /// Plans the log routing feature (W8-LG-B).
 ///
 /// The rules are the composition rules of the card:

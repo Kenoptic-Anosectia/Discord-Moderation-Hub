@@ -99,8 +99,7 @@ struct WiredFeatures {
     embeds: Option<Arc<embeds::discord::EmbedRuntime>>,
     bump: Option<Arc<bump::discord::BumpRuntime>>,
     log_outbox: Option<Arc<log_outbox::wiring::Handle>>,
-    /// The logger routing shadow observer (W8-LG-B). `None` when the feature is
-    /// off, refused or was never composed. It counts decisions and sends nothing.
+    /// The logger routing shadow observer (W8-LG-B): it counts decisions and sends nothing.
     log_routing: Option<Arc<features::LogRoutingObserver>>,
 }
 
@@ -1907,7 +1906,7 @@ mod tests {
             || async {
                 // The observer runs inside the guarded logger sink, exactly as
                 // the production `log_event` does.
-                observe_log_routing(observer, event, cache);
+                features::observe_log_routing(observer, event, cache);
                 sink.lock().unwrap().push("sink");
                 Ok(())
             },
@@ -1977,7 +1976,7 @@ mod tests {
         let observer = lgb_observer();
         let cache = lgb_cache();
         let event = synthetic_delete(LGB_PLAIN, Some(LGB_GUILD + 1));
-        observe_log_routing(Some(&observer), &event, &cache);
+        features::observe_log_routing(Some(&observer), &event, &cache);
         assert_eq!(observer.counts().would_send(), 0, "{observer}");
         assert_eq!(
             observer
@@ -1996,7 +1995,7 @@ mod tests {
         let cache = lgb_cache();
         // The cache knows the home guild and its two channels only.
         let event = synthetic_delete(LGB_PLAIN + 500, Some(LGB_GUILD));
-        observe_log_routing(Some(&observer), &event, &cache);
+        features::observe_log_routing(Some(&observer), &event, &cache);
         assert_eq!(observer.counts().would_send(), 0, "{observer}");
         assert_eq!(
             observer
@@ -2051,7 +2050,7 @@ mod tests {
         let dm = synthetic_delete(LGB_PLAIN, None);
         let dm_sink: LgbSink = Arc::new(std::sync::Mutex::new(Vec::new()));
         with_audit_scope(&dm, None, || async {
-            observe_log_routing(Some(&observer), &dm, &cache);
+            features::observe_log_routing(Some(&observer), &dm, &cache);
             dm_sink.lock().unwrap().push("sink");
             Ok::<(), Error>(())
         })
@@ -3216,8 +3215,6 @@ fn app_wiring(
             embeds: embeds.filter(|_| decided.embeds_active),
             bump: bump.filter(|_| decided.bump_active),
             log_outbox: log_outbox.filter(|_| is_active(log_outbox::wiring::NAME)),
-            // The logger routing shadow observer (W8-LG-B): `None` unless the
-            // gated plan holds a valid shadow. It counts decisions, sends nothing.
             log_routing: None,
         },
     }
@@ -3376,25 +3373,12 @@ async fn log_event(
     with_audit_scope(event, data.wired.log_outbox.as_ref(), || {
         let observer = data.wired.log_routing.clone();
         async move {
-            observe_log_routing(observer.as_ref(), event, &ctx.cache);
+            features::observe_log_routing(observer.as_ref(), event, &ctx.cache);
             log_event_body(ctx, event, data).await
         }
     })
     .await
     .unwrap_or(Ok(()))
-}
-
-/// The shadow observer (W8-LG-B): it counts what the router would do and sends
-/// nothing. It runs inside the guarded logger sink only, so a DM, a ticket
-/// event and an excluded channel never reach it.
-fn observe_log_routing(
-    observer: Option<&Arc<features::LogRoutingObserver>>,
-    event: &serenity::FullEvent,
-    cache: &serenity::Cache,
-) {
-    if let Some(observer) = observer {
-        observer.observe_event(event, cache);
-    }
 }
 
 async fn with_audit_scope<T, F, Fut>(
@@ -4858,8 +4842,7 @@ async fn main() -> Result<(), Error> {
     // The optional features that are on, read once from the layered settings. With every
     // `*_MODE` key unset the plan is empty.
     let plan = Arc::new(features::plan_features(&loaded.lookup(), &config));
-    // The logger routing shadow observer (W8-LG-B): composed from the gated
-    // plan only. It counts decisions and sends nothing.
+    // The logger routing shadow observer (W8-LG-B): gated plan only, no sender.
     let log_routing = features::compose_log_routing_observer(&loaded.lookup(), &config);
     // Filled by `setup` once the feature registry is built, so shutdown can stop its runner.
     let features_slot: Arc<std::sync::OnceLock<Arc<AppFeatures>>> =
