@@ -1972,13 +1972,30 @@ mod tests {
         )
     }
 
+    /// A synthetic bulk delete of TWO messages in the given channel.
+    ///
+    /// A bulk delete always carries more than one message: a bulk delete of a
+    /// single message is a plain message delete. The mapper refuses a bulk
+    /// delete whose count contradicts its proof, so the fixture carries the
+    /// real count.
+    fn lgb_bulk_delete(ch: u64, guild: Option<u64>) -> serenity::FullEvent {
+        serenity::FullEvent::MessageDeleteBulk {
+            channel_id: serenity::ChannelId::new(ch),
+            multiple_deleted_messages_ids: vec![
+                serenity::MessageId::new(900_013),
+                serenity::MessageId::new(900_014),
+            ],
+            guild_id: guild.map(serenity::GuildId::new),
+        }
+    }
+
     /// The synthetic events of the observer tests: a delete, an edit and a
     /// bulk delete, all in the plain channel of the home guild.
     fn lgb_events() -> Vec<serenity::FullEvent> {
         vec![
             synthetic_delete(LGB_PLAIN, Some(LGB_GUILD)),
             synthetic_update(LGB_PLAIN, Some(LGB_GUILD)),
-            synthetic_bulk_delete(LGB_PLAIN, Some(LGB_GUILD)),
+            lgb_bulk_delete(LGB_PLAIN, Some(LGB_GUILD)),
         ]
     }
 
@@ -3405,13 +3422,7 @@ async fn log_event(
         event,
         data.wired.log_outbox.as_ref(),
         &ctx.cache,
-        || {
-            let observer = data.wired.log_routing.clone();
-            async move {
-                features::observe_log_routing(observer.as_ref(), event, &ctx.cache);
-                log_event_body(ctx, event, data).await
-            }
-        },
+        || log_event_body(ctx, event, data),
     )
     .await
     .unwrap_or(Ok(()))
@@ -3425,19 +3436,24 @@ async fn log_event(
 /// no excluded channel reaches it.
 ///
 /// The observer is read out of `data`, so the wiring decision (which
-/// observer, if any) is part of this seam and not of the caller.
+/// observer, if any) is part of this seam and not of the caller. The
+/// observer owns no sender: it counts the decision and sends nothing.
 async fn log_event_guarded<T, F, Fut>(
-    _data: &Data,
+    data: &Data,
     event: &serenity::FullEvent,
     outbox: Option<&Arc<log_outbox::wiring::Handle>>,
-    _cache: &serenity::Cache,
+    cache: &serenity::Cache,
     sink: F,
 ) -> Option<T>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    with_audit_scope(event, outbox, sink).await
+    with_audit_scope(event, outbox, || async {
+        features::observe_log_routing(data.wired.log_routing.as_ref(), event, cache);
+        sink().await
+    })
+    .await
 }
 
 async fn with_audit_scope<T, F, Fut>(

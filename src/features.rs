@@ -1816,12 +1816,15 @@ pub fn read_log_routing_facts(
         E::MessageDeleteBulk {
             channel_id,
             guild_id,
-            ..
+            multiple_deleted_messages_ids,
         } => (
             guild_id.map(|g| g.get()),
             Some(channel_id.get()),
             None,
-            Some(1),
+            // A bulk delete carries the count of the messages it removed: the
+            // mapper refuses a bulk delete that claims to be a single one, so
+            // reporting one here would make every bulk delete unprovable.
+            Some(multiple_deleted_messages_ids.len() as u64),
         ),
         E::GuildMemberAddition { new_member } => (
             Some(new_member.guild_id.get()),
