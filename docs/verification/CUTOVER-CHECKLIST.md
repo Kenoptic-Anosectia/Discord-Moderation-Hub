@@ -288,6 +288,47 @@ rollback below do not change when it does.
    `src/statdocks/runtime.rs`: `ShadowScheduler`; `src/statdocks/policy.rs`: the rules.
    The composition tests are `src/features/w8_statdocks_tests.rs`.
 
+## Log routing shadow observer — SHADOW ONLY (counting, no sender)
+
+The log routing feature decides where each log event would go. This card builds **the shadow
+only**: the observer counts what the router *would* do, under a stable code per drop reason.
+**Nothing is posted, no message is routed, no channel is written to and no database row is
+written.** The observer owns no sender at all — no writer, no HTTP client and no database
+handle — so it cannot reach Discord or SQLite. The legacy logging path and its message order
+are unchanged with the feature off and in shadow.
+
+`LOGROUTE_MODE=live` is refused here with the code `mode_not_supported`; the live path is a
+separate card with its own port and its own owner gate.
+
+1. **Pre-checks:** Set `GUILD_ID` to the home guild (one guild; the observer watches that guild
+   only) and `LOGROUTE_DEFAULT_CHANNEL_ID` to the channel the router would send to. Optional
+   `LOGROUTE_PRESET` (`all`, `moderation`, `minimal` or `off`), `LOGROUTE_ROUTES`,
+   `LOGROUTE_DISABLED_EVENTS`, `LOGROUTE_IGNORE_CHANNEL_IDS`, `LOGROUTE_IGNORE_ROLE_IDS`,
+   `LOGROUTE_IGNORE_USER_IDS` and `LOGROUTE_IGNORE_BOTS`.
+2. **Shadow:** `LOGROUTE_MODE=shadow`. Expect the line
+   `Feature log_routing planned: mode=shadow.` and **no** change in what the logger posts.
+3. **Handover:** none. The observer has no Discord side effect, so there is no old writer to
+   disable and no handover.
+4. **Verify:** the planned line above. A refused setting gives one line naming the key and a
+   stable code and never the value: `LOGROUTE_MODE: invalid_setting` (a mode word that is not
+   off/shadow), `LOGROUTE_MODE: mode_not_supported` (live), a `LOGROUTE_*` key with the
+   policy's `invalid` / `duplicate` / `too_many` code, or `home_guild_missing` when
+   `GUILD_ID` is unset or unusable.
+5. **Rollback:** `LOGROUTE_MODE=off`, restart. The observer holds its counts in memory only:
+   there is no persisted state, no database row and no file, so nothing is left behind.
+6. **Evidence:** `src/features.rs`: `plan_log_routing`, `compose_log_routing`,
+   `LogRoutingObserver`; `src/log_routing/policy.rs`: the rules;
+   `src/log_routing/shadow.rs`: the counter. The composition tests are
+   `src/features/w8_log_routing_tests.rs`; the routing-seam tests are in `src/main.rs`.
+7. **Not executed by any test:** the observer call itself is inside the production seam
+   `log_event_guarded` (`src/main.rs:3445`), and the offline tests drive that seam, so the
+   call and its position behind the guards ARE executed. What no test executes is the
+   hand-off in `log_event` (`src/main.rs:3416-3424`), which passes `data` and `&ctx.cache`
+   to the seam: it needs a live `serenity::Context`, and serenity's `Context::new` is
+   `pub(crate)` and needs a `ShardRunner`, so it cannot be built offline. The seam reads
+   the observer out of `data` itself, so the choice of observer is inside the executed
+   code, not in the hand-off.
+
 ## Other bots — BUILT, NOT WIRED (wiring is planned; keep the old bot)
 - Pronoun Picker, role menus: `src/role_menus/interactions.rs`: `handle_press`; no component
   route in `src/main.rs`: `log_event_body`. Save the old menus and role lists.
@@ -309,7 +350,10 @@ rollback below do not change when it does.
 - Suggestions (submit, vote, decide, expiry): `src/suggestions/policy.rs`; no caller.
 - Lockdown (locks, expiry, exact restore; applies nothing): `src/lockdown/policy.rs`; no caller.
 - Voice room states and setup decisions: `src/voice_rooms/states.rs`; no caller.
-- Log routing (destinations, presets, ignore lists): `src/log_routing/policy.rs`; no caller.
+- Log routing (destinations, presets, ignore lists): `src/log_routing/policy.rs`; the shadow
+  observer is composed by `src/features.rs`: `plan_log_routing` / `compose_log_routing` and is
+  started by `src/main.rs` in **SHADOW** mode only — it counts decisions, owns no sender and
+  posts nothing. See "Log routing shadow observer" below.
 - Statdocks (voice-channel-name counters): `src/statdocks/policy.rs`. The shadow adapter
   `src/statdocks/shadow.rs`, the cache adapter `src/statdocks/runtime.rs` and the composition
   `src/features.rs`: `plan_statdocks` / `compose_statdocks` are built too. The composition
