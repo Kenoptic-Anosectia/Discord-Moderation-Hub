@@ -141,7 +141,12 @@ impl std::fmt::Debug for DueBatch {
 
 /// Opaque keyset cursor for [`Repository::due_after`]. `Debug` hides all row values.
 #[derive(Clone, PartialEq)]
-pub struct DueCursor;
+pub struct DueCursor {
+    guild: u64,
+    saved_at: Value,
+    user_len: i64,
+    user: Value,
+}
 
 impl std::fmt::Debug for DueCursor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -353,27 +358,96 @@ impl<'a> Repository<'a> {
         limit: u32,
         settings: &RoleMemorySettings,
     ) -> Result<DueBatch, RepoError> {
+        Ok(self.due_after(guild, now, limit, None, settings)?.batch)
+    }
+
+    /// Reads at most `limit` (capped at [`MAX_BATCH`]) rows after `after`, oldest first, and lets
+    /// the policy decide which are expired. Returns `next` when more rows remain for `guild`
+    /// after this page, so a non-actionable prefix cannot hide later expired rows.
+    pub fn due_after(
+        &self,
+        guild: u64,
+        now: i64,
+        limit: u32,
+        after: Option<&DueCursor>,
+        settings: &RoleMemorySettings,
+    ) -> Result<DuePage, RepoError> {
         check_ids(guild, 1)?;
-        let take = limit.min(MAX_BATCH);
-        let mut batch = DueBatch::default();
-        if take == 0 {
-            return Ok(batch);
+        if let Some(cursor) = after {
+            if cursor.guild != guild {
+                return Err(RepoError::InvalidInput);
+            }
         }
-        let mut stmt = self.conn.prepare(
-            "SELECT user, roles, kind, saved_at FROM role_memory WHERE guild = ?1 \
-             ORDER BY saved_at ASC, length(user) ASC, user ASC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![guild.to_string(), i64::from(take)], |r| {
+        let take = limit.min(MAX_BATCH);
+        if take == 0 {
+            return Ok(DuePage::default());
+        }
+        let fetch = i64::from(take) + 1;
+        let guild_text = guild.to_string();
+        let map_row = |r: &rusqlite::Row<'_>| {
             Ok((
                 r.get::<_, Value>(0)?,
                 r.get::<_, Value>(1)?,
                 r.get::<_, Value>(2)?,
                 r.get::<_, Value>(3)?,
+                r.get::<_, i64>(4)?,
             ))
-        })?;
+        };
+        let mut raw_rows: Vec<(Value, Value, Value, Value, i64)> = Vec::new();
+        if let Some(cursor) = after {
+            let mut stmt = self.conn.prepare(
+                "SELECT user, roles, kind, saved_at, length(user) FROM role_memory \
+                 WHERE guild = ?1 \
+                 AND (saved_at > ?2 \
+                      OR (saved_at = ?2 AND length(user) > ?3) \
+                      OR (saved_at = ?2 AND length(user) = ?3 AND user > ?4)) \
+                 ORDER BY saved_at ASC, length(user) ASC, user ASC LIMIT ?5",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    guild_text,
+                    &cursor.saved_at,
+                    cursor.user_len,
+                    &cursor.user,
+                    fetch
+                ],
+                map_row,
+            )?;
+            for row in rows {
+                raw_rows.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT user, roles, kind, saved_at, length(user) FROM role_memory \
+                 WHERE guild = ?1 \
+                 ORDER BY saved_at ASC, length(user) ASC, user ASC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![guild_text, fetch], map_row)?;
+            for row in rows {
+                raw_rows.push(row?);
+            }
+        }
+
+        let has_more = raw_rows.len() > take as usize;
+        if has_more {
+            raw_rows.truncate(take as usize);
+        }
+        let next = if has_more {
+            raw_rows
+                .last()
+                .map(|(user, _, _, saved_at, user_len)| DueCursor {
+                    guild,
+                    saved_at: saved_at.clone(),
+                    user_len: *user_len,
+                    user: user.clone(),
+                })
+        } else {
+            None
+        };
+
+        let mut batch = DueBatch::default();
         let mut readable: Vec<(PurgeKey, i64)> = Vec::new();
-        for row in rows {
-            let (user, roles, kind, saved_at) = row?;
+        for (user, roles, kind, saved_at, _) in raw_rows {
             let Ok(user) = read_user(user) else {
                 batch.unkeyed_corrupt += 1;
                 continue;
@@ -386,21 +460,7 @@ impl<'a> Repository<'a> {
         let sweep = super::policy::sweep_expired(&readable, now, settings);
         batch.purge = sweep.purge;
         batch.clock_anomalies = sweep.clock_anomalies;
-        Ok(batch)
-    }
-
-    /// Minimal non-fixing stub for behavioural RED tests: delegates to `due` with `next: None`.
-    pub fn due_after(
-        &self,
-        guild: u64,
-        now: i64,
-        limit: u32,
-        after: Option<&DueCursor>,
-        settings: &RoleMemorySettings,
-    ) -> Result<DuePage, RepoError> {
-        let _ = after;
-        let batch = self.due(guild, now, limit, settings)?;
-        Ok(DuePage { batch, next: None })
+        Ok(DuePage { batch, next })
     }
 
     /// Deletes the given keys in one transaction: all or nothing on a storage error. Each key
