@@ -16,6 +16,12 @@
 //!
 //! Every query names its guild. A row that cannot be read back exactly is a stable
 //! [`RepoError::CorruptRow`], never a default and never a panic.
+//!
+//! The three compare-and-swap writes ([`Repository::upsert_award`] on an existing row,
+//! [`Repository::remove_xp`] and [`Repository::settle_level`]) also require the WHOLE row to be
+//! valid, not just the column they compare: a row that [`Repository::get`] would refuse (damage
+//! done outside this module after the writer read it) is left exactly as found and the write
+//! reports `Ok(false)`.
 
 use super::policy::MAX_LEVEL;
 use crate::storage::{self, Migration, StorageError};
@@ -38,6 +44,20 @@ const MIGRATIONS: &[Migration] = &[Migration {
           PRIMARY KEY (guild, user));\
           CREATE INDEX xp_members_rank ON xp_members (guild, xp DESC);",
 }];
+
+/// The whole-row validity predicate appended to every XP compare-and-swap `UPDATE`: every
+/// column holds exactly what [`Repository::get`] accepts. `$max` is the placeholder that the
+/// statement binds to [`MAX_LEVEL`].
+macro_rules! whole_row_is_valid {
+    ($max:literal) => {
+        concat!(
+            "typeof(xp) = 'integer' AND xp >= 0 \
+             AND typeof(level) = 'integer' AND level BETWEEN 0 AND ",
+            $max,
+            " AND (last_award_at IS NULL OR typeof(last_award_at) = 'integer')"
+        )
+    };
+}
 
 /// Stable error codes. Never carries SQL text, a path or an id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,7 +317,8 @@ impl Repository {
     ///
     /// A first award (`expected: None`) inserts the row with settled level 0 and loses if a
     /// row exists. An update needs the same XP AND the same last-award time the writer read.
-    /// The settled level is never touched by an award.
+    /// The settled level is never touched by an award. An update also needs the whole row to be
+    /// valid (see the module doc); a damaged row loses like any other lost compare.
     pub fn upsert_award(&mut self, write: &AwardWrite) -> Result<bool, RepoError> {
         check_ids(write.guild, write.user)?;
         let guild = write.guild.to_string();
@@ -314,15 +335,19 @@ impl Repository {
                 ],
             )?,
             Some(expected) => self.conn.execute(
-                "UPDATE xp_members SET xp = ?3, last_award_at = ?4 \
-                 WHERE guild = ?1 AND user = ?2 AND xp = ?5 AND last_award_at IS ?6",
+                concat!(
+                    "UPDATE xp_members SET xp = ?3, last_award_at = ?4 \
+                     WHERE guild = ?1 AND user = ?2 AND xp = ?5 AND last_award_at IS ?6 AND ",
+                    whole_row_is_valid!("?7")
+                ),
                 params![
                     guild,
                     user,
                     stored_xp(write.new_xp),
                     write.new_last_award_at,
                     stored_xp(expected.xp),
-                    expected.last_award_at
+                    expected.last_award_at,
+                    MAX_LEVEL
                 ],
             )?,
         };
@@ -330,37 +355,48 @@ impl Repository {
     }
 
     /// Lowers a member's XP as a compare-and-swap. A new total above the expected one is
-    /// refused as `InvalidInput`. `Ok(false)` means the row changed under the writer.
+    /// refused as `InvalidInput`. `Ok(false)` means the row changed under the writer, or is not
+    /// a valid row any more (see the module doc).
     pub fn remove_xp(&mut self, write: &RemoveWrite) -> Result<bool, RepoError> {
         check_ids(write.guild, write.user)?;
         if write.new_xp > write.expected_xp {
             return Err(RepoError::InvalidInput);
         }
         let changed = self.conn.execute(
-            "UPDATE xp_members SET xp = ?3 WHERE guild = ?1 AND user = ?2 AND xp = ?4",
+            concat!(
+                "UPDATE xp_members SET xp = ?3 WHERE guild = ?1 AND user = ?2 AND xp = ?4 AND ",
+                whole_row_is_valid!("?5")
+            ),
             params![
                 write.guild.to_string(),
                 write.user.to_string(),
                 stored_xp(write.new_xp),
-                stored_xp(write.expected_xp)
+                stored_xp(write.expected_xp),
+                MAX_LEVEL
             ],
         )?;
         Ok(changed == 1)
     }
 
-    /// Records that the reward roles of `new_level` are settled, as a compare-and-swap.
+    /// Records that the reward roles of `new_level` are settled, as a compare-and-swap. `Ok(false)`
+    /// also covers a row that is not valid any more (see the module doc).
     pub fn settle_level(&mut self, write: &SettleWrite) -> Result<bool, RepoError> {
         check_ids(write.guild, write.user)?;
         if write.new_level > MAX_LEVEL || write.expected_level > MAX_LEVEL {
             return Err(RepoError::InvalidInput);
         }
         let changed = self.conn.execute(
-            "UPDATE xp_members SET level = ?3 WHERE guild = ?1 AND user = ?2 AND level = ?4",
+            concat!(
+                "UPDATE xp_members SET level = ?3 WHERE guild = ?1 AND user = ?2 AND level = ?4 \
+                 AND ",
+                whole_row_is_valid!("?5")
+            ),
             params![
                 write.guild.to_string(),
                 write.user.to_string(),
                 write.new_level,
-                write.expected_level
+                write.expected_level,
+                MAX_LEVEL
             ],
         )?;
         Ok(changed == 1)
@@ -980,5 +1016,197 @@ mod tests {
         let repo = Repository::open(p, &[]).unwrap();
         assert_eq!(repo.get(G1, U1).unwrap().unwrap().xp, 33);
         assert_eq!(repo.leaderboard(G1, 0, 25).unwrap()[0].user, U3);
+    }
+
+    // ---- LV-D5: the XP compare-and-swaps refuse a row that is not whole ------------------
+
+    type RawRow = (Value, Value, Value);
+
+    fn raw_row(repo: &Repository) -> RawRow {
+        repo.connection()
+            .query_row("SELECT xp, level, last_award_at FROM xp_members", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
+    }
+
+    /// A valid row (100 XP, settled level 0, last award at 10) that `damage` then breaks.
+    fn damaged(damage: &str) -> Repository {
+        let mut repo = mem();
+        put(&mut repo, G1, U1, 100);
+        repo.connection().execute_batch(damage).unwrap();
+        repo
+    }
+
+    /// Every way one column can stop being valid, after a writer read the row.
+    fn damages() -> Vec<(&'static str, String)> {
+        let over = MAX_LEVEL + 1;
+        vec![
+            ("xp text", "UPDATE xp_members SET xp = 'x'".to_string()),
+            ("xp negative", "UPDATE xp_members SET xp = -5".to_string()),
+            ("xp real", "UPDATE xp_members SET xp = 100.5".to_string()),
+            (
+                "level text",
+                "UPDATE xp_members SET level = 'x'".to_string(),
+            ),
+            (
+                "level negative",
+                "UPDATE xp_members SET level = -1".to_string(),
+            ),
+            (
+                "level above the maximum",
+                format!("UPDATE xp_members SET level = {over}"),
+            ),
+            (
+                "level real",
+                "UPDATE xp_members SET level = 0.5".to_string(),
+            ),
+            (
+                "last award text",
+                "UPDATE xp_members SET last_award_at = 'x'".to_string(),
+            ),
+            (
+                "last award real",
+                "UPDATE xp_members SET last_award_at = 10.5".to_string(),
+            ),
+        ]
+    }
+
+    /// The three compare-and-swaps, each aimed at the row as the writer read it (100 XP, level
+    /// 0, last award 10).
+    fn run_cas(repo: &mut Repository, which: &str) -> Result<bool, RepoError> {
+        match which {
+            "award" => repo.upsert_award(&AwardWrite {
+                guild: G1,
+                user: U1,
+                expected: Some(Expected {
+                    xp: 100,
+                    last_award_at: Some(10),
+                }),
+                new_xp: 110,
+                new_last_award_at: 70,
+            }),
+            "remove" => repo.remove_xp(&RemoveWrite {
+                guild: G1,
+                user: U1,
+                expected_xp: 100,
+                new_xp: 40,
+            }),
+            _ => repo.settle_level(&SettleWrite {
+                guild: G1,
+                user: U1,
+                expected_level: 0,
+                new_level: 1,
+            }),
+        }
+    }
+
+    #[test]
+    fn d5_cas_writes_refuse_a_row_that_became_corrupt_after_the_read() {
+        let mut landed = Vec::new();
+        for which in ["award", "remove", "settle"] {
+            for (what, sql) in damages() {
+                let mut repo = damaged(&sql);
+                assert_eq!(repo.get(G1, U1), Err(RepoError::CorruptRow), "{what}");
+                let before = raw_row(&repo);
+                let ok = run_cas(&mut repo, which);
+                if ok != Ok(false) {
+                    landed.push(format!("{which}/{what}: {ok:?}"));
+                }
+                assert_eq!(
+                    raw_row(&repo),
+                    before,
+                    "{which}/{what}: a damaged row must be left exactly as it was"
+                );
+            }
+        }
+        assert!(
+            landed.is_empty(),
+            "CAS writes that did not refuse a damaged row: {landed:?}"
+        );
+    }
+
+    #[test]
+    fn the_four_audit_cases_are_refused() {
+        // award/level, remove/level, remove/last_award_at, settle/xp (CLASS-L D5).
+        let cases = [
+            ("award", "UPDATE xp_members SET level = 'x'"),
+            ("remove", "UPDATE xp_members SET level = 'x'"),
+            ("remove", "UPDATE xp_members SET last_award_at = 'x'"),
+            ("settle", "UPDATE xp_members SET xp = -5"),
+        ];
+        for (which, sql) in cases {
+            let mut repo = damaged(sql);
+            assert_eq!(run_cas(&mut repo, which), Ok(false), "{which} on {sql}");
+        }
+    }
+
+    #[test]
+    fn the_edge_values_of_a_valid_row_are_not_refused() {
+        // Level 0 and the maximum level, zero XP, a NULL last award: all valid, all writable.
+        for which in ["award", "remove", "settle"] {
+            let mut repo = mem();
+            assert!(repo.upsert_award(&first_award(G1, U1, 100, 10)).unwrap());
+            assert_eq!(run_cas(&mut repo, which), Ok(true), "{which}: level 0");
+        }
+        let at_max = format!("UPDATE xp_members SET level = {MAX_LEVEL}");
+        for which in ["award", "remove"] {
+            let mut repo = damaged(&at_max);
+            assert_eq!(repo.get(G1, U1).unwrap().unwrap().level, MAX_LEVEL);
+            assert_eq!(run_cas(&mut repo, which), Ok(true), "{which}: max level");
+        }
+        let mut repo = damaged(&at_max);
+        let settle = repo.settle_level(&SettleWrite {
+            guild: G1,
+            user: U1,
+            expected_level: MAX_LEVEL,
+            new_level: 3,
+        });
+        assert_eq!(settle, Ok(true), "settle from the maximum level");
+
+        let zero_xp = "UPDATE xp_members SET xp = 0";
+        let mut repo = damaged(zero_xp);
+        let award = repo.upsert_award(&AwardWrite {
+            guild: G1,
+            user: U1,
+            expected: Some(Expected {
+                xp: 0,
+                last_award_at: Some(10),
+            }),
+            new_xp: 10,
+            new_last_award_at: 70,
+        });
+        assert_eq!(award, Ok(true), "award from zero XP");
+        let mut repo = damaged(zero_xp);
+        assert_eq!(
+            repo.remove_xp(&RemoveWrite {
+                guild: G1,
+                user: U1,
+                expected_xp: 0,
+                new_xp: 0,
+            }),
+            Ok(true),
+            "remove from zero XP"
+        );
+        let mut repo = damaged(zero_xp);
+        assert_eq!(run_cas(&mut repo, "settle"), Ok(true), "settle at zero XP");
+
+        let null_award = "UPDATE xp_members SET last_award_at = NULL";
+        let mut repo = damaged(null_award);
+        let award = repo.upsert_award(&AwardWrite {
+            guild: G1,
+            user: U1,
+            expected: Some(Expected {
+                xp: 100,
+                last_award_at: None,
+            }),
+            new_xp: 110,
+            new_last_award_at: 70,
+        });
+        assert_eq!(award, Ok(true), "award with no earlier award");
+        let mut repo = damaged(null_award);
+        assert_eq!(run_cas(&mut repo, "remove"), Ok(true), "remove, NULL award");
+        let mut repo = damaged(null_award);
+        assert_eq!(run_cas(&mut repo, "settle"), Ok(true), "settle, NULL award");
     }
 }
