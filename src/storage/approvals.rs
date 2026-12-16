@@ -541,15 +541,31 @@ mod tests {
                 Some("migration_destructive_mismatch"),
             ),
         ];
-        for (from, destructive, input, backed_up, denied_code) in cases {
-            let probe = report(ProbeStatus::Pending, Some(from), Some(2), destructive);
+        let later_update = [
+            (
+                2,
+                false,
+                "bump@2>3",
+                false,
+                Some("migration_backup_missing"),
+            ),
+            (2, false, "bump@2>3", true, None),
+        ];
+        let cases = cases
+            .into_iter()
+            .map(|case| (2, case))
+            .chain(later_update.into_iter().map(|case| (3, case)));
+        for (to, (from, destructive, input, backed_up, denied_code)) in cases {
+            let probe = report(ProbeStatus::Pending, Some(from), Some(to), destructive);
             let approvals = parse_approvals(input).unwrap();
             let decision = decide(&probe, &approvals, backed_up).unwrap();
             match denied_code {
                 None => assert_eq!(decision, Approved, "{input:?}"),
                 Some(expected) => {
                     let NotApproved(reason) = decision else {
-                        panic!("expected {expected}")
+                        panic!(
+                            "{input:?}, backup={backed_up}: expected {expected}, got {decision:?}"
+                        )
                     };
                     assert_eq!(reason.code(), expected);
                 }
