@@ -130,7 +130,7 @@ pub fn decide(settings: &RetentionSettings, event: Event, has_xp: bool, is_bot: 
 // ---------------------------------------------------------------------------
 
 use crate::storage::{self, Migration};
-use rusqlite::types::ValueRef;
+use rusqlite::types::{ToSql, ToSqlOutput, Value, ValueRef};
 use rusqlite::{params, Connection, TransactionBehavior};
 
 pub const FEATURE: &str = "levels_retention";
@@ -192,6 +192,10 @@ pub struct Forgotten {
 pub struct PurgeResult {
     pub purged: usize,
     pub skipped: usize,
+    /// Marker removed because an integer `last_award_at` is strictly newer than it.
+    pub stale: usize,
+    /// XP kept, marker kept: `last_award_at` was present but not an integer.
+    pub reported: usize,
 }
 /// An opaque compare-and-delete key issued only by the sweep. Keep it within the
 /// lifetime of a sweep on the originating database (not across a restore).
@@ -251,6 +255,77 @@ impl fmt::Debug for DueBatch {
     }
 }
 
+/// Storage `left_at` as SQLite ordered it. Kept so a cursor can continue past
+/// a value that is not an integer.
+#[derive(Clone, PartialEq, Eq)]
+enum Stored {
+    Null,
+    Integer(i64),
+    /// `f64::to_bits`, so the cursor stays `Eq` without collapsing `-0.5` to `0`.
+    Real(u64),
+    Text(Vec<u8>),
+    Blob(Vec<u8>),
+}
+
+fn stored_of(value: ValueRef<'_>) -> Stored {
+    match value {
+        ValueRef::Null => Stored::Null,
+        ValueRef::Integer(v) => Stored::Integer(v),
+        ValueRef::Real(v) => Stored::Real(v.to_bits()),
+        ValueRef::Text(bytes) => Stored::Text(bytes.to_vec()),
+        ValueRef::Blob(bytes) => Stored::Blob(bytes.to_vec()),
+    }
+}
+
+struct SqlStored<'a>(&'a Stored);
+
+impl ToSql for SqlStored<'_> {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(match self.0 {
+            Stored::Null => ToSqlOutput::Borrowed(ValueRef::Null),
+            Stored::Integer(v) => ToSqlOutput::Owned(Value::Integer(*v)),
+            Stored::Real(bits) => ToSqlOutput::Owned(Value::Real(f64::from_bits(*bits))),
+            Stored::Text(bytes) => ToSqlOutput::Borrowed(ValueRef::Text(bytes)),
+            Stored::Blob(bytes) => ToSqlOutput::Borrowed(ValueRef::Blob(bytes)),
+        })
+    }
+}
+
+/// Last examined `(left_at, user)` sort key for one guild sweep.
+/// Formable from a corrupt row's storage `left_at` and user bytes, not only
+/// from a parsed observation. Raw key bytes are omitted from `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SweepCursor {
+    guild: u64,
+    left: Stored,
+    user: Vec<u8>,
+    user_is_text: bool,
+}
+
+impl SweepCursor {
+    /// Build a cursor from an examined row, including one `due` could not parse.
+    pub fn from_examined(guild: u64, left_at: i64, user: &[u8], user_is_text: bool) -> Self {
+        Self {
+            guild,
+            left: Stored::Integer(left_at),
+            user: user.to_vec(),
+            user_is_text,
+        }
+    }
+}
+
+impl fmt::Debug for SweepCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SweepCursor").finish_non_exhaustive()
+    }
+}
+
+/// One page of `due_after`. `next` is the last row examined, if any.
+pub struct DuePage {
+    pub batch: DueBatch,
+    pub next: Option<SweepCursor>,
+}
+
 pub fn migrate(conn: &mut Connection) -> Result<u32, RepoError> {
     storage::migrate(conn, FEATURE, MIGRATIONS).map_err(|_| RepoError::Storage)
 }
@@ -295,8 +370,24 @@ pub fn mark_left(conn: &mut Connection, guild: u64, user: u64, now: i64) -> Resu
 const DELETE_LEFT: &str = "DELETE FROM main.xp_left WHERE guild = ?1 AND user = ?2";
 const DELETE_XP: &str = "DELETE FROM main.xp_members WHERE guild = ?1 AND user = ?2";
 
-pub fn clear_left(conn: &Connection, guild: u64, user: u64) -> Result<bool, RepoError> {
-    Ok(conn.execute(DELETE_LEFT, member_key(guild, user)?)? != 0)
+/// Delete the departure observed before this call.
+/// `None` deletes nothing: a rejoin that saw no marker must not remove a later one.
+/// `forget_all` stays the unguarded erasure and does not use this token.
+pub fn clear_left(
+    conn: &Connection,
+    guild: u64,
+    user: u64,
+    departure_id: Option<i64>,
+) -> Result<bool, RepoError> {
+    let [guild, user] = member_key(guild, user)?;
+    let Some(departure_id) = departure_id else {
+        return Ok(false);
+    };
+    Ok(conn.execute(
+        "DELETE FROM main.xp_left WHERE guild = ?1 AND user = ?2
+         AND departure_id = ?3 AND typeof(departure_id) = 'integer'",
+        params![guild, user, departure_id],
+    )? != 0)
 }
 
 fn require_levels(conn: &Connection) -> Result<(), RepoError> {
@@ -345,13 +436,55 @@ pub fn due(
     limit: usize,
     days: u64,
 ) -> Result<DueBatch, RepoError> {
+    Ok(due_after(conn, guild, now, limit, days, None)?.batch)
+}
+
+/// Like `due`, continuing strictly after `after` when it is `Some`.
+/// The returned cursor is the last row examined in this page, including a
+/// corrupt or kept row, or `None` when the page is empty. It keeps the storage
+/// type of `left_at` and the user bytes, so a corrupt row can form one.
+/// A cursor from another guild is `invalid_input`. Raw key bytes are not logged.
+/// The cap stays `limit.min(500)`.
+pub fn due_after(
+    conn: &Connection,
+    guild: u64,
+    now: i64,
+    limit: usize,
+    days: u64,
+    after: Option<&SweepCursor>,
+) -> Result<DuePage, RepoError> {
     let guild_text = guild_key(guild)?;
+    if after.is_some_and(|cursor| cursor.guild != guild) {
+        return Err(RepoError::InvalidInput);
+    }
+    let cap = i64::try_from(limit.min(MAX_BATCH)).map_err(|_| RepoError::Storage)?;
+    let (active, left, user_key) = match after {
+        None => (0_i64, Stored::Null, Stored::Null),
+        Some(cursor) => {
+            let user_key = if cursor.user_is_text {
+                Stored::Text(cursor.user.clone())
+            } else {
+                Stored::Blob(cursor.user.clone())
+            };
+            (1_i64, cursor.left.clone(), user_key)
+        }
+    };
     let mut stmt = conn.prepare(
-        "SELECT user, left_at, departure_id FROM main.xp_left WHERE guild = ?1
-         ORDER BY left_at ASC, user ASC LIMIT ?2",
+        "SELECT user, left_at, departure_id FROM main.xp_left
+         WHERE guild = ?1
+           AND (?2 = 0 OR left_at > ?3 OR (left_at = ?3 AND user > ?4))
+         ORDER BY left_at ASC, user ASC
+         LIMIT ?5",
     )?;
-    let mut rows = stmt.query(params![guild_text, limit.min(MAX_BATCH) as i64])?;
+    let mut rows = stmt.query(params![
+        guild_text,
+        active,
+        SqlStored(&left),
+        SqlStored(&user_key),
+        cap
+    ])?;
     let mut batch = DueBatch::default();
+    let mut next = None;
     while let Some(row) = rows.next()? {
         let (bytes, user_is_text) = match row.get_ref(0)? {
             ValueRef::Text(bytes) => (bytes, true),
@@ -359,10 +492,18 @@ pub fn due(
             // Non-null TEXT affinity yields TEXT or BLOB; another kind signals schema damage.
             _ => return Err(RepoError::Storage),
         };
+        let left_at = row.get_ref(1)?;
+        let departure = row.get_ref(2)?;
+        next = Some(SweepCursor {
+            guild,
+            left: stored_of(left_at),
+            user: bytes.to_vec(),
+            user_is_text,
+        });
         match (
             user_is_text.then(|| canonical_user(bytes)).flatten(),
-            row.get_ref(1)?,
-            row.get_ref(2)?,
+            left_at,
+            departure,
         ) {
             (Some(user), ValueRef::Integer(left_at), ValueRef::Integer(departure_id))
                 if departure_id > 0 =>
@@ -385,10 +526,61 @@ pub fn due(
             }),
         }
     }
-    Ok(batch)
+    Ok(DuePage { batch, next })
 }
 
-/// Delete XP only after winning the exact marker comparison inside the same transaction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XpAward {
+    /// Missing, NULL, or an integer at or before the departure.
+    Delete,
+    /// Integer strictly after the departure.
+    Newer,
+    /// Present, but not an integer timestamp.
+    Report,
+}
+
+fn xp_award(
+    conn: &Connection,
+    guild: &str,
+    user: &str,
+    left_at: i64,
+) -> Result<XpAward, RepoError> {
+    let mut stmt =
+        conn.prepare("SELECT last_award_at FROM main.xp_members WHERE guild = ?1 AND user = ?2")?;
+    let mut rows = stmt.query(params![guild, user])?;
+    let Some(row) = rows.next()? else {
+        return Ok(XpAward::Delete);
+    };
+    Ok(match row.get_ref(0)? {
+        ValueRef::Null => XpAward::Delete,
+        ValueRef::Integer(at) if at <= left_at => XpAward::Delete,
+        ValueRef::Integer(_) => XpAward::Newer,
+        _ => XpAward::Report,
+    })
+}
+
+fn marker_matches(
+    conn: &Connection,
+    guild: &str,
+    user: &str,
+    key: &Observed,
+) -> Result<bool, RepoError> {
+    let matched: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.xp_left WHERE guild = ?1 AND user = ?2
+         AND left_at = ?3 AND departure_id = ?4
+         AND typeof(left_at) = 'integer' AND typeof(departure_id) = 'integer')",
+        params![guild, user, key.left_at, key.departure_id],
+        |row| row.get(0),
+    )?;
+    Ok(matched)
+}
+
+/// Delete XP only after the marker comparison wins inside this transaction.
+/// An integer `last_award_at` strictly after `left_at` keeps the XP, drops the
+/// marker, and counts `stale` (the member is active again; keeping the marker
+/// would re-examine it forever). Equality still deletes: one second cannot
+/// order the two events, and dropping it is a privacy choice. NULL or a missing
+/// row deletes. A non-integer `last_award_at` keeps both and counts `reported`.
 pub fn purge(conn: &mut Connection, keys: &[Observed]) -> Result<PurgeResult, RepoError> {
     if keys.len() > MAX_BATCH {
         return Err(RepoError::BatchTooLarge);
@@ -402,17 +594,30 @@ pub fn purge(conn: &mut Connection, keys: &[Observed]) -> Result<PurgeResult, Re
     for key in keys {
         let guild = key.guild.to_string();
         let user = key.user.to_string();
-        let changed = tx.execute(
-            "DELETE FROM main.xp_left WHERE guild = ?1 AND user = ?2
-             AND left_at = ?3 AND departure_id = ?4
-             AND typeof(left_at) = 'integer' AND typeof(departure_id) = 'integer'",
-            params![guild, user, key.left_at, key.departure_id],
-        )?;
-        if changed == 0 {
-            result.skipped += 1;
-        } else {
-            tx.execute(DELETE_XP, [&guild, &user])?;
-            result.purged += 1;
+        match xp_award(&tx, &guild, &user, key.left_at)? {
+            XpAward::Report => {
+                if marker_matches(&tx, &guild, &user, key)? {
+                    result.reported += 1;
+                } else {
+                    result.skipped += 1;
+                }
+            }
+            disposition => {
+                let changed = tx.execute(
+                    "DELETE FROM main.xp_left WHERE guild = ?1 AND user = ?2
+                     AND left_at = ?3 AND departure_id = ?4
+                     AND typeof(left_at) = 'integer' AND typeof(departure_id) = 'integer'",
+                    params![guild, user, key.left_at, key.departure_id],
+                )?;
+                if changed == 0 {
+                    result.skipped += 1;
+                } else if disposition == XpAward::Newer {
+                    result.stale += 1;
+                } else {
+                    tx.execute(DELETE_XP, [&guild, &user])?;
+                    result.purged += 1;
+                }
+            }
         }
     }
     tx.commit()?;
@@ -582,13 +787,15 @@ mod tests {
         mark_left(&mut conn, 1, 2, 0).unwrap();
         let observed = due(&conn, 1, YEAR + 1, 500, 365).unwrap().keys;
         assert_eq!(observed.len(), 1);
-        assert!(clear_left(&conn, 1, 2).unwrap());
-        assert!(!clear_left(&conn, 1, 2).unwrap());
+        assert!(clear_left(&conn, 1, 2, Some(observed[0].departure_id)).unwrap());
+        assert!(!clear_left(&conn, 1, 2, Some(observed[0].departure_id)).unwrap());
         assert_eq!(
             purge(&mut conn, &observed).unwrap(),
             PurgeResult {
                 purged: 0,
-                skipped: 1
+                skipped: 1,
+                stale: 0,
+                reported: 0
             }
         );
         assert_eq!(xp(&conn, 1, 2), Some((717171717, 4, 88)));
@@ -604,14 +811,16 @@ mod tests {
             let observed = due(&conn, 1, YEAR + 11, 1, 365).unwrap().keys;
             assert_eq!(observed.len(), 1);
             if clear {
-                assert!(clear_left(&conn, 1, 2).unwrap());
+                assert!(clear_left(&conn, 1, 2, Some(observed[0].departure_id)).unwrap());
             }
             mark_left(&mut conn, 1, 2, 10).unwrap();
             assert_eq!(
                 purge(&mut conn, &observed).unwrap(),
                 PurgeResult {
                     purged: 0,
-                    skipped: 1
+                    skipped: 1,
+                    stale: 0,
+                    reported: 0
                 }
             );
             assert_eq!(xp(&conn, 1, 2), Some((717171717, 4, 88)));
@@ -644,7 +853,9 @@ mod tests {
                 purge(&mut conn, &observed).unwrap(),
                 PurgeResult {
                     purged: 0,
-                    skipped: 1
+                    skipped: 1,
+                    stale: 0,
+                    reported: 0
                 }
             );
             let batch = due(&conn, 1, YEAR + 11, 1, 365).unwrap();
@@ -680,7 +891,9 @@ mod tests {
                 purge(&mut conn, &keys).unwrap(),
                 PurgeResult {
                     purged: 0,
-                    skipped: 1
+                    skipped: 1,
+                    stale: 0,
+                    reported: 0
                 }
             );
             assert_eq!(xp(&conn, 1, 2), Some((717171717, 4, 88)));
@@ -704,7 +917,9 @@ mod tests {
                 purge(&mut conn, &keys).unwrap(),
                 PurgeResult {
                     purged: 0,
-                    skipped: 1
+                    skipped: 1,
+                    stale: 0,
+                    reported: 0
                 }
             );
             assert_eq!(xp(&conn, 1, 2), Some((717171717, 4, 88)));
@@ -734,11 +949,20 @@ mod tests {
             (guild, user, 0)
         );
         let key = batch.keys[0];
+        // The seeded award time is 88, after this departure at 0. This test is
+        // the delete path, so the award must not be newer than left_at.
+        conn.execute(
+            "UPDATE xp_members SET last_award_at = 0 WHERE guild = ?1 AND user = ?2",
+            params![guild.to_string(), user.to_string()],
+        )
+        .unwrap();
         assert_eq!(
             purge(&mut conn, &[key, key]).unwrap(),
             PurgeResult {
                 purged: 1,
-                skipped: 1
+                skipped: 1,
+                stale: 0,
+                reported: 0
             }
         );
         assert_eq!(xp(&conn, guild, user), None);
@@ -839,6 +1063,11 @@ mod tests {
             WHEN OLD.user = '3' BEGIN SELECT RAISE(ABORT, 'PRIVATE_FAILURE_SENTINEL'); END;",
         )
         .unwrap();
+        // Departures are at 2 and 3. The seeded award time 88 is newer, which
+        // keeps the XP. Move it to the departure so the delete still runs and
+        // the trigger can abort the transaction.
+        conn.execute("UPDATE xp_members SET last_award_at = 0", [])
+            .unwrap();
         let keys = due(&conn, 1, YEAR + 4, 500, 365).unwrap().keys;
         assert_eq!(keys.len(), 2);
         let err = purge(&mut conn, &keys).unwrap_err();
@@ -846,7 +1075,7 @@ mod tests {
         assert!(!format!("{err:?} {err}").contains("PRIVATE_FAILURE_SENTINEL"));
         assert_eq!(forget_all(&mut conn, 1, 3), Err(RepoError::Storage));
         for user in [2, 3] {
-            assert_eq!(xp(&conn, 1, user), Some((717171717, 4, 88)));
+            assert_eq!(xp(&conn, 1, user), Some((717171717, 4, 0)));
         }
         assert_eq!(due(&conn, 1, YEAR + 4, 500, 365).unwrap().keys, keys);
     }
@@ -858,7 +1087,9 @@ mod tests {
             purge(&mut conn, &[]).unwrap(),
             PurgeResult {
                 purged: 0,
-                skipped: 0
+                skipped: 0,
+                stale: 0,
+                reported: 0
             }
         );
         migrate(&mut conn).unwrap();
@@ -915,7 +1146,9 @@ mod tests {
             purge(&mut conn, &batch.keys).unwrap(),
             PurgeResult {
                 purged: 1,
-                skipped: 0
+                skipped: 0,
+                stale: 0,
+                reported: 0
             }
         );
         assert_eq!(count_left(&conn, 1).unwrap(), 10);
@@ -959,7 +1192,9 @@ mod tests {
             purge(&mut conn, &keys[..499]).unwrap(),
             PurgeResult {
                 purged: 499,
-                skipped: 0
+                skipped: 0,
+                stale: 0,
+                reported: 0
             }
         );
         assert_eq!(count_left(&conn, 1).unwrap(), 3);
@@ -967,7 +1202,9 @@ mod tests {
             purge(&mut conn, &keys).unwrap(),
             PurgeResult {
                 purged: 1,
-                skipped: 499
+                skipped: 499,
+                stale: 0,
+                reported: 0
             }
         );
         assert_eq!(count_left(&conn, 1).unwrap(), 2);
@@ -1096,7 +1333,10 @@ mod tests {
         let mut conn = db();
         for (g, u) in [(0, 1), (1, 0)] {
             assert_eq!(mark_left(&mut conn, g, u, 0), Err(RepoError::InvalidInput));
-            assert_eq!(clear_left(&conn, g, u), Err(RepoError::InvalidInput));
+            assert_eq!(
+                clear_left(&conn, g, u, Some(1)),
+                Err(RepoError::InvalidInput)
+            );
             assert_eq!(forget_all(&mut conn, g, u), Err(RepoError::InvalidInput));
         }
         assert_eq!(
@@ -1148,7 +1388,7 @@ mod tests {
         let mut left = BTreeMap::new();
         let mut balances = BTreeMap::new();
         let mut pending = Vec::new();
-        for serial in 1..=20_000 {
+        for _serial in 1..=20_000 {
             let guild = rand() % 3 + 1;
             let user = rand() % 13 + (u64::MAX - 16);
             let who = (guild, user);
@@ -1160,10 +1400,17 @@ mod tests {
                 }
                 1 | 2 => {
                     mark_left(&mut conn, guild, user, at).unwrap();
-                    left.insert(who, (at, serial));
+                    let departure_id: i64 = conn
+                        .query_row(
+                            "SELECT departure_id FROM xp_left WHERE guild = ?1 AND user = ?2",
+                            params![guild.to_string(), user.to_string()],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    left.insert(who, (at, departure_id));
                 }
                 3 => assert_eq!(
-                    clear_left(&conn, guild, user).unwrap(),
+                    clear_left(&conn, guild, user, left.get(&who).map(|(_, id)| *id)).unwrap(),
                     left.remove(&who).is_some()
                 ),
                 4 => assert_eq!(
@@ -1198,14 +1445,24 @@ mod tests {
                 }
                 _ => {
                     let mut purged = 0;
+                    let mut stale = 0;
                     let keys = pending
                         .iter()
                         .map(|&(key, observed)| {
                             let who = (key.guild(), key.user());
                             if left.get(&who) == Some(&observed) {
+                                let (left_at, _) = observed;
                                 left.remove(&who);
-                                balances.remove(&who);
-                                purged += 1;
+                                if let Some((_, _, award_at)) = balances.get(&who).copied() {
+                                    if award_at > left_at {
+                                        stale += 1;
+                                    } else {
+                                        balances.remove(&who);
+                                        purged += 1;
+                                    }
+                                } else {
+                                    purged += 1;
+                                }
                             }
                             key
                         })
@@ -1214,7 +1471,9 @@ mod tests {
                         purge(&mut conn, &keys).unwrap(),
                         PurgeResult {
                             purged,
-                            skipped: keys.len() - purged
+                            skipped: keys.len() - purged - stale,
+                            stale,
+                            reported: 0
                         }
                     );
                     pending.clear();
@@ -1228,5 +1487,375 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn departure_of(conn: &Connection, guild: u64, user: u64) -> i64 {
+        conn.query_row(
+            "SELECT departure_id FROM xp_left WHERE guild = ?1 AND user = ?2",
+            params![guild.to_string(), user.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn set_award(conn: &Connection, guild: u64, user: u64, at: Option<i64>) {
+        conn.execute(
+            "UPDATE xp_members SET last_award_at = ?1 WHERE guild = ?2 AND user = ?3",
+            params![at, guild.to_string(), user.to_string()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn d3_purge_keeps_xp_earned_after_the_departure_marker() {
+        let mut conn = db();
+        let (guild, user) = (1, 2);
+        let left_at = 1_000_000i64;
+        seed_xp(&conn, guild, user);
+        mark_left(&mut conn, guild, user, left_at).unwrap();
+        let active_at = left_at + YEAR / 2;
+        conn.execute(
+            "UPDATE xp_members SET xp = 9000, last_award_at = ?1 WHERE guild = ?2 AND user = ?3",
+            params![active_at, guild.to_string(), user.to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            decide(&RetentionSettings::default(), Event::Rejoined, true, false),
+            Action::Nothing
+        );
+        let batch = due(&conn, guild, left_at + YEAR + 1, 500, 365).unwrap();
+        assert_eq!(batch.keys.len(), 1);
+        let result = purge(&mut conn, &batch.keys).unwrap();
+        assert_eq!(
+            result,
+            PurgeResult {
+                purged: 0,
+                skipped: 0,
+                stale: 1,
+                reported: 0
+            }
+        );
+        assert_eq!(xp(&conn, guild, user), Some((9000, 4, active_at)));
+        assert_eq!(count_left(&conn, guild).unwrap(), 0);
+    }
+
+    #[test]
+    fn d3_award_exactly_at_left_at_is_deleted() {
+        let mut conn = db();
+        seed_xp(&conn, 1, 2);
+        mark_left(&mut conn, 1, 2, 50).unwrap();
+        set_award(&conn, 1, 2, Some(50));
+        let keys = due(&conn, 1, 50 + YEAR + 1, 1, 365).unwrap().keys;
+        assert_eq!(
+            purge(&mut conn, &keys).unwrap(),
+            PurgeResult {
+                purged: 1,
+                skipped: 0,
+                stale: 0,
+                reported: 0
+            }
+        );
+        assert_eq!(xp(&conn, 1, 2), None);
+        assert_eq!(count_left(&conn, 1).unwrap(), 0);
+    }
+
+    #[test]
+    fn d3_award_one_second_after_left_at_is_kept() {
+        let mut conn = db();
+        seed_xp(&conn, 1, 2);
+        mark_left(&mut conn, 1, 2, 50).unwrap();
+        set_award(&conn, 1, 2, Some(51));
+        let keys = due(&conn, 1, 50 + YEAR + 1, 1, 365).unwrap().keys;
+        assert_eq!(
+            purge(&mut conn, &keys).unwrap(),
+            PurgeResult {
+                purged: 0,
+                skipped: 0,
+                stale: 1,
+                reported: 0
+            }
+        );
+        assert_eq!(xp(&conn, 1, 2), Some((717171717, 4, 51)));
+        assert_eq!(count_left(&conn, 1).unwrap(), 0);
+    }
+
+    #[test]
+    fn d3_null_last_award_is_deleted() {
+        let mut conn = db();
+        seed_xp(&conn, 1, 2);
+        mark_left(&mut conn, 1, 2, 50).unwrap();
+        set_award(&conn, 1, 2, None);
+        let keys = due(&conn, 1, 50 + YEAR + 1, 1, 365).unwrap().keys;
+        assert_eq!(
+            purge(&mut conn, &keys).unwrap(),
+            PurgeResult {
+                purged: 1,
+                skipped: 0,
+                stale: 0,
+                reported: 0
+            }
+        );
+        assert_eq!(xp(&conn, 1, 2), None);
+    }
+
+    #[test]
+    fn d3_missing_xp_row_is_not_stale() {
+        let mut conn = db();
+        mark_left(&mut conn, 1, 2, 50).unwrap();
+        let keys = due(&conn, 1, 50 + YEAR + 1, 1, 365).unwrap().keys;
+        assert_eq!(
+            purge(&mut conn, &keys).unwrap(),
+            PurgeResult {
+                purged: 1,
+                skipped: 0,
+                stale: 0,
+                reported: 0
+            }
+        );
+        assert_eq!(count_left(&conn, 1).unwrap(), 0);
+    }
+
+    #[test]
+    fn d3_text_last_award_is_kept_and_reported() {
+        let mut conn = db();
+        seed_xp(&conn, 1, 2);
+        mark_left(&mut conn, 1, 2, 50).unwrap();
+        conn.execute(
+            "UPDATE xp_members SET last_award_at = 'NOT_AN_INSTANT' WHERE guild = '1' AND user = '2'",
+            [],
+        )
+        .unwrap();
+        let keys = due(&conn, 1, 50 + YEAR + 1, 1, 365).unwrap().keys;
+        let result = purge(&mut conn, &keys).unwrap();
+        assert_eq!(
+            result,
+            PurgeResult {
+                purged: 0,
+                skipped: 0,
+                stale: 0,
+                reported: 1
+            }
+        );
+        let stored: String = conn
+            .query_row(
+                "SELECT last_award_at FROM xp_members WHERE guild = '1' AND user = '2'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "NOT_AN_INSTANT");
+        assert_eq!(count_left(&conn, 1).unwrap(), 1);
+        assert_eq!(departure_of(&conn, 1, 2), keys[0].departure_id);
+    }
+
+    #[test]
+    fn d6_stale_clear_must_not_drop_a_newer_departure_marker() {
+        let mut conn = db();
+        conn.execute("INSERT INTO xp_members VALUES ('1', '2', 50, 1, 10)", [])
+            .unwrap();
+        mark_left(&mut conn, 1, 2, 1_000).unwrap();
+        let older = departure_of(&conn, 1, 2);
+        mark_left(&mut conn, 1, 2, 2_000).unwrap();
+        let newer = departure_of(&conn, 1, 2);
+        assert_ne!(older, newer);
+        let removed = clear_left(&conn, 1, 2, Some(older)).unwrap();
+        assert!(
+            !removed,
+            "a clear decided against an older departure must not drop the newer marker"
+        );
+        assert_eq!(count_left(&conn, 1).unwrap(), 1);
+        assert_eq!(departure_of(&conn, 1, 2), newer);
+        let batch = due(&conn, 1, 2_000 + YEAR + 1, 10, 365).unwrap();
+        assert_eq!(batch.keys.len(), 1);
+        assert_eq!(batch.keys[0].departure_id, newer);
+        assert_eq!(xp(&conn, 1, 2), Some((50, 1, 10)));
+    }
+
+    #[test]
+    fn d6_clear_of_the_current_departure_removes_it() {
+        let mut conn = db();
+        mark_left(&mut conn, 1, 2, 10).unwrap();
+        let current = departure_of(&conn, 1, 2);
+        assert!(clear_left(&conn, 1, 2, Some(current)).unwrap());
+        assert!(!clear_left(&conn, 1, 2, Some(current)).unwrap());
+        assert_eq!(count_left(&conn, 1).unwrap(), 0);
+    }
+
+    #[test]
+    fn d6_absent_observation_does_not_delete() {
+        let mut conn = db();
+        mark_left(&mut conn, 1, 2, 10).unwrap();
+        assert!(!clear_left(&conn, 1, 2, None).unwrap());
+        assert_eq!(count_left(&conn, 1).unwrap(), 1);
+    }
+
+    #[test]
+    fn d6_forget_all_still_removes_a_newer_marker() {
+        let mut conn = db();
+        seed_xp(&conn, 1, 2);
+        mark_left(&mut conn, 1, 2, 10).unwrap();
+        let older = departure_of(&conn, 1, 2);
+        mark_left(&mut conn, 1, 2, 11).unwrap();
+        assert_ne!(departure_of(&conn, 1, 2), older);
+        assert_eq!(
+            forget_all(&mut conn, 1, 2).unwrap(),
+            Forgotten {
+                xp: true,
+                left: true
+            }
+        );
+        assert_eq!(count_left(&conn, 1).unwrap(), 0);
+        assert_eq!(xp(&conn, 1, 2), None);
+    }
+
+    #[test]
+    fn d6_non_integer_departure_id_is_not_cleared() {
+        let mut conn = db();
+        mark_left(&mut conn, 1, 2, 10).unwrap();
+        let current = departure_of(&conn, 1, 2);
+        conn.execute_batch(
+            "ALTER TABLE xp_left RENAME TO original_left;
+             CREATE TABLE xp_left (guild TEXT, user TEXT, left_at, departure_id,
+                                   PRIMARY KEY (guild, user));
+             INSERT INTO xp_left SELECT * FROM original_left;
+             UPDATE xp_left SET departure_id = CAST(departure_id AS REAL);",
+        )
+        .unwrap();
+        assert!(!clear_left(&conn, 1, 2, Some(current)).unwrap());
+        assert_eq!(count_left(&conn, 1).unwrap(), 1);
+    }
+
+    #[test]
+    fn d4_corrupt_oldest_markers_do_not_starve_a_later_due_marker() {
+        let mut conn = db();
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 0..500i64 {
+            conn.execute(
+                "INSERT INTO xp_left (guild, user, left_at, departure_id) VALUES ('1', ?1, ?2, 0)",
+                params![(10_000 + i).to_string(), -1_000 + i],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        mark_left(&mut conn, 1, 77, 0).unwrap();
+        let first = due_after(&conn, 1, YEAR + 1, 500, 365, None).unwrap();
+        assert_eq!(first.batch.keys.len(), 0);
+        assert_eq!(first.batch.corrupt.len(), 500);
+        assert!(
+            first
+                .batch
+                .corrupt
+                .iter()
+                .all(|key| key.user.as_slice() != b"77"),
+            "the valid marker is past the corrupt prefix"
+        );
+        let cursor = first
+            .next
+            .expect("the sweep must return a cursor from the corrupt prefix");
+        let second = due_after(&conn, 1, YEAR + 1, 500, 365, Some(&cursor)).unwrap();
+        assert!(
+            second.batch.keys.iter().any(|key| key.user() == 77),
+            "the valid due marker must be reached on the next page"
+        );
+        assert_eq!(count_left(&conn, 1).unwrap(), 501);
+        let capped = due_after(&conn, 1, YEAR + 1, usize::MAX, 365, None).unwrap();
+        assert_eq!(capped.batch.corrupt.len(), 500);
+        assert!(capped.batch.keys.is_empty());
+    }
+
+    #[test]
+    fn d4_cursor_built_from_corrupt_storage_reaches_the_later_marker() {
+        let mut conn = db();
+        for i in 0..500i64 {
+            conn.execute(
+                "INSERT INTO xp_left (guild, user, left_at, departure_id) VALUES ('1', ?1, ?2, 0)",
+                params![(10_000 + i).to_string(), -1_000 + i],
+            )
+            .unwrap();
+        }
+        mark_left(&mut conn, 1, 77, 0).unwrap();
+        // Last corrupt sort key: left_at -501, user text 10499. Not an Observed.
+        let cursor = SweepCursor::from_examined(1, -501, b"10499", true);
+        let page = due_after(&conn, 1, YEAR + 1, 500, 365, Some(&cursor)).unwrap();
+        assert!(
+            page.batch.keys.iter().any(|key| key.user() == 77),
+            "a cursor formed from corrupt storage must walk past that prefix"
+        );
+        assert!(page.batch.corrupt.is_empty());
+        let rendered = format!("{cursor:?}");
+        assert!(!rendered.contains("10499"));
+        assert!(!rendered.contains("-501"));
+    }
+
+    #[test]
+    fn d4_fractional_left_at_cursor_reaches_the_following_marker() {
+        let mut conn = db();
+        conn.execute(
+            "INSERT INTO xp_left (guild, user, left_at, departure_id) VALUES ('1', '2', -0.5, 0)",
+            [],
+        )
+        .unwrap();
+        mark_left(&mut conn, 1, 1, 0).unwrap();
+        let first = due_after(&conn, 1, YEAR + 1, 1, 365, None).unwrap();
+        assert!(first.batch.keys.is_empty());
+        assert_eq!(first.batch.corrupt.len(), 1);
+        let cursor = first.next.expect("cursor from the fractional left_at");
+        let second = due_after(&conn, 1, YEAR + 1, 1, 365, Some(&cursor)).unwrap();
+        assert!(
+            second.batch.keys.iter().any(|key| key.user() == 1),
+            "truncating a fractional left_at must not skip the next marker"
+        );
+    }
+
+    #[test]
+    fn d4_cursor_from_another_guild_is_refused() {
+        let mut conn = db();
+        mark_left(&mut conn, 2, 3, 0).unwrap();
+        let cursor = SweepCursor::from_examined(1, 0, b"3", true);
+        assert_eq!(
+            due_after(&conn, 2, YEAR + 1, 10, 365, Some(&cursor)).err(),
+            Some(RepoError::InvalidInput)
+        );
+        assert_eq!(count_left(&conn, 2).unwrap(), 1);
+    }
+
+    #[test]
+    fn d4_same_second_page_returns_the_later_user() {
+        let mut conn = db();
+        // Text order is "1" < "2" < "3". User 9 shares none of that second.
+        mark_left(&mut conn, 1, 3, 10).unwrap();
+        mark_left(&mut conn, 1, 1, 10).unwrap();
+        mark_left(&mut conn, 1, 9, 11).unwrap();
+        mark_left(&mut conn, 1, 2, 10).unwrap();
+        let now = 11 + YEAR + 1;
+        let first = due_after(&conn, 1, now, 1, 365, None).unwrap();
+        assert!(first.batch.corrupt.is_empty());
+        assert_eq!(first.batch.keys.len(), 1);
+        assert_eq!(
+            (first.batch.keys[0].user(), first.batch.keys[0].left_at()),
+            (1, 10)
+        );
+        let cursor = first
+            .next
+            .expect("the first same-second row must form a cursor");
+        let second = due_after(&conn, 1, now, 1, 365, Some(&cursor)).unwrap();
+        assert_eq!(second.batch.keys.len(), 1);
+        assert_eq!(
+            (second.batch.keys[0].user(), second.batch.keys[0].left_at()),
+            (2, 10),
+            "the next page must be the later user at this left_at, not user 9 at 11"
+        );
+        let cursor = second.next.expect("the tied row must form a cursor");
+        let third = due_after(&conn, 1, now, 1, 365, Some(&cursor)).unwrap();
+        assert_eq!(
+            (third.batch.keys[0].user(), third.batch.keys[0].left_at()),
+            (3, 10)
+        );
+        let cursor = third.next.expect("the last tied row must form a cursor");
+        let later = due_after(&conn, 1, now, 1, 365, Some(&cursor)).unwrap();
+        assert_eq!(
+            (later.batch.keys[0].user(), later.batch.keys[0].left_at()),
+            (9, 11)
+        );
     }
 }
