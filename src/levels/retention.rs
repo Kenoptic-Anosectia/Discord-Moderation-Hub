@@ -1818,4 +1818,44 @@ mod tests {
         );
         assert_eq!(count_left(&conn, 2).unwrap(), 1);
     }
+
+    #[test]
+    fn d4_same_second_page_returns_the_later_user() {
+        let mut conn = db();
+        // Text order is "1" < "2" < "3". User 9 shares none of that second.
+        mark_left(&mut conn, 1, 3, 10).unwrap();
+        mark_left(&mut conn, 1, 1, 10).unwrap();
+        mark_left(&mut conn, 1, 9, 11).unwrap();
+        mark_left(&mut conn, 1, 2, 10).unwrap();
+        let now = 11 + YEAR + 1;
+        let first = due_after(&conn, 1, now, 1, 365, None).unwrap();
+        assert!(first.batch.corrupt.is_empty());
+        assert_eq!(first.batch.keys.len(), 1);
+        assert_eq!(
+            (first.batch.keys[0].user(), first.batch.keys[0].left_at()),
+            (1, 10)
+        );
+        let cursor = first
+            .next
+            .expect("the first same-second row must form a cursor");
+        let second = due_after(&conn, 1, now, 1, 365, Some(&cursor)).unwrap();
+        assert_eq!(second.batch.keys.len(), 1);
+        assert_eq!(
+            (second.batch.keys[0].user(), second.batch.keys[0].left_at()),
+            (2, 10),
+            "the next page must be the later user at this left_at, not user 9 at 11"
+        );
+        let cursor = second.next.expect("the tied row must form a cursor");
+        let third = due_after(&conn, 1, now, 1, 365, Some(&cursor)).unwrap();
+        assert_eq!(
+            (third.batch.keys[0].user(), third.batch.keys[0].left_at()),
+            (3, 10)
+        );
+        let cursor = third.next.expect("the last tied row must form a cursor");
+        let later = due_after(&conn, 1, now, 1, 365, Some(&cursor)).unwrap();
+        assert_eq!(
+            (later.batch.keys[0].user(), later.batch.keys[0].left_at()),
+            (9, 11)
+        );
+    }
 }
