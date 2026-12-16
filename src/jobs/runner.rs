@@ -650,13 +650,15 @@ impl<C: Clock> Runner<C> {
                     let policy = if error.terminal { &TERMINAL } else { &retry };
                     queue::fail_after(
                         c,
-                        id,
-                        attempts,
-                        error.code,
-                        now,
-                        policy,
-                        error.min_delay_secs,
-                        track_uncertainty,
+                        queue::FailRequest {
+                            id,
+                            run_attempts: attempts,
+                            code: error.code,
+                            now,
+                            policy,
+                            min_delay_secs: error.min_delay_secs,
+                            track_uncertainty,
+                        },
                     )
                     .map(|o| match o {
                         (FailOutcome::Retry { .. }, _) => AckDone::Retried,

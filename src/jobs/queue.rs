@@ -572,24 +572,48 @@ pub fn fail_run(
     now: i64,
     policy: &RetryPolicy,
 ) -> Result<FailOutcome, QueueError> {
-    fail_after(conn, id, attempts, code, now, policy, 0, false).map(|(outcome, _)| outcome)
+    fail_after(
+        conn,
+        FailRequest {
+            id,
+            run_attempts: attempts,
+            code,
+            now,
+            policy,
+            min_delay_secs: 0,
+            track_uncertainty: false,
+        },
+    )
+    .map(|(outcome, _)| outcome)
 }
 
 pub(super) const CODE_OUTCOME_UNKNOWN: &str = "job_outcome_unknown";
 
+pub(super) struct FailRequest<'a> {
+    pub(super) id: i64,
+    pub(super) run_attempts: i64,
+    pub(super) code: &'a str,
+    pub(super) now: i64,
+    pub(super) policy: &'a RetryPolicy,
+    pub(super) min_delay_secs: i64,
+    pub(super) track_uncertainty: bool,
+}
+
 /// Like `fail_run`, but honors Retry-After and can preserve an unresolved effect.
 /// The second return value says whether exhaustion abandoned an uncertain job.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn fail_after(
     conn: &Connection,
-    id: i64,
-    run_attempts: i64,
-    code: &str,
-    now: i64,
-    policy: &RetryPolicy,
-    min_delay_secs: i64,
-    track_uncertainty: bool,
+    request: FailRequest<'_>,
 ) -> Result<(FailOutcome, bool), QueueError> {
+    let FailRequest {
+        id,
+        run_attempts,
+        code,
+        now,
+        policy,
+        min_delay_secs,
+        track_uncertainty,
+    } = request;
     policy.validate()?;
     check_time(now)?;
     let row = conn
