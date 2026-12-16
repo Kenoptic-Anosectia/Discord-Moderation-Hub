@@ -617,18 +617,47 @@ async fn reconcile_counts_an_unreadable_row_as_unresolved_and_still_reconciles()
     }
     let io = FakeIo::default();
     let report = reconcile_with(&r, &io, &path).await.unwrap();
-    // The unreadable row is unresolved ...
-    assert!(
-        report.unresolved >= 1,
+    // Exactly two rows are unresolved: the unreadable row (counted, never repaired) and
+    // the readable mid-close ticket (no verified archive, so it stays open). A guard that
+    // stopped counting the unreadable row would report one.
+    assert_eq!(
+        report.unresolved, 2,
         "the unreadable row was not counted as unresolved: {report:?}"
     );
-    // ... and the readable ticket was still reconciled: it carries the token
-    // the reconcile pass wrote, not the one it had before.
+    // The readable ticket was still reconciled: it carries the token the reconcile
+    // pass wrote, not the one it had before.
     let token = stored_close_token(&path, good).await;
     assert!(!token.is_empty(), "the readable ticket was not reconciled");
     assert_ne!(
         token, "reconcile",
         "the fixed reconcile token is still used"
+    );
+}
+
+/// TK-3 (inverted): an unreadable row alone keeps the opening gate closed. The
+/// reconcile pass counts it as unresolved, so nothing is opened while it stands.
+#[tokio::test]
+async fn reconcile_keeps_the_opening_gate_closed_for_an_unreadable_row_alone() {
+    let path = temp_db("tk3-gate");
+    let r = Repository::open(&path).await.unwrap();
+    let bad = active_ticket(&r, 1, 1).await;
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute(
+            "UPDATE tickets SET opener='not-a-number' WHERE id=?1",
+            [bad],
+        )
+        .unwrap();
+    }
+    let io = FakeIo::default();
+    let report = reconcile_with(&r, &io, &path).await.unwrap();
+    assert_eq!(
+        report.unresolved, 1,
+        "the only unreadable row was not counted as unresolved: {report:?}"
+    );
+    assert!(
+        !report.opening_gate(true),
+        "an unreadable row must keep the opening gate closed"
     );
 }
 
