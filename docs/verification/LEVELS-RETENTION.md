@@ -20,19 +20,24 @@ without authorizing writes. Ordinary leave and rejoin actions do nothing in `off
   It stores canonical guild and user IDs as text, Unix seconds, and a departure identity.
   `xp_left_sequence` stores only a monotonic counter, not member data. No names, messages,
   or XP values are copied; the existing `xp_members` schema does not change.
-- A sweep reads the oldest slice (up to 500 rows per guild; ties by stored user text). Its
-  anomaly and corrupt-row reports describe that slice, not the entire guild. Corrupt rows
-  are reported by key and not swept. Persistent corrupt rows can consume the slice.
-- The purge accepts at most 500 observations. It deletes the marker and XP in one
-  transaction only when guild, user, time, and departure identity still match the observed
-  row. A rejoin and new leave in the same second still changes the identity. Changed,
-  missing, and invalid markers cannot be used to purge XP. Missing `xp_members` refuses
-  deletion with `missing_levels`; storage failures roll back the batch.
+- `clear_left` (`src/levels/retention.rs`) requires `Some(departure_id)` and deletes only when
+  the integer `departure_id` matches (`None` returns `Ok(false)`), so a stale clear cannot
+  delete a newer marker.
+- `due_after` (`src/levels/retention.rs`) reads up to 500 rows per guild using a keyset
+  `SweepCursor` over `(left_at, user)` (storing raw `left_at` type/value and `user` bytes) so
+  a sweep continues past a non-actionable or corrupt prefix; `due` calls `due_after(..., None)`.
+- `purge` (`src/levels/retention.rs`, at most 500 keys) runs in one `Immediate` transaction:
+  if `xp_members.last_award_at` is an integer strictly after `left_at`, it keeps the XP row,
+  deletes only the `xp_left` marker, and counts `stale`. Non-integer `last_award_at` keeps both
+  and counts `reported`. Otherwise it deletes marker and XP when `(guild, user, left_at,
+  departure_id)` still match. Missing `xp_members` fails with `missing_levels`.
+- Tests: 39 unit tests in `src/levels/retention.rs` (synthetic SQLite).
 
 ## Not wired
 
-The migration is not run at startup. Later cards own the leave/ban/rejoin hooks, purge
-job, config key registration, and cutover text. Wiring must order membership writes,
-recheck membership when state is uncertain, and never sweep present members or execute a
-shadow decision. Use observations only against the originating database and discard them
-across restores or configuration changes. No live database or Discord behavior was tested.
+Not wired into the running bot (`main.rs` declares `mod levels;` only). The migration is not
+run at startup. Later cards own the leave/ban/rejoin hooks, purge job, config key
+registration, and cutover text. Wiring must order membership writes, recheck membership when
+state is uncertain, and never sweep present members or execute a shadow decision. Use
+observations only against the originating database and discard them across restores or
+configuration changes. No live database or Discord behavior was tested.

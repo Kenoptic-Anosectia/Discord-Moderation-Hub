@@ -22,8 +22,9 @@ whole table; an option's role is unique inside its menu.
    `<a:name:id>` (non-zero id) or ONE Unicode emoji by a coarse grammar: parts (a base, an
    optional variation selector, an optional skin tone) joined by at most 4 ZWJs, a digit
    keycap (the mark only after a digit), or exactly two regional indicators.
-4. A menu holds at most 125 options (Discord: five rows of 25 in one message); the 126th is
-   refused, not dropped. More than 25 are split into components of 25 in stored order.
+4. A menu holds at most 125 options: `repository::add_option` (`src/role_menus/repository.rs`)
+   enforces the cap in one `INSERT ... SELECT ... HAVING COUNT(*) < cap` statement, returning
+   `RepoError::MenuFull` (`Code::TooManyOptions` in `command::add_option`) even on duplicates.
 5. `post` is idempotent: a menu with a channel and message is edited (stored channel and
    message are passed), otherwise sent. A different requested channel gets `channel_mismatch`
    and nothing is sent. An edit that reports the message gone sends a new one into the
@@ -31,14 +32,15 @@ whole table; an option's role is unique inside its menu.
    the row unchanged. A recorded channel that is gone gives `channel_gone`, row left alone;
    `unpublish <key>` (staff only) clears channel, message and embed key, after which `post`
    publishes anywhere. A menu with no options is refused.
-6. `edit <key> [mode] [max_select]` rewrites only those two columns, keeping what is not given,
-   under the same gate, exclusive-needs-max-0 rule and 125 cap as `create`; a refused or failed
-   edit leaves the row. Removing an option or menu touches only the menu tables; no member role
-   is written or removed. Only the calling guild's menus are read. Replies are ephemeral codes.
+6. `command::edit` (`src/role_menus/command.rs`) calls `repository::update_menu` (single-stmt
+   CAS on `id`, `mode`, `max_select`), re-reading on `RepoError::MenuChanged` for at most
+   `MAX_EDIT_ATTEMPTS` (4) attempts total before returning `Code::Busy`. `repository::delete_menu`
+   (`src/role_menus/repository.rs`) runs both deletes in one `Immediate` transaction.
 
-## What is tested (108 new unit tests: 27 repository, 81 command)
-Every rule above, a foreign guild doing nothing, schema re-open, corrupt rows, and `edit` over a
-fake and over real SQLite. Seeded LCG liveness sequences: `post` against failing sends; a
+## What is tested (126 unit tests: 38 repository, 88 command)
+Every rule above, concurrent `RacingStore` cap/edit races, transactional delete rollback,
+foreign guild isolation, schema re-open, corrupt rows, and `edit`. Seeded LCG sequences:
+`post` against failing sends; a
 persistent deleted message; a gone channel with the `unpublish` reset over real SQLite; one
 drawing send, edit-NotFound and record-write faults per step plus random `unpublish` (row
 unchanged on every failure, then the next `post` publishes and the one after edits); and a
