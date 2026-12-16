@@ -300,7 +300,7 @@ pub struct ChannelFacts {
 pub enum Ineligible {
     /// Channel or privacy facts were marked unknown by the caller.
     UnknownFacts,
-    /// The channel id (or parent category id) was zero.
+    /// The channel id, category id or parent channel id was zero.
     ZeroId,
     /// The message is in a direct message channel.
     Dm,
@@ -310,7 +310,8 @@ pub enum Ineligible {
     LogExcluded,
     /// The channel is the starboard channel itself.
     BoardChannel,
-    /// The channel or its parent category is in `STARBOARD_EXCLUDED_CHANNEL_IDS`.
+    /// The channel, its category or (for a thread) its parent channel is in
+    /// `STARBOARD_EXCLUDED_CHANNEL_IDS`.
     ExcludedChannel,
 }
 
@@ -342,7 +343,10 @@ pub fn eligible(channel: ChannelFacts, settings: &StarboardSettings) -> Result<(
     if channel.is_unknown {
         return Err(Ineligible::UnknownFacts);
     }
-    if channel.channel_id == 0 || channel.category_id == Some(0) {
+    if channel.channel_id == 0
+        || channel.category_id == Some(0)
+        || channel.parent_channel_id == Some(0)
+    {
         return Err(Ineligible::ZeroId);
     }
     if channel.is_dm {
@@ -361,6 +365,9 @@ pub fn eligible(channel: ChannelFacts, settings: &StarboardSettings) -> Result<(
         || channel
             .category_id
             .is_some_and(|cat| settings.is_excluded(cat))
+        || channel
+            .parent_channel_id
+            .is_some_and(|parent| settings.is_excluded(parent))
     {
         return Err(Ineligible::ExcludedChannel);
     }
