@@ -57,6 +57,9 @@ pub const MAX_RANKING_SCAN: usize = 1_000;
 /// Above this many tracked members, [`MemberLocks::lock`] first forgets the idle ones.
 const LOCK_PRUNE_ABOVE: usize = 1_024;
 
+/// The registry's map: one shared async lock per `(guild, user)`.
+type MemberSlots = HashMap<(u64, u64), Arc<AsyncMutex<()>>>;
+
 /// One async lock per `(guild, user)`: the unit of serialization for everything that changes a
 /// member's XP, settled level or reward roles.
 ///
@@ -76,7 +79,7 @@ const LOCK_PRUNE_ABOVE: usize = 1_024;
 /// the same member: the call waits for the guard you hold and never returns.
 #[derive(Debug, Default)]
 pub struct MemberLocks {
-    slots: Mutex<HashMap<(u64, u64), Arc<AsyncMutex<()>>>>,
+    slots: Mutex<MemberSlots>,
 }
 
 /// Held while a member's level operation (or an erasure) runs. Dropping it releases the member.
@@ -2644,6 +2647,7 @@ mod member_race_tests {
         revoke_yields: usize,
         after_grant: Option<AfterGrant>,
         fired: AtomicBool,
+        revoke_status: Option<RoleStatus>,
     }
 
     impl<'a> HookedRoles<'a> {
@@ -2654,7 +2658,13 @@ mod member_race_tests {
                 revoke_yields,
                 after_grant: None,
                 fired: AtomicBool::new(false),
+                revoke_status: None,
             }
+        }
+        /// Every revoke answers `status` for each role asked, without touching the world.
+        fn answering_revokes_with(mut self, status: RoleStatus) -> Self {
+            self.revoke_status = Some(status);
+            self
         }
         fn with_hook(mut self, hook: impl Fn(&World) + Send + Sync + 'static) -> Self {
             self.after_grant = Some(Box::new(hook));
@@ -2685,7 +2695,14 @@ mod member_race_tests {
                 for _ in 0..self.revoke_yields {
                     tokio::task::yield_now().await;
                 }
-                self.world.revoke(change).await
+                match self.revoke_status {
+                    Some(status) => {
+                        self.world
+                            .with(|w| w.revoke_calls.push((change.user, change.roles.clone())));
+                        change.roles.iter().map(|role| (*role, status)).collect()
+                    }
+                    None => self.world.revoke(change).await,
+                }
             })
         }
     }
@@ -3188,5 +3205,71 @@ mod member_race_tests {
         assert!(!report.rewards.settled);
         assert_eq!(env.world.held(U1), vec![R1, R2, R3]);
         assert!(env.world.with(|w| w.revoke_calls.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_denied_repair_revoke_alerts_and_is_counted() {
+        let (env, p) = file_env("repair-denied", Mode::Live);
+        member_at_level_two(&env).await;
+        let roles = HookedRoles::new(&env.world, 0, 0)
+            .with_hook(rival_removal(p))
+            .answering_revokes_with(RoleStatus::Denied("at_or_above_bot"));
+        let report = award_report(runtime_with(&env, &roles).on_message(&event(U1)).await);
+        assert_eq!(report.rewards.denied, 1);
+        assert_eq!(report.rewards.revoked, 0);
+        assert_eq!(report.rewards.failed, 0);
+        assert_eq!(env.alerts.all(), vec![ALERT_ROLE_DENIED]);
+    }
+
+    #[tokio::test]
+    async fn a_deferred_repair_revoke_is_reported_not_alerted() {
+        let (env, p) = file_env("repair-deferred", Mode::Live);
+        member_at_level_two(&env).await;
+        let roles = HookedRoles::new(&env.world, 0, 0)
+            .with_hook(rival_removal(p))
+            .answering_revokes_with(RoleStatus::Deferred);
+        let report = award_report(runtime_with(&env, &roles).on_message(&event(U1)).await);
+        assert!(report.rewards.deferred);
+        assert_eq!(report.rewards.revoked, 0);
+        assert!(env.alerts.all().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_held_roles_lookup_in_the_repair_alerts_and_revokes_nothing() {
+        let (env, p) = file_env("repair-lookup", Mode::Live);
+        member_at_level_two(&env).await;
+        let rival = rival_removal(p);
+        let roles = HookedRoles::new(&env.world, 0, 0).with_hook(move |world| {
+            rival(world);
+            world.with(|w| w.fail_roles_lookup = true);
+        });
+        let report = award_report(runtime_with(&env, &roles).on_message(&event(U1)).await);
+        assert_eq!(env.alerts.all(), vec![ALERT_LOOKUP_FAILED]);
+        assert!(report.rewards.failed >= 1);
+        assert!(env.world.with(|w| w.revoke_calls.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn the_repair_never_revokes_a_role_the_reward_table_cannot_name() {
+        let (mut env, p) = file_env("repair-table", Mode::Live);
+        // A hand-built table (the parser refuses both): a level-0 reward and a zero role id.
+        env.settings.rewards.push((0, R4));
+        env.settings.rewards.push((1, 0));
+        member_at_level_two(&env).await;
+        let rival = rival_removal(p);
+        let roles = HookedRoles::new(&env.world, 0, 0).with_hook(move |world| {
+            rival(world);
+            world.with(|w| {
+                let held = w.roles.entry(U1).or_default();
+                held.insert(R4);
+                held.insert(0);
+            });
+        });
+        award_report(runtime_with(&env, &roles).on_message(&event(U1)).await);
+        assert_eq!(env.world.held(U1), vec![0, R4, STRAY_ROLE]);
+        assert_eq!(
+            env.world.with(|w| w.revoke_calls.clone()),
+            vec![(U1, vec![R3])]
+        );
     }
 }
