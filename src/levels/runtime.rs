@@ -44,6 +44,34 @@ pub const MAX_CAS_ATTEMPTS: u32 = 5;
 /// The most leaderboard rows one ranking scan reads.
 pub const MAX_RANKING_SCAN: usize = 1_000;
 
+/// Per-member lock registry (inert placeholder until the fix lands).
+#[derive(Debug, Default)]
+pub struct MemberLocks;
+
+/// Guard returned by [`MemberLocks::lock`] (inert placeholder).
+#[derive(Debug)]
+pub struct MemberGuard {
+    _private: (),
+}
+
+impl MemberLocks {
+    /// A new, empty registry.
+    pub fn new() -> Self {
+        MemberLocks
+    }
+
+    /// Placeholder: returns at once and excludes nobody.
+    pub async fn lock(&self, _guild: u64, _user: u64) -> MemberGuard {
+        MemberGuard { _private: () }
+    }
+
+    /// Placeholder: number of tracked members.
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        usize::MAX
+    }
+}
+
 /// Alert code: a reward role could not be granted.
 pub const ALERT_ROLE_GRANT_FAILED: &str = "levels_role_grant_failed";
 /// Alert code: a reward role could not be revoked.
@@ -401,6 +429,8 @@ pub struct Runtime<'a> {
     pub poster: &'a dyn LevelUpPoster,
     /// The staff alert sink.
     pub alerts: &'a dyn StaffAlerter,
+    /// The per-member locks.
+    pub member_locks: &'a MemberLocks,
 }
 
 /// What one role call (grant or revoke) did, counted.
@@ -1013,6 +1043,7 @@ pub(crate) mod fakes {
         pub rng: TestRng,
         pub settings: LevelsSettings,
         pub scope: Scope,
+        pub member_locks: MemberLocks,
     }
 
     /// Settings where every award is exactly one level: 10 XP per message, 10 XP per level.
@@ -1062,6 +1093,7 @@ pub(crate) mod fakes {
                 rng: TestRng::default(),
                 settings: settings(mode),
                 scope: Scope::new(vec![], vec![], vec![]),
+                member_locks: MemberLocks::new(),
             };
             env.clock.0.store(1_000_000, Ordering::SeqCst);
             env
@@ -1080,6 +1112,7 @@ pub(crate) mod fakes {
                 rng: &self.rng,
                 poster: &self.poster,
                 alerts: &self.alerts,
+                member_locks: &self.member_locks,
             }
         }
         pub fn advance(&self, secs: i64) {
@@ -2401,5 +2434,613 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+/// LV-D1, LV-D2 and LV-D5 at the runtime: erasure wins over an in-flight award, level operations
+/// of one member are serialized, and a settle that loses is looked at again.
+///
+/// The `d1`, `d2` and `d5` tests port the audit repro tests (CLASS-L, section 2). Synthetic ids
+/// only.
+#[cfg(test)]
+mod member_race_tests {
+    use super::fakes::*;
+    use super::*;
+    use crate::levels::repository::{AwardWrite, Expected, RemoveWrite, SettleWrite};
+    use crate::levels::retention;
+    use crate::storage;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const U1: u64 = 2_000_001;
+    const U2: u64 = 2_000_002;
+    /// A role the levels feature does not manage.
+    const STRAY_ROLE: u64 = 9_000_001;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("lv-rt-tests")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("core.sqlite")
+    }
+
+    fn file_env(name: &str, mode: Mode) -> (Env, String) {
+        let path = scratch(name);
+        let p = path.to_str().unwrap().to_string();
+        (Env::with_repo(Repository::open(&p, &[]).unwrap(), mode), p)
+    }
+
+    fn award_report(o: Result<Observation, RuntimeError>) -> AwardReport {
+        match o {
+            Ok(Observation::Awarded(report)) => report,
+            other => panic!("expected an award, got {other:?}"),
+        }
+    }
+
+    /// The reward roles a member at `level` holds in `settings()` (stacking, L1..L3).
+    fn roles_at(level: u32) -> Vec<u64> {
+        (1..=level.min(3)).map(|l| R1 + u64::from(l) - 1).collect()
+    }
+
+    type AfterGrant = Box<dyn Fn(&World) + Send + Sync>;
+
+    /// A role service in front of the world fake. A grant or revoke yields to other tasks first
+    /// (the real call is an HTTP request), and an optional hook runs once right after the first
+    /// grant landed: "another writer acts while this call is in flight".
+    struct HookedRoles<'a> {
+        world: &'a World,
+        grant_yields: usize,
+        revoke_yields: usize,
+        after_grant: Option<AfterGrant>,
+        fired: AtomicBool,
+    }
+
+    impl<'a> HookedRoles<'a> {
+        fn new(world: &'a World, grant_yields: usize, revoke_yields: usize) -> Self {
+            HookedRoles {
+                world,
+                grant_yields,
+                revoke_yields,
+                after_grant: None,
+                fired: AtomicBool::new(false),
+            }
+        }
+        fn with_hook(mut self, hook: impl Fn(&World) + Send + Sync + 'static) -> Self {
+            self.after_grant = Some(Box::new(hook));
+            self
+        }
+    }
+
+    impl RoleService for HookedRoles<'_> {
+        fn is_protected(&self, role_id: u64) -> bool {
+            self.world.is_protected(role_id)
+        }
+        fn grant(&self, change: RoleChange) -> BoxFuture<'_, Vec<(u64, RoleStatus)>> {
+            Box::pin(async move {
+                for _ in 0..self.grant_yields {
+                    tokio::task::yield_now().await;
+                }
+                let out = self.world.grant(change).await;
+                if let Some(hook) = &self.after_grant {
+                    if !self.fired.swap(true, Ordering::SeqCst) {
+                        hook(self.world);
+                    }
+                }
+                out
+            })
+        }
+        fn revoke(&self, change: RoleChange) -> BoxFuture<'_, Vec<(u64, RoleStatus)>> {
+            Box::pin(async move {
+                for _ in 0..self.revoke_yields {
+                    tokio::task::yield_now().await;
+                }
+                self.world.revoke(change).await
+            })
+        }
+    }
+
+    fn runtime_with<'a>(env: &'a Env, roles: &'a dyn RoleService) -> Runtime<'a> {
+        Runtime {
+            settings: &env.settings,
+            scope: &env.scope,
+            repo: &env.repo,
+            members: &env.world,
+            roles,
+            clock: &env.clock,
+            rng: &env.rng,
+            poster: &env.poster,
+            alerts: &env.alerts,
+            member_locks: &env.member_locks,
+        }
+    }
+
+    fn removal(amount: u64) -> RemoveRequest {
+        RemoveRequest {
+            guild: HOME,
+            user: U1,
+            amount,
+        }
+    }
+
+    /// U1 at 20 XP, settled level 2, holding R1 and R2; the clock is a cooldown past the last award.
+    async fn member_at_level_two(env: &Env) {
+        env.msg(U1).await.unwrap();
+        env.advance(60);
+        env.msg(U1).await.unwrap();
+        let row = env.row(U1).unwrap();
+        assert_eq!((row.xp, row.level), (20, 2));
+        assert_eq!(env.world.held(U1), vec![R1, R2]);
+        env.advance(60);
+    }
+
+    // ---- D1: per-member serialization --------------------------------------------------
+
+    #[tokio::test]
+    async fn d1_award_reconcile_racing_a_staff_removal_leaves_no_stale_reward_role() {
+        let env = Env::new(Mode::Live);
+        member_at_level_two(&env).await;
+        // A's grant of the new reward role is in flight (it yields) while B, a staff removal,
+        // could run to completion.
+        let roles = HookedRoles::new(&env.world, 3, 0);
+        let rt = runtime_with(&env, &roles);
+        let (ev, rm) = (event(U1), removal(25));
+        let (a, b) = tokio::join!(rt.on_message(&ev), rt.remove_xp(&rm));
+        assert!(matches!(a, Ok(Observation::Awarded(_))), "{a:?}");
+        assert!(b.is_ok(), "{b:?}");
+        let row = env.row(U1).unwrap();
+        assert_eq!(row.xp, 5);
+        assert_eq!(
+            row.level,
+            env.rt().level_of(row.xp),
+            "nothing may be owed after both calls"
+        );
+        assert_eq!(
+            env.world.held(U1),
+            Vec::<u64>::new(),
+            "a member at level 0 holds no reward role"
+        );
+        // One more ordinary award later: exactly the level-1 role.
+        env.advance(60);
+        env.msg(U1).await.unwrap();
+        assert_eq!(env.world.held(U1), vec![R1]);
+    }
+
+    #[tokio::test]
+    async fn d1_mirror_order_removal_first_then_award() {
+        let env = Env::new(Mode::Live);
+        member_at_level_two(&env).await;
+        // B's revoke is in flight (it yields) while A could run.
+        let roles = HookedRoles::new(&env.world, 0, 3);
+        let rt = runtime_with(&env, &roles);
+        let (ev, rm) = (event(U1), removal(15));
+        let (b, a) = tokio::join!(rt.remove_xp(&rm), rt.on_message(&ev));
+        assert!(b.is_ok(), "{b:?}");
+        assert!(matches!(a, Ok(Observation::Awarded(_))), "{a:?}");
+        let row = env.row(U1).unwrap();
+        assert_eq!((row.xp, row.level), (15, 1));
+        assert_eq!(env.world.held(U1), vec![R1]);
+    }
+
+    #[tokio::test]
+    async fn d1_two_awards_racing_a_removal_end_settled_and_holding_the_planned_roles() {
+        let mut env = Env::new(Mode::Live);
+        env.settings.award.cooldown_secs = 0;
+        member_at_level_two(&env).await;
+        let roles = HookedRoles::new(&env.world, 2, 2);
+        let rt = runtime_with(&env, &roles);
+        let (ev, rm) = (event(U1), removal(25));
+        let (a1, a2, b) = tokio::join!(rt.on_message(&ev), rt.on_message(&ev), rt.remove_xp(&rm));
+        for (name, r) in [
+            ("a1", a1.map(|_| ())),
+            ("a2", a2.map(|_| ())),
+            ("b", b.map(|_| ())),
+        ] {
+            assert_eq!(r, Ok(()), "{name}");
+        }
+        let row = env.row(U1).unwrap();
+        let reached = env.rt().level_of(row.xp);
+        assert_eq!(row.level, reached, "settled must equal reached");
+        assert_eq!(env.world.held(U1), roles_at(reached));
+    }
+
+    // ---- the lock itself ---------------------------------------------------------------
+
+    #[tokio::test]
+    async fn the_member_lock_excludes_the_same_member_only() {
+        let locks = MemberLocks::new();
+        let held = locks.lock(HOME, U1).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), locks.lock(HOME, U1))
+                .await
+                .is_err(),
+            "the same member must wait"
+        );
+        let _other_user = tokio::time::timeout(Duration::from_secs(5), locks.lock(HOME, U2))
+            .await
+            .expect("another member is not blocked");
+        let _other_guild =
+            tokio::time::timeout(Duration::from_secs(5), locks.lock(OTHER_GUILD, U1))
+                .await
+                .expect("the same user id in another guild is not blocked");
+        drop(held);
+        let _again = tokio::time::timeout(Duration::from_secs(5), locks.lock(HOME, U1))
+            .await
+            .expect("released when the guard drops");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_waiter_does_not_leave_the_member_locked() {
+        let locks = MemberLocks::new();
+        let held = locks.lock(HOME, U1).await;
+        // The timed-out wait is dropped (cancelled) mid-wait.
+        let _ = tokio::time::timeout(Duration::from_millis(20), locks.lock(HOME, U1)).await;
+        drop(held);
+        let _again = tokio::time::timeout(Duration::from_secs(5), locks.lock(HOME, U1))
+            .await
+            .expect("a cancelled waiter must not wedge the member");
+    }
+
+    #[tokio::test]
+    async fn the_lock_registry_does_not_grow_without_bound() {
+        let locks = MemberLocks::new();
+        for user in 1..=5_000u64 {
+            let _guard = locks.lock(HOME, user).await;
+        }
+        assert!(
+            locks.tracked() <= 1_100,
+            "idle members must be forgotten, tracked {}",
+            locks.tracked()
+        );
+        // A held lock is never forgotten.
+        let held = locks.lock(HOME, 9_999_999).await;
+        for user in 1..=5_000u64 {
+            let _guard = locks.lock(HOME, user).await;
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), locks.lock(HOME, 9_999_999))
+                .await
+                .is_err(),
+            "pruning must keep a held member's lock"
+        );
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn on_message_waits_for_the_member_lock_before_the_bot_lookup() {
+        let env = Env::new(Mode::Live);
+        let guard = env.member_locks.lock(HOME, U1).await;
+        let waiting = tokio::time::timeout(Duration::from_millis(50), env.msg(U1)).await;
+        assert!(waiting.is_err(), "the message must wait for the member");
+        assert_eq!(
+            env.world.with(|w| w.lookups),
+            0,
+            "no bot lookup before the lock is held"
+        );
+        assert_eq!(env.row(U1), None);
+        // Another member is not held up.
+        award_report(env.msg(U2).await);
+        drop(guard);
+        award_report(env.msg(U1).await);
+        assert_eq!(env.row(U1).unwrap().xp, 10);
+    }
+
+    #[tokio::test]
+    async fn remove_xp_waits_for_the_member_lock_before_it_reads() {
+        let env = Env::new(Mode::Live);
+        award_report(env.msg(U1).await);
+        let guard = env.member_locks.lock(HOME, U1).await;
+        let waiting =
+            tokio::time::timeout(Duration::from_millis(50), env.rt().remove_xp(&removal(5))).await;
+        assert!(waiting.is_err(), "the removal must wait for the member");
+        assert_eq!(env.row(U1).unwrap().xp, 10, "nothing was written");
+        drop(guard);
+        assert!(env.rt().remove_xp(&removal(5)).await.is_ok());
+        assert_eq!(env.row(U1).unwrap().xp, 5);
+    }
+
+    // ---- D2: erasure wins over an award in flight --------------------------------------
+
+    /// The hook runs between the runtime's read of the row and its compare-and-swap write.
+    async fn erase_during_award(name: &str, ban: bool) {
+        let (env, p) = file_env(name, Mode::Live);
+        env.msg(U1).await.unwrap();
+        env.advance(60);
+        let posts_before = env.posts().len();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired2 = fired.clone();
+        *env.rng.hook.lock().unwrap() = Some(Box::new(move || {
+            if fired2.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            if ban {
+                let mut conn = storage::open(&p, &[]).unwrap();
+                retention::migrate(&mut conn).unwrap();
+                retention::forget_all(&mut conn, HOME, U1).unwrap();
+            } else {
+                let mut other = Repository::open(&p, &[]).unwrap();
+                other.forget(HOME, U1).unwrap();
+            }
+        }));
+        let a = env.msg(U1).await;
+        assert!(fired.load(Ordering::SeqCst));
+        assert_eq!(env.row(U1), None, "{name}: the erased member stays erased");
+        assert_eq!(
+            a,
+            Err(RuntimeError::NoSuchMember),
+            "{name}: the award stops with a stable code"
+        );
+        assert!(
+            env.alerts.all().is_empty(),
+            "{name}: an erasure is not an alert"
+        );
+        assert_eq!(env.posts().len(), posts_before, "{name}: nothing is posted");
+    }
+
+    #[tokio::test]
+    async fn d2a_ban_forget_all_is_not_undone_by_an_award_in_flight() {
+        erase_during_award("d2a", true).await;
+    }
+
+    #[tokio::test]
+    async fn d2c_privacy_erasure_is_not_undone_by_an_award_in_flight() {
+        erase_during_award("d2c", false).await;
+    }
+
+    /// A ban that starts while a FIRST award is in flight: there is no row to delete yet, so
+    /// only holding the member's lock keeps the row from appearing afterwards.
+    #[tokio::test]
+    async fn d2b_first_award_in_flight_does_not_recreate_a_row_after_a_ban() {
+        let (env, p) = file_env("d2b", Mode::Live);
+        env.world.with(|w| w.yield_lookups = true);
+        let ban = async {
+            let _member = env.member_locks.lock(HOME, U1).await;
+            let mut conn = storage::open(&p, &[]).unwrap();
+            retention::migrate(&mut conn).unwrap();
+            retention::forget_all(&mut conn, HOME, U1).unwrap();
+            // The member is gone, so the real bot lookup fails closed from now on.
+            env.world.with(|w| w.fail_lookup = true);
+        };
+        let (a, ()) = tokio::join!(env.msg(U1), ban);
+        assert!(a.is_ok() || a == Err(RuntimeError::LookupFailed), "{a:?}");
+        assert_eq!(
+            env.row(U1),
+            None,
+            "the banned member's row must stay erased"
+        );
+    }
+
+    /// The mirror order: the ban holds the lock first, so a message that starts afterwards
+    /// depends on the bot lookup failing closed for a non-member.
+    #[tokio::test]
+    async fn d2b_a_message_after_the_ban_awards_nothing() {
+        let (env, p) = file_env("d2b-mirror", Mode::Live);
+        let ban = async {
+            let _member = env.member_locks.lock(HOME, U1).await;
+            tokio::task::yield_now().await;
+            let mut conn = storage::open(&p, &[]).unwrap();
+            retention::migrate(&mut conn).unwrap();
+            retention::forget_all(&mut conn, HOME, U1).unwrap();
+            env.world.with(|w| w.fail_lookup = true);
+        };
+        let ((), a) = tokio::join!(ban, env.msg(U1));
+        assert_eq!(a, Err(RuntimeError::LookupFailed));
+        assert_eq!(env.row(U1), None);
+    }
+
+    /// A lost compare-and-swap that still finds the row keeps retrying and lands on top.
+    #[tokio::test]
+    async fn a_lost_cas_that_still_finds_the_row_keeps_retrying() {
+        let (mut env, p) = file_env("d2-retry", Mode::Live);
+        env.settings.award.cooldown_secs = 0;
+        env.msg(U1).await.unwrap(); // xp 10 at t = 1_000_000
+        env.advance(1);
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired2 = fired.clone();
+        *env.rng.hook.lock().unwrap() = Some(Box::new(move || {
+            if fired2.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let mut rival = Repository::open(&p, &[]).unwrap();
+            let w = AwardWrite {
+                guild: HOME,
+                user: U1,
+                expected: Some(Expected {
+                    xp: 10,
+                    last_award_at: Some(1_000_000),
+                }),
+                new_xp: 50,
+                new_last_award_at: 1_000_001,
+            };
+            assert!(rival.upsert_award(&w).unwrap());
+        }));
+        award_report(env.msg(U1).await);
+        assert!(fired.load(Ordering::SeqCst));
+        assert_eq!(env.row(U1).unwrap().xp, 60, "the rival's 50 and our 10");
+    }
+
+    /// An erasure and a re-created row between the reads is not an erasure to the runtime: the
+    /// retry sees a row and keeps going.
+    #[tokio::test]
+    async fn a_row_that_is_back_at_the_re_read_is_retried_not_refused() {
+        let (mut env, p) = file_env("d2-back", Mode::Live);
+        env.settings.award.cooldown_secs = 0;
+        env.msg(U1).await.unwrap();
+        env.advance(1);
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired2 = fired.clone();
+        *env.rng.hook.lock().unwrap() = Some(Box::new(move || {
+            if fired2.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let mut rival = Repository::open(&p, &[]).unwrap();
+            rival.forget(HOME, U1).unwrap();
+            let w = AwardWrite {
+                guild: HOME,
+                user: U1,
+                expected: None,
+                new_xp: 30,
+                new_last_award_at: 1_000_001,
+            };
+            assert!(rival.upsert_award(&w).unwrap());
+        }));
+        award_report(env.msg(U1).await);
+        assert_eq!(env.row(U1).unwrap().xp, 40);
+    }
+
+    // ---- D5: a damaged row is an alert, not a silent write ---------------------------
+
+    fn damage(path: &str, sql: &'static str) {
+        let repo = Repository::open(path, &[]).unwrap();
+        repo.connection().execute_batch(sql).unwrap();
+    }
+
+    #[tokio::test]
+    async fn d5_an_award_that_meets_a_row_damaged_after_the_read_is_a_stable_code_and_an_alert() {
+        let (env, p) = file_env("d5-award", Mode::Live);
+        env.msg(U1).await.unwrap();
+        env.advance(60);
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired2 = fired.clone();
+        let p2 = p.clone();
+        *env.rng.hook.lock().unwrap() = Some(Box::new(move || {
+            if !fired2.swap(true, Ordering::SeqCst) {
+                damage(&p2, "UPDATE xp_members SET level = 'x'");
+            }
+        }));
+        assert_eq!(env.msg(U1).await, Err(RuntimeError::CorruptState));
+        assert_eq!(env.alerts.all(), vec![ALERT_STORE_FAILED]);
+        let xp: i64 = env
+            .repo
+            .lock()
+            .unwrap()
+            .connection()
+            .query_row("SELECT xp FROM xp_members", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(xp, 10, "the damaged row was not written");
+    }
+
+    #[tokio::test]
+    async fn d5_a_settle_that_loses_to_a_damaged_row_alerts_and_revokes_nothing() {
+        let (env, p) = file_env("d5-settle", Mode::Live);
+        env.msg(U1).await.unwrap();
+        env.advance(60);
+        let roles = HookedRoles::new(&env.world, 0, 0)
+            .with_hook(move |_| damage(&p, "UPDATE xp_members SET xp = 'x'"));
+        let report = award_report(runtime_with(&env, &roles).on_message(&event(U1)).await);
+        assert!(!report.rewards.settled, "the level was not settled");
+        assert_eq!(env.alerts.all(), vec![ALERT_STORE_FAILED]);
+        assert!(
+            env.world.with(|w| w.revoke_calls.is_empty()),
+            "a damaged row never revokes a role"
+        );
+    }
+
+    // ---- D1 repair: a settle that still loses re-reads and revokes only stale rewards --
+
+    /// The rival writes as ANOTHER process would (no shared lock): after A's grant landed it
+    /// removes XP down to level 0, settles level 0 and revokes the old reward roles.
+    fn rival_removal(p: String) -> impl Fn(&World) + Send + Sync + 'static {
+        move |world| {
+            let mut rival = Repository::open(&p, &[]).unwrap();
+            assert!(rival
+                .remove_xp(&RemoveWrite {
+                    guild: HOME,
+                    user: U1,
+                    expected_xp: 30,
+                    new_xp: 5,
+                })
+                .unwrap());
+            assert!(rival
+                .settle_level(&SettleWrite {
+                    guild: HOME,
+                    user: U1,
+                    expected_level: 2,
+                    new_level: 0,
+                })
+                .unwrap());
+            world.with(|w| {
+                let held = w.roles.entry(U1).or_default();
+                held.remove(&R1);
+                held.remove(&R2);
+                held.insert(STRAY_ROLE);
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_settle_re_reads_and_revokes_only_the_stale_reward_role() {
+        let (env, p) = file_env("repair", Mode::Live);
+        member_at_level_two(&env).await;
+        let roles = HookedRoles::new(&env.world, 0, 0).with_hook(rival_removal(p));
+        let report = award_report(runtime_with(&env, &roles).on_message(&event(U1)).await);
+        assert_eq!(report.rewards.revoked, 1);
+        assert_eq!(
+            env.world.held(U1),
+            vec![STRAY_ROLE],
+            "R3 is revoked, the role the feature does not manage stays"
+        );
+        assert_eq!(
+            env.world.with(|w| w.revoke_calls.clone()),
+            vec![(U1, vec![R3])]
+        );
+        assert!(env.alerts.all().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_protected_reward_role_is_left_in_place_by_the_repair() {
+        let (env, p) = file_env("repair-protected", Mode::Live);
+        member_at_level_two(&env).await;
+        let rival = rival_removal(p);
+        let roles = HookedRoles::new(&env.world, 0, 0).with_hook(move |world| {
+            rival(world);
+            world.with(|w| {
+                w.protected.insert(R3);
+            });
+        });
+        award_report(runtime_with(&env, &roles).on_message(&event(U1)).await);
+        assert_eq!(env.world.held(U1), vec![R3, STRAY_ROLE]);
+        assert!(env.world.with(|w| w.revoke_calls.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_repair_revoke_alerts_with_its_own_code() {
+        let (env, p) = file_env("repair-fails", Mode::Live);
+        member_at_level_two(&env).await;
+        let rival = rival_removal(p);
+        let roles = HookedRoles::new(&env.world, 0, 0).with_hook(move |world| {
+            rival(world);
+            world.with(|w| w.fail_roles = true);
+        });
+        let report = award_report(runtime_with(&env, &roles).on_message(&event(U1)).await);
+        assert!(report.rewards.failed >= 1);
+        assert!(env.alerts.all().contains(&ALERT_ROLE_REVOKE_FAILED));
+        assert_eq!(env.world.held(U1), vec![R3, STRAY_ROLE]);
+    }
+
+    #[tokio::test]
+    async fn a_lost_settle_with_nothing_stale_revokes_nothing() {
+        let (env, p) = file_env("repair-benign", Mode::Live);
+        member_at_level_two(&env).await;
+        // The rival settles the very same level: A loses, but every role is as planned.
+        let roles = HookedRoles::new(&env.world, 0, 0).with_hook(move |_| {
+            let mut rival = Repository::open(&p, &[]).unwrap();
+            assert!(rival
+                .settle_level(&SettleWrite {
+                    guild: HOME,
+                    user: U1,
+                    expected_level: 2,
+                    new_level: 3,
+                })
+                .unwrap());
+        });
+        let report = award_report(runtime_with(&env, &roles).on_message(&event(U1)).await);
+        assert!(!report.rewards.settled);
+        assert_eq!(env.world.held(U1), vec![R1, R2, R3]);
+        assert!(env.world.with(|w| w.revoke_calls.is_empty()));
     }
 }
