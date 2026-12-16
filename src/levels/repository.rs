@@ -16,6 +16,12 @@
 //!
 //! Every query names its guild. A row that cannot be read back exactly is a stable
 //! [`RepoError::CorruptRow`], never a default and never a panic.
+//!
+//! The three compare-and-swap writes ([`Repository::upsert_award`] on an existing row,
+//! [`Repository::remove_xp`] and [`Repository::settle_level`]) also require the WHOLE row to be
+//! valid, not just the column they compare: a row that [`Repository::get`] would refuse (damage
+//! done outside this module after the writer read it) is left exactly as found and the write
+//! reports `Ok(false)`.
 
 use super::policy::MAX_LEVEL;
 use crate::storage::{self, Migration, StorageError};
@@ -38,6 +44,20 @@ const MIGRATIONS: &[Migration] = &[Migration {
           PRIMARY KEY (guild, user));\
           CREATE INDEX xp_members_rank ON xp_members (guild, xp DESC);",
 }];
+
+/// The whole-row validity predicate appended to every XP compare-and-swap `UPDATE`: every
+/// column holds exactly what [`Repository::get`] accepts. `$max` is the placeholder that the
+/// statement binds to [`MAX_LEVEL`].
+macro_rules! whole_row_is_valid {
+    ($max:literal) => {
+        concat!(
+            "typeof(xp) = 'integer' AND xp >= 0 \
+             AND typeof(level) = 'integer' AND level BETWEEN 0 AND ",
+            $max,
+            " AND (last_award_at IS NULL OR typeof(last_award_at) = 'integer')"
+        )
+    };
+}
 
 /// Stable error codes. Never carries SQL text, a path or an id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,7 +317,8 @@ impl Repository {
     ///
     /// A first award (`expected: None`) inserts the row with settled level 0 and loses if a
     /// row exists. An update needs the same XP AND the same last-award time the writer read.
-    /// The settled level is never touched by an award.
+    /// The settled level is never touched by an award. An update also needs the whole row to be
+    /// valid (see the module doc); a damaged row loses like any other lost compare.
     pub fn upsert_award(&mut self, write: &AwardWrite) -> Result<bool, RepoError> {
         check_ids(write.guild, write.user)?;
         let guild = write.guild.to_string();
@@ -314,15 +335,19 @@ impl Repository {
                 ],
             )?,
             Some(expected) => self.conn.execute(
-                "UPDATE xp_members SET xp = ?3, last_award_at = ?4 \
-                 WHERE guild = ?1 AND user = ?2 AND xp = ?5 AND last_award_at IS ?6",
+                concat!(
+                    "UPDATE xp_members SET xp = ?3, last_award_at = ?4 \
+                     WHERE guild = ?1 AND user = ?2 AND xp = ?5 AND last_award_at IS ?6 AND ",
+                    whole_row_is_valid!("?7")
+                ),
                 params![
                     guild,
                     user,
                     stored_xp(write.new_xp),
                     write.new_last_award_at,
                     stored_xp(expected.xp),
-                    expected.last_award_at
+                    expected.last_award_at,
+                    MAX_LEVEL
                 ],
             )?,
         };
@@ -330,37 +355,48 @@ impl Repository {
     }
 
     /// Lowers a member's XP as a compare-and-swap. A new total above the expected one is
-    /// refused as `InvalidInput`. `Ok(false)` means the row changed under the writer.
+    /// refused as `InvalidInput`. `Ok(false)` means the row changed under the writer, or is not
+    /// a valid row any more (see the module doc).
     pub fn remove_xp(&mut self, write: &RemoveWrite) -> Result<bool, RepoError> {
         check_ids(write.guild, write.user)?;
         if write.new_xp > write.expected_xp {
             return Err(RepoError::InvalidInput);
         }
         let changed = self.conn.execute(
-            "UPDATE xp_members SET xp = ?3 WHERE guild = ?1 AND user = ?2 AND xp = ?4",
+            concat!(
+                "UPDATE xp_members SET xp = ?3 WHERE guild = ?1 AND user = ?2 AND xp = ?4 AND ",
+                whole_row_is_valid!("?5")
+            ),
             params![
                 write.guild.to_string(),
                 write.user.to_string(),
                 stored_xp(write.new_xp),
-                stored_xp(write.expected_xp)
+                stored_xp(write.expected_xp),
+                MAX_LEVEL
             ],
         )?;
         Ok(changed == 1)
     }
 
-    /// Records that the reward roles of `new_level` are settled, as a compare-and-swap.
+    /// Records that the reward roles of `new_level` are settled, as a compare-and-swap. `Ok(false)`
+    /// also covers a row that is not valid any more (see the module doc).
     pub fn settle_level(&mut self, write: &SettleWrite) -> Result<bool, RepoError> {
         check_ids(write.guild, write.user)?;
         if write.new_level > MAX_LEVEL || write.expected_level > MAX_LEVEL {
             return Err(RepoError::InvalidInput);
         }
         let changed = self.conn.execute(
-            "UPDATE xp_members SET level = ?3 WHERE guild = ?1 AND user = ?2 AND level = ?4",
+            concat!(
+                "UPDATE xp_members SET level = ?3 WHERE guild = ?1 AND user = ?2 AND level = ?4 \
+                 AND ",
+                whole_row_is_valid!("?5")
+            ),
             params![
                 write.guild.to_string(),
                 write.user.to_string(),
                 write.new_level,
-                write.expected_level
+                write.expected_level,
+                MAX_LEVEL
             ],
         )?;
         Ok(changed == 1)

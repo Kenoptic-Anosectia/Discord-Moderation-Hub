@@ -21,6 +21,14 @@
 //!
 //! Errors, alerts and `Debug` output carry stable codes and counts only: no id, no name and no
 //! message text. The message event has no content field at all.
+//!
+//! ## One member at a time
+//!
+//! [`Runtime::on_message`] and [`Runtime::remove_xp`] each hold the member's [`MemberLocks`]
+//! lock for the whole call, reconcile included, so two level operations on one member never
+//! interleave their Discord role writes (LV-D1). The same lock is what lets an erasure win over
+//! an award in flight (LV-D2). The store `Mutex` is a different, short lock and is never held
+//! across an await.
 
 use super::config::LevelsSettings;
 use super::policy::{self, RewardRequest, XpState};
@@ -32,9 +40,11 @@ use crate::privacy_scope::{self, ChannelFacts, LogDecision, Scope};
 use crate::roles::eligibility::DenyReason;
 use crate::roles::grant::RoleOutcome;
 use crate::settings::Mode;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 /// A boxed future, so the traits below need no serenity dependency.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -44,31 +54,68 @@ pub const MAX_CAS_ATTEMPTS: u32 = 5;
 /// The most leaderboard rows one ranking scan reads.
 pub const MAX_RANKING_SCAN: usize = 1_000;
 
-/// Per-member lock registry (inert placeholder until the fix lands).
-#[derive(Debug, Default)]
-pub struct MemberLocks;
+/// Above this many tracked members, [`MemberLocks::lock`] first forgets the idle ones.
+const LOCK_PRUNE_ABOVE: usize = 1_024;
 
-/// Guard returned by [`MemberLocks::lock`] (inert placeholder).
+/// One async lock per `(guild, user)`: the unit of serialization for everything that changes a
+/// member's XP, settled level or reward roles.
+///
+/// [`Runtime::on_message`] and [`Runtime::remove_xp`] take it for their whole run. The wiring
+/// that handles a ban ([`super::retention::forget_all`]) and a privacy erasure
+/// ([`Repository::forget`]) must take the SAME lock, from the SAME `MemberLocks` value the
+/// runtime uses, and hold it across the delete. Then an erasure either runs before a message
+/// starts (and the message's member lookup fails closed for a non-member) or after the
+/// award finished (and deletes what it wrote); it can never land in the middle of one.
+///
+/// What it does NOT cover: it is process-local, so a second process writing the same database
+/// is not excluded (the compare-and-swap writes and the retry in `on_message` are the defence
+/// there); and it is not a durable tombstone, so a message that starts after the lock is
+/// released still depends on `MemberSource::is_bot` failing for a member who is gone.
+///
+/// The lock is not reentrant. Do not call `on_message` or `remove_xp` while holding a guard for
+/// the same member: the call waits for the guard you hold and never returns.
+#[derive(Debug, Default)]
+pub struct MemberLocks {
+    slots: Mutex<HashMap<(u64, u64), Arc<AsyncMutex<()>>>>,
+}
+
+/// Held while a member's level operation (or an erasure) runs. Dropping it releases the member.
 #[derive(Debug)]
+#[must_use = "the member is only locked while the guard is alive"]
 pub struct MemberGuard {
-    _private: (),
+    _held: OwnedMutexGuard<()>,
 }
 
 impl MemberLocks {
-    /// A new, empty registry.
+    /// A new, empty registry. Use one per process, shared by the runtime and the erasure paths.
     pub fn new() -> Self {
-        MemberLocks
+        Self::default()
     }
 
-    /// Placeholder: returns at once and excludes nobody.
-    pub async fn lock(&self, _guild: u64, _user: u64) -> MemberGuard {
-        MemberGuard { _private: () }
+    /// Waits for, then holds, the lock of one member. Other members are never delayed by it.
+    ///
+    /// Waiters are served in arrival order. A waiter that is dropped (cancelled) leaves nothing
+    /// locked behind.
+    pub async fn lock(&self, guild: u64, user: u64) -> MemberGuard {
+        let slot = {
+            // The map is only ever replaced whole-entry, so a poisoned lock is still consistent.
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if slots.len() > LOCK_PRUNE_ABOVE {
+                // An entry only the map points at has no holder and no waiter.
+                slots.retain(|_, slot| Arc::strong_count(slot) > 1);
+            }
+            Arc::clone(slots.entry((guild, user)).or_default())
+        };
+        // The std lock above is released here; only the async lock is held across the await.
+        MemberGuard {
+            _held: slot.lock_owned().await,
+        }
     }
 
-    /// Placeholder: number of tracked members.
+    /// Number of members currently tracked.
     #[cfg(test)]
     fn tracked(&self) -> usize {
-        usize::MAX
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -409,7 +456,8 @@ pub struct Ranking {
     pub complete: bool,
 }
 
-/// The runtime's view of the world. Use one `Mutex<Repository>` per database.
+/// The runtime's view of the world. Use one `Mutex<Repository>` per database and one
+/// [`MemberLocks`] per process (the erasure paths must share it, see [`MemberLocks`]).
 pub struct Runtime<'a> {
     /// The parsed settings.
     pub settings: &'a LevelsSettings,
@@ -429,7 +477,7 @@ pub struct Runtime<'a> {
     pub poster: &'a dyn LevelUpPoster,
     /// The staff alert sink.
     pub alerts: &'a dyn StaffAlerter,
-    /// The per-member locks.
+    /// The per-member locks: held for a whole `on_message` or `remove_xp` call.
     pub member_locks: &'a MemberLocks,
 }
 
@@ -506,10 +554,17 @@ impl Runtime<'_> {
 
     /// Count one message: at most one award, then the reward plan and the level-up post.
     ///
-    /// Order: cheap gates first (mode, home guild, the privacy scope predicate), then the bot
-    /// lookup, then read the row, roll, run the policy and write the award as a
-    /// compare-and-swap. The side effects (roles, post) run only after the write landed, so a
+    /// Order: cheap gates first (mode, home guild, the privacy scope predicate; none of them
+    /// reads member state), then the member's lock, then the bot lookup, then read the row, roll,
+    /// run the policy and write the award as a compare-and-swap. The lock is held to the end of
+    /// the call, so an erasure that holds it too cannot land in the middle (see
+    /// [`MemberLocks`]). The side effects (roles, post) run only after the write landed, so a
     /// message that lost a race never posts or grants twice.
+    ///
+    /// A lost write is read again and decided again, with one exception: when an earlier read
+    /// of this call found the row and the re-read finds none, the member was erased in between
+    /// (a second process, or an erasure that did not take the lock). The call stops with
+    /// [`RuntimeError::NoSuchMember`] and does not insert a new row.
     pub async fn on_message(&self, event: &MessageEvent) -> Result<Observation, RuntimeError> {
         if self.settings.effective_mode() == Mode::Off {
             return Ok(Observation::Disabled);
@@ -531,6 +586,7 @@ impl Runtime<'_> {
         ) {
             return Ok(Observation::Ignored(IgnoreCode::ExcludedChannel));
         }
+        let _member = self.member_locks.lock(guild, user).await;
         match self.members.is_bot(guild, user).await {
             Ok(true) => return Ok(Observation::Ignored(IgnoreCode::Bot)),
             Ok(false) => {}
@@ -538,10 +594,17 @@ impl Runtime<'_> {
         }
 
         let now = self.clock.now();
+        let mut seen_row = false;
         for _ in 0..MAX_CAS_ATTEMPTS {
             let row = self
                 .with_repo(|repo| repo.get(guild, user))
                 .map_err(|e| self.store_failed(e))?;
+            if row.is_none() && seen_row {
+                // The row existed at an earlier read of this call and is gone now: it was
+                // erased. An insert here would undo the erasure.
+                return Err(RuntimeError::NoSuchMember);
+            }
+            seen_row |= row.is_some();
             let state = XpState {
                 xp: row.map_or(0, |r| r.xp),
                 last_award_at: row.and_then(|r| r.last_award_at),
@@ -708,7 +771,8 @@ impl Runtime<'_> {
             new_level: target,
         };
         match self.with_repo(|repo| repo.settle_level(&write)) {
-            Ok(landed) => report.settled = landed,
+            Ok(true) => report.settled = true,
+            Ok(false) => self.after_lost_settle(guild, user, &mut report).await,
             Err(e) => {
                 self.store_failed(e);
             }
@@ -716,14 +780,96 @@ impl Runtime<'_> {
         report
     }
 
+    /// The settle write lost: the row is not what this call planned from. Look at it ONCE.
+    ///
+    /// * The row cannot be read back (it became corrupt): alert with the store code. Nothing
+    ///   is revoked on the strength of a damaged row.
+    /// * The row is gone: nothing to do.
+    /// * Otherwise another writer got there first. The level it settled may not match the roles
+    ///   this call wrote, so revoke the configured reward roles the member holds that the plan
+    ///   for the level the XP reaches does not include. A protected role is skipped, and no role
+    ///   outside the reward table is ever touched. A failed revoke alerts with its own code.
+    ///
+    /// The stored level is left alone: whoever won the write owns it.
+    async fn after_lost_settle(&self, guild: u64, user: u64, report: &mut RewardReport) {
+        let row = match self.with_repo(|repo| repo.get(guild, user)) {
+            Ok(Some(row)) => row,
+            Ok(None) => return,
+            Err(e) => {
+                self.store_failed(e);
+                return;
+            }
+        };
+        let reached = self.level_of(row.xp);
+        let nobody_is_protected = |_: u64| false;
+        // From level 0 (reward levels start at 1) the plan's grants are exactly the roles held
+        // at `reached`.
+        let wanted = policy::reward_plan(&RewardRequest {
+            old_level: 0,
+            new_level: reached,
+            rewards: &self.settings.rewards,
+            stack: self.settings.stack,
+            is_protected: &nobody_is_protected,
+        })
+        .grant;
+        let mut stale: Vec<u64> = self
+            .settings
+            .rewards
+            .iter()
+            .filter(|(level, role)| *level > 0 && *role != 0)
+            .map(|(_, role)| *role)
+            .filter(|role| !wanted.contains(role) && !self.roles.is_protected(*role))
+            .collect();
+        stale.sort_unstable();
+        stale.dedup();
+        if stale.is_empty() {
+            return;
+        }
+        let held = match self.members.roles_held(guild, user).await {
+            Ok(held) => held,
+            Err(_) => {
+                self.alerts.alert(ALERT_LOOKUP_FAILED);
+                report.failed += stale.len();
+                return;
+            }
+        };
+        stale.retain(|role| held.contains(role));
+        if stale.is_empty() {
+            return;
+        }
+        let change = RoleChange {
+            guild,
+            user,
+            roles: stale.clone(),
+            held,
+        };
+        let answer = self.roles.revoke(change).await;
+        let t = tally(&stale, &answer);
+        report.revoked += t.done;
+        report.failed += t.failed;
+        report.denied += t.denied;
+        report.deferred |= t.deferred;
+        if t.failed > 0 {
+            self.alerts.alert(ALERT_ROLE_REVOKE_FAILED);
+        }
+        if t.denied > 0 {
+            self.alerts.alert(ALERT_ROLE_DENIED);
+        }
+    }
+
     /// Lower a member's XP and re-plan the rewards (a level drop revokes through the plan).
     /// Who may call it is the caller's decision; this checks the guild and the mode only.
+    ///
+    /// Holds the member's lock from the first line to the end of the reconcile (see
+    /// [`MemberLocks`]), so it never interleaves its role writes with an award of the same
+    /// member.
     pub async fn remove_xp(&self, request: &RemoveRequest) -> Result<RemovalReport, RuntimeError> {
+        let (guild, user) = (request.guild, request.user);
+        let _member = self.member_locks.lock(guild, user).await;
         let mode = self.gate(request.guild)?;
         if request.amount == 0 {
             return Err(RuntimeError::InvalidAmount);
         }
-        let (guild, user) = (request.guild, request.user);
         if user == 0 {
             return Err(RuntimeError::NoSuchMember);
         }
