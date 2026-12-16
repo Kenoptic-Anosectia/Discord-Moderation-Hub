@@ -1302,6 +1302,43 @@ mod tests {
     // ---- retry / backoff ----
 
     #[test]
+    fn fail_request_honors_retry_after() {
+        // The queue transition exercised by the flash rate-limit restart test.
+        let c = mem();
+        let now = 1_000;
+        let id = created(&c, "rerun", "rate_limit", now, now);
+        let claim = claim_due(&c, now, 1).unwrap();
+        let outcome = fail_after(
+            &c,
+            FailRequest {
+                id,
+                run_attempts: claim.claimed[0].attempts,
+                code: "delete_rate_limited",
+                now,
+                policy: &D,
+                min_delay_secs: 701,
+                track_uncertainty: true,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            (
+                FailOutcome::Retry {
+                    due_at: now + 701,
+                    attempts: 1,
+                },
+                false,
+            )
+        );
+        let row = get(&c, id).unwrap().unwrap();
+        assert_eq!(row.state, JobState::Pending);
+        assert_eq!(row.due_at, now + 701);
+        assert_eq!(row.last_error_code.as_deref(), Some("delete_rate_limited"));
+    }
+
+    #[test]
     fn fail_retries_with_doubling_backoff_then_fails_at_max_attempts() {
         let c = mem();
         let id = created(&c, "rerun", "r", 0, 0);
