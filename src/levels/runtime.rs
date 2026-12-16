@@ -2862,7 +2862,9 @@ mod member_race_tests {
         // A held lock is never forgotten.
         let held = locks.lock(HOME, 9_999_999).await;
         for user in 1..=5_000u64 {
-            let _guard = locks.lock(HOME, user).await;
+            let _guard = tokio::time::timeout(Duration::from_secs(5), locks.lock(HOME, user))
+                .await
+                .expect("another member must not wait for the held one");
         }
         assert!(
             tokio::time::timeout(Duration::from_millis(30), locks.lock(HOME, 9_999_999))
@@ -2886,7 +2888,10 @@ mod member_race_tests {
         );
         assert_eq!(env.row(U1), None);
         // Another member is not held up.
-        award_report(env.msg(U2).await);
+        let other = tokio::time::timeout(Duration::from_secs(5), env.msg(U2))
+            .await
+            .expect("another member must not wait for this one");
+        award_report(other);
         drop(guard);
         award_report(env.msg(U1).await);
         assert_eq!(env.row(U1).unwrap().xp, 10);
