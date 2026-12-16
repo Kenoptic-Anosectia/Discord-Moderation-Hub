@@ -2556,6 +2556,78 @@ mod tests {
     }
 
     #[test]
+    fn repo_busy_and_locked_map_to_storage_busy_and_controls_do_not() {
+        for rc in [
+            rusqlite::ffi::SQLITE_BUSY,
+            rusqlite::ffi::SQLITE_LOCKED,
+            rusqlite::ffi::SQLITE_BUSY | (1 << 8),
+            rusqlite::ffi::SQLITE_LOCKED | (1 << 8),
+        ] {
+            let repo_err = RepoError::from(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rc),
+                None,
+            ));
+            let rt_err = RuntimeError::from(repo_err);
+            assert_eq!(rt_err.code(), "storage_busy", "rc={rc}");
+            assert_eq!(format!("{rt_err}"), "storage_busy", "rc={rc}");
+        }
+
+        for rc in [
+            rusqlite::ffi::SQLITE_CORRUPT,
+            rusqlite::ffi::SQLITE_NOTADB,
+            rusqlite::ffi::SQLITE_IOERR,
+            rusqlite::ffi::SQLITE_FULL,
+        ] {
+            let repo_err = RepoError::from(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rc),
+                None,
+            ));
+            let rt_err = RuntimeError::from(repo_err);
+            assert_eq!(rt_err, RuntimeError::CorruptState, "rc={rc}");
+            assert_eq!(rt_err.code(), "corrupt_state", "rc={rc}");
+        }
+
+        let non_sqlite = RuntimeError::from(RepoError::from(rusqlite::Error::QueryReturnedNoRows));
+        assert_eq!(non_sqlite, RuntimeError::CorruptState);
+        assert_eq!(
+            RuntimeError::from(RepoError::CorruptRow),
+            RuntimeError::CorruptState
+        );
+        assert_eq!(
+            RuntimeError::from(RepoError::from(crate::storage::StorageError::Sqlite)),
+            RuntimeError::CorruptState
+        );
+
+        // Real locked mark on a disposable database converts to RuntimeError storage_busy.
+        let dir = std::env::temp_dir().join(format!("skynet-bump-a-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("core.sqlite");
+        let path_str = db_path.to_str().unwrap();
+        let mut repo = Repository::open(path_str, &[]).unwrap();
+        let state = BumpState {
+            guild: GUILD,
+            last_bump_at: Some(NOW),
+            last_bumper: Some(1),
+            next_due_at: Some(NOW + 7_200),
+            cycle: 1,
+            reminded: false,
+            wake_gen: 0,
+        };
+        repo.save(&state).unwrap();
+        let blocker = crate::storage::open(path_str, &[]).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let repo_err = repo.mark_reminded(GUILD, 1, NOW + 7_200).unwrap_err();
+        blocker.execute_batch("ROLLBACK").unwrap();
+        drop(blocker);
+        drop(repo);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let rt_err = RuntimeError::from(repo_err);
+        assert_eq!(rt_err.code(), "storage_busy");
+    }
+
+    #[test]
     fn the_ignore_codes_are_stable_and_carry_no_text() {
         for code in [
             IgnoreCode::Webhook,
