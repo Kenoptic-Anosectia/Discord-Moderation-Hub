@@ -26,6 +26,14 @@ pub const IN_CLOSE: &str = "'closing','archiving','verified','delete_requested',
 /// refused.
 pub const SCHEMA_VERSION: i64 = 2;
 
+/// The extended SQLite result code for a UNIQUE constraint violation.
+///
+/// It is the documented SQLite value and does not change between SQLite versions; it is
+/// named here rather than taken from the `libsqlite3-sys` re-export, whose constant names
+/// move between versions. Only this one constraint is a plain refusal in
+/// `recovery_attach`; every other engine error propagates.
+const SQLITE_CONSTRAINT_UNIQUE: i32 = 2067;
+
 /// One validated state transition request.
 #[derive(Clone, Copy)]
 pub struct Step<'a> {
@@ -77,6 +85,16 @@ pub struct ArchiveRef {
     pub manifest_sha256: String,
     pub messages: u64,
     pub assets: u64,
+}
+
+/// The result of one nonterminal scan: the rows that could be read plus the number of
+/// rows whose id could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Nonterminal {
+    /// The nonterminal rows that were read successfully, ordered by id.
+    pub rows: Vec<Ticket>,
+    /// How many nonterminal rows could not be read at all.
+    pub unreadable: usize,
 }
 
 /// Allowed-transition table used by `advance`. Any (from, to) pair not listed is refused
@@ -267,17 +285,48 @@ impl Repository {
             .await?)
     }
     /// All tickets in a nonterminal status (those holding a slot), ordered by id.
-    pub async fn nonterminal(&self) -> Result<Vec<Ticket>, Error> {
+    ///
+    /// A row whose stored ids cannot be read is counted in `unreadable` and skipped; the
+    /// readable rows are still returned. One unreadable row therefore never hides the
+    /// rest of the scan. The caller decides what an unreadable row means (the reconcile
+    /// pass counts it as unresolved, so the opening gate stays closed).
+    pub async fn nonterminal(&self) -> Result<Nonterminal, Error> {
         Ok(self
             .db
-            .call(|c| -> rusqlite::Result<Vec<Ticket>> {
+            .call(|c| -> rusqlite::Result<Nonterminal> {
                 let mut s = c.prepare(&format!(
                     "SELECT {COLS} FROM tickets WHERE status IN ({NONTERMINAL}) ORDER BY id"
                 ))?;
-                let rows = s
-                    .query_map([], read_ticket)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
+                let mut rows = Vec::new();
+                let mut unreadable = 0usize;
+                let mut it = s.query([])?;
+                while let Some(row) = it.next()? {
+                    match read_ticket(row) {
+                        Ok(t) => rows.push(t),
+                        // A row that cannot be read is counted, never repaired and never
+                        // allowed to abort the whole scan.
+                        Err(rusqlite::Error::FromSqlConversionFailure(..)) => unreadable += 1,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(Nonterminal { rows, unreadable })
+            })
+            .await?)
+    }
+    /// Mints a fresh close token for one reconcile run of one ticket.
+    ///
+    /// The token is `reconcile-{ticket}-{now}-{random}`: the ticket, the clock value and
+    /// sixteen random bytes drawn by SQLite's own `randomblob`, the same source the
+    /// `operation` column uses. Two runs therefore never share a token, so a stale holder
+    /// of one run cannot present the token of another. The token is caller-chosen text and
+    /// is bound as a parameter; nothing is formatted into SQL.
+    pub async fn mint_close_token(&self, ticket: i64, now: i64) -> Result<String, Error> {
+        Ok(self
+            .db
+            .call(move |c| -> rusqlite::Result<String> {
+                let random: String =
+                    c.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+                Ok(format!("reconcile-{ticket}-{now}-{random}"))
             })
             .await?)
     }
@@ -316,6 +365,11 @@ impl Repository {
     /// inside one immediate transaction, so a live lease is never taken. The new token replaces
     /// the old one, so the previous holder's token no longer passes `advance`. The status is
     /// unchanged; a history row records the takeover.
+    ///
+    /// A takeover whose token equals the token already stored on the row is REFUSED: the
+    /// token is the only fence, so accepting it again would leave the previous holder and
+    /// the new one equally authorised for one close. Callers must therefore mint a fresh
+    /// token per run (see `mint_close_token`).
     pub async fn resume_close(
         &self,
         id: i64,
@@ -329,15 +383,21 @@ impl Repository {
             .db
             .call(move |c| -> rusqlite::Result<bool> {
                 let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                // Only an in-close ticket whose lease has expired is eligible.
-                let status: Option<String> = tx
+                // Only an in-close ticket whose lease has expired is eligible. The stored
+                // token is read in the same transaction, so it cannot change under us.
+                let row: Option<(String, Option<String>)> = tx
                     .query_row(
-                        &format!("SELECT status FROM tickets WHERE id=?1 AND status IN ({IN_CLOSE}) AND lease_until<=?2"),
+                        &format!("SELECT status,close_token FROM tickets WHERE id=?1 AND status IN ({IN_CLOSE}) AND lease_until<=?2"),
                         params![id, now],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
-                let Some(status) = status else { return Ok(false) };
+                let Some((status, stored)) = row else { return Ok(false) };
+                // Refuse a takeover that re-uses the stored token: it would not fence the
+                // previous holder, so two workers would drive one close.
+                if stored.as_deref() == Some(token.as_str()) {
+                    return Ok(false);
+                }
                 // Condition repeated on status and lease so the write itself cannot touch a changed row.
                 let n = tx.execute(
                     "UPDATE tickets SET close_token=?2,close_actor=?3,lease_until=?4 WHERE id=?1 AND status=?5 AND lease_until<=?6",
@@ -398,16 +458,18 @@ impl Repository {
             .await?)
     }
     /// Voluntarily expire the lease (e.g. after an aborted attempt) so a retry may resume.
-    /// Matches on id and token only; it does not check the status. Sets `lease_until` to 0 and
-    /// returns whether a row matched.
+    /// Matches on id and token only, and only on a row that is still in a close state: a
+    /// row that has left the close states keeps its own lease bookkeeping and is not
+    /// touched. Sets `lease_until` to 0 and returns whether a row matched.
     pub async fn release_lease(&self, id: i64, token: &str) -> Result<bool, Error> {
         let token = token.to_string();
         Ok(self
             .db
             .call(move |c| -> rusqlite::Result<bool> {
-                // Single statement; the token match means only the current holder can release.
+                // Single statement; the token match means only the current holder can
+                // release, and the status keeps a finished close out of the way.
                 Ok(c.execute(
-                    "UPDATE tickets SET lease_until=0 WHERE id=?1 AND close_token=?2",
+                    &format!("UPDATE tickets SET lease_until=0 WHERE id=?1 AND close_token=?2 AND status IN ({IN_CLOSE})"),
                     params![id, token],
                 )? == 1)
             })
@@ -546,8 +608,10 @@ impl Repository {
     /// Audited operator action: attach a verified remote channel to an unattached operation.
     /// Needs status `reserved`, `creating` or `recovery` and no channel yet. The caller must
     /// already have verified that the remote channel belongs to this operation. Writes a history
-    /// row and an audit row in the same transaction. A SQLite engine failure on the update
-    /// (for example a UNIQUE(channel) violation) returns `Ok(false)`.
+    /// row and an audit row in the same transaction. A SQLite UNIQUE(channel) violation
+    /// returns `Ok(false)`: the channel is already owned by another ticket, which is a plain
+    /// refusal. EVERY other engine error propagates, so a real failure is never reported to
+    /// the operator as "not eligible".
     pub async fn recovery_attach(
         &self,
         id: i64,
@@ -570,10 +634,16 @@ impl Repository {
                 let n = tx.execute("UPDATE tickets SET status='active',channel=?2 WHERE id=?1 AND status=?3 AND channel IS NULL", params![id, channel.to_string(), from]);
                 match n {
                     Ok(1) => {}
-                    // No row changed, or any SQLite engine error (a UNIQUE(channel) violation is one
-                    // example): refuse; the transaction is dropped without commit. Only
-                    // non-engine rusqlite errors propagate.
-                    Ok(_) | Err(rusqlite::Error::SqliteFailure(_, _)) => return Ok(false),
+                    // No row changed: a plain refusal, the transaction is dropped uncommitted.
+                    Ok(_) => return Ok(false),
+                    // A UNIQUE(channel) violation is the one engine error that is a refusal.
+                    Err(rusqlite::Error::SqliteFailure(e, _))
+                        if e.extended_code == SQLITE_CONSTRAINT_UNIQUE =>
+                    {
+                        return Ok(false)
+                    }
+                    // Every other engine error propagates: the operator must not be told
+                    // that nothing changed when the database actually failed.
                     Err(e) => return Err(e),
                 }
                 hist(&tx, id, &from, "active", actor, "operator attach", now)?;

@@ -533,7 +533,11 @@ impl Report {
 /// candidate, never releases a slot on unverified evidence.
 pub async fn reconcile<I: CloseIo>(env: &Env<'_, I>) -> Result<Report, crate::Error> {
     let mut r = Report::default();
-    for t in env.repo.nonterminal().await? {
+    let scan = env.repo.nonterminal().await?;
+    // Every row that could not be read is unresolved: the opening gate stays closed until
+    // an operator has dealt with it. The readable rows below are still reconciled.
+    r.unresolved += scan.unreadable;
+    for t in scan.rows {
         let now = (env.now)();
         // Classify each row by (status, channel). Any combination not matched by an arm below
         // counts as unresolved, so unexpected states keep the gate closed.
@@ -576,12 +580,17 @@ pub async fn reconcile<I: CloseIo>(env: &Env<'_, I>) -> Result<Report, crate::Er
                 "closing" | "archiving" | "verified" | "delete_requested" | "delete_uncertain",
                 Some(ch),
             ) => {
-                // Fixed token with actor 0. resume_close only succeeds when the lease has expired, so a
-                // live worker elsewhere is not disturbed.
-                let tok = "reconcile";
+                // A fresh token per run, never a fixed one: the token is the only fence, so
+                // two runs that shared a token would both stay authorised for one close.
+                // `resume_close` refuses a token that is already stored, and a takeover
+                // with a different token replaces it, so the previous holder's `advance`
+                // and `record_archive` are refused. Actor 0: the startup reconcile is
+                // not a person. `resume_close` only succeeds when the lease has expired,
+                // so a live worker elsewhere is not disturbed.
+                let tok = env.repo.mint_close_token(t.id, now).await?;
                 if !env
                     .repo
-                    .resume_close(t.id, 0, tok, now, now + LEASE)
+                    .resume_close(t.id, 0, &tok, now, now + LEASE)
                     .await?
                 {
                     r.unresolved += 1; // live lease elsewhere or not resumable
@@ -607,7 +616,7 @@ pub async fn reconcile<I: CloseIo>(env: &Env<'_, I>) -> Result<Report, crate::Er
                         .repo
                         .advance(
                             t.id,
-                            tok,
+                            &tok,
                             Step {
                                 from: &from,
                                 to: "closed",
@@ -623,7 +632,7 @@ pub async fn reconcile<I: CloseIo>(env: &Env<'_, I>) -> Result<Report, crate::Er
                     }
                 }
                 // Not closed here: give the lease back and count it unresolved.
-                let _ = env.repo.release_lease(t.id, tok).await;
+                let _ = env.repo.release_lease(t.id, &tok).await;
                 r.unresolved += 1;
             }
             _ => r.unresolved += 1,
