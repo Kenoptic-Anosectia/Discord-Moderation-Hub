@@ -179,6 +179,7 @@ fn tracked_facts(channel_id: u64) -> ChannelFacts {
     ChannelFacts {
         channel_id,
         category_id: None,
+        parent_channel_id: None,
         is_dm: false,
         is_ticket: false,
         is_log_excluded: false,
@@ -745,6 +746,7 @@ mod tests {
                 channel: ChannelFacts {
                     channel_id: msg.channel,
                     category_id: None,
+                    parent_channel_id: None,
                     is_dm: false,
                     is_ticket: false,
                     is_log_excluded: false,
@@ -932,6 +934,32 @@ mod tests {
             rt.repo.get(1, 3).unwrap().unwrap().row.state,
             RowState::RemovedByStaff
         );
+    }
+
+    #[tokio::test]
+    async fn cleanup_still_works_after_the_channel_joins_the_exclusion_list() {
+        let _gate = runtime_test_gate().await;
+        let env = Env::default();
+        let mut rt = rig(&env, mem(), Mode::Live, Some(1));
+        env.count.store(3, Relaxed);
+        rt.on_star_change(MSG).await.unwrap();
+        let stored = rt.repo.get(1, 3).unwrap().unwrap();
+        assert_eq!(stored.row.state, RowState::Posted);
+        assert!(env.board.lock().unwrap().is_some());
+
+        // The owner now lists the source channel (restart-time config change).
+        rt.settings.excluded_channel_ids = vec![MSG.channel];
+
+        // A different message in that channel is no longer admitted...
+        let other = Message { id: 4, ..MSG };
+        rt.on_star_change(other).await.unwrap();
+        assert!(rt.repo.get(1, 4).unwrap().is_none());
+        assert_eq!(env.sends.load(Relaxed), 1);
+
+        // ...but the already-tracked post is still cleaned up when its source is deleted.
+        rt.on_source_deleted(MSG).await.unwrap();
+        assert_eq!(*env.board.lock().unwrap(), None);
+        assert!(rt.repo.get(1, 3).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1306,6 +1334,7 @@ mod tests {
                 channel: ChannelFacts {
                     channel_id: msg.channel,
                     category_id: None,
+                    parent_channel_id: None,
                     is_dm: false,
                     is_ticket: false,
                     is_log_excluded: false,

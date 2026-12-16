@@ -278,8 +278,13 @@ fn parse_excluded_ids(raw: Option<&str>) -> Result<Vec<u64>, SettingsError> {
 pub struct ChannelFacts {
     /// Id of the channel the message was sent in.
     pub channel_id: u64,
-    /// Id of the parent category (or parent channel), if any.
+    /// Id of the category the channel sits in, if any. For a thread this is the category of
+    /// its parent channel. Checked against the exclusion list.
     pub category_id: Option<u64>,
+    /// Id of the parent channel when the message is in a thread, else `None`. Checked against
+    /// the exclusion list in addition to `category_id`, so a thread is refused when its parent
+    /// channel OR that channel's category is excluded.
+    pub parent_channel_id: Option<u64>,
     /// True when the event came from a direct message.
     pub is_dm: bool,
     /// True when the channel is a ticket channel.
@@ -801,6 +806,7 @@ mod tests {
         ChannelFacts {
             channel_id: GENERAL_CH,
             category_id: Some(NORMAL_CAT),
+            parent_channel_id: None,
             is_dm: false,
             is_ticket: false,
             is_log_excluded: false,
@@ -1086,6 +1092,141 @@ mod tests {
             eligible(excluded_cat, &settings),
             Err(Ineligible::ExcludedChannel)
         );
+    }
+
+    // =======================================================================
+    // 2b. Per-channel exclusion list (owner chooses excluded ids; no content rules)
+    // =======================================================================
+
+    const THREAD_ID: u64 = 1_500;
+
+    fn thread_facts(parent_channel: u64, category: Option<u64>) -> ChannelFacts {
+        ChannelFacts {
+            channel_id: THREAD_ID,
+            category_id: category,
+            parent_channel_id: Some(parent_channel),
+            ..eligible_facts()
+        }
+    }
+
+    #[test]
+    fn exclusion_by_channel_id_refuses_that_channel_only() {
+        let settings = live_settings();
+        let excluded = ChannelFacts {
+            channel_id: EXCLUDED_CH,
+            ..eligible_facts()
+        };
+        assert_eq!(
+            eligible(excluded, &settings),
+            Err(Ineligible::ExcludedChannel)
+        );
+        assert_eq!(eligible(eligible_facts(), &settings), Ok(()));
+    }
+
+    #[test]
+    fn exclusion_by_category_id_refuses_every_channel_in_it() {
+        let settings = live_settings();
+        for channel_id in [GENERAL_CH, 1_002, 1_003] {
+            let facts = ChannelFacts {
+                channel_id,
+                category_id: Some(EXCLUDED_CAT),
+                ..eligible_facts()
+            };
+            assert_eq!(
+                eligible(facts, &settings),
+                Err(Ineligible::ExcludedChannel),
+                "channel {channel_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn exclusion_thread_whose_parent_channel_is_excluded_is_refused() {
+        let settings = live_settings();
+        // The thread's own id and its category are not listed; only the parent channel is.
+        let facts = thread_facts(EXCLUDED_CH, Some(NORMAL_CAT));
+        assert_eq!(eligible(facts, &settings), Err(Ineligible::ExcludedChannel));
+        // Same with no category at all.
+        let no_category = thread_facts(EXCLUDED_CH, None);
+        assert_eq!(
+            eligible(no_category, &settings),
+            Err(Ineligible::ExcludedChannel)
+        );
+    }
+
+    #[test]
+    fn exclusion_thread_in_plain_channel_inside_excluded_category_is_refused() {
+        // Before `parent_channel_id`, a thread carried one parent id: either its parent
+        // channel or that channel's category. With the category listed and the parent
+        // channel not listed, only the category fact can refuse the thread.
+        let settings = live_settings();
+        let facts = thread_facts(GENERAL_CH, Some(EXCLUDED_CAT));
+        assert_eq!(eligible(facts, &settings), Err(Ineligible::ExcludedChannel));
+    }
+
+    #[test]
+    fn exclusion_thread_with_both_parent_and_category_excluded_is_refused() {
+        let settings = live_settings();
+        let facts = thread_facts(EXCLUDED_CH, Some(EXCLUDED_CAT));
+        assert_eq!(eligible(facts, &settings), Err(Ineligible::ExcludedChannel));
+    }
+
+    #[test]
+    fn exclusion_thread_in_plain_channel_and_plain_category_is_admitted() {
+        let settings = live_settings();
+        let facts = thread_facts(GENERAL_CH, Some(NORMAL_CAT));
+        assert_eq!(eligible(facts, &settings), Ok(()));
+        assert_eq!(eligible(thread_facts(GENERAL_CH, None), &settings), Ok(()));
+    }
+
+    #[test]
+    fn exclusion_zero_parent_channel_id_is_refused_as_zero_id() {
+        let settings = live_settings();
+        let facts = thread_facts(0, Some(NORMAL_CAT));
+        assert_eq!(eligible(facts, &settings), Err(Ineligible::ZeroId));
+    }
+
+    #[test]
+    fn exclusion_empty_list_excludes_nothing() {
+        for raw in [None, Some(""), Some("   ")] {
+            let mut pairs = vec![(KEY_MODE, "live"), (KEY_CHANNEL_ID, "9001")];
+            if let Some(value) = raw {
+                pairs.push((KEY_EXCLUDED_CHANNEL_IDS, value));
+            }
+            let settings = StarboardSettings::parse(env(&pairs)).expect("empty list parses");
+            assert!(settings.excluded_channel_ids().is_empty(), "raw={raw:?}");
+            // Ids that the populated list refuses are admitted when the list is empty.
+            let channel = ChannelFacts {
+                channel_id: EXCLUDED_CH,
+                ..eligible_facts()
+            };
+            let category = ChannelFacts {
+                category_id: Some(EXCLUDED_CAT),
+                ..eligible_facts()
+            };
+            for facts in [
+                channel,
+                category,
+                thread_facts(EXCLUDED_CH, Some(EXCLUDED_CAT)),
+            ] {
+                assert_eq!(eligible(facts, &settings), Ok(()), "raw={raw:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn exclusion_malformed_list_is_an_error_never_a_silently_empty_list() {
+        for bad in ["abc", "100, abc", "100,,200", "0", "100 200", "-1"] {
+            for mode in ["live", "shadow", "off"] {
+                let result = StarboardSettings::parse(env(&[
+                    (KEY_MODE, mode),
+                    (KEY_CHANNEL_ID, "9001"),
+                    (KEY_EXCLUDED_CHANNEL_IDS, bad),
+                ]));
+                let err = result.expect_err("malformed excluded list must be an error");
+                assert_eq!(err.key, KEY_EXCLUDED_CHANNEL_IDS, "bad={bad:?} mode={mode}");
+            }
+        }
     }
 
     // =======================================================================
@@ -1846,6 +1987,7 @@ mod more_tests {
         ChannelFacts {
             channel_id: 1_001,
             category_id: Some(2_001),
+            parent_channel_id: None,
             is_dm: false,
             is_ticket: false,
             is_log_excluded: false,
@@ -1961,6 +2103,7 @@ mod more_tests {
         let all_bad = ChannelFacts {
             channel_id: 0,
             category_id: Some(0),
+            parent_channel_id: Some(0),
             is_dm: true,
             is_ticket: true,
             is_log_excluded: true,
