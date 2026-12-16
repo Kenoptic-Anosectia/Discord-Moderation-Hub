@@ -533,7 +533,8 @@ impl Report {
 /// candidate, never releases a slot on unverified evidence.
 pub async fn reconcile<I: CloseIo>(env: &Env<'_, I>) -> Result<Report, crate::Error> {
     let mut r = Report::default();
-    for t in env.repo.nonterminal().await? {
+    let scan = env.repo.nonterminal().await?;
+    for t in scan.rows {
         let now = (env.now)();
         // Classify each row by (status, channel). Any combination not matched by an arm below
         // counts as unresolved, so unexpected states keep the gate closed.

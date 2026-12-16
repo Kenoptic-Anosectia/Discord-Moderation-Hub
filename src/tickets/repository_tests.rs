@@ -375,3 +375,408 @@ async fn channel_linkage_lookups_are_private_forever_for_closed_tickets() {
     assert!(r.ticket_by_channel(100, 901).await.unwrap().is_some());
     assert!(r.ticket_by_channel(101, 901).await.unwrap().is_none());
 }
+
+// ---------------------------------------------------------------------------
+// FIX-TK2 / TK-2, TK-3, TK-4 reproductions (CLASS-B audit, sections 2 and 3).
+//
+// Conventions inherited from the audit repro: a `*_failing` name meant "the defect
+// reproduces"; the inverted names below mean "the property now holds", so each
+// test FAILS on the unfixed base and passes after the fix.
+// Synthetic ids and payloads only; the databases live under `target/`.
+// ---------------------------------------------------------------------------
+
+use crate::tickets::closer::{reconcile, CloseIo, DeleteOutcome, Env, Presence};
+use crate::tickets::policy::Settings;
+use crate::tickets::repository_close::ArchiveRecord;
+use crate::tickets::{archive, controller::RemoteChannel, repository::Ticket};
+use serenity::all::Message;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// Fixed synthetic clock for the close-lease scenarios.
+const T0: i64 = 1_700_000_000;
+/// The lease length the closer uses.
+const LEASE: i64 = 900;
+
+/// Reserves, claims and attaches a synthetic ticket so it is `active` with a channel.
+async fn active_ticket(r: &Repository, interaction: u64, opener: u64) -> i64 {
+    let t = r.reserve(interaction, 100, opener, Kind::Support).await.unwrap();
+    assert!(r.claim(t.id).await.unwrap());
+    r.attach(t.id, 900 + opener).await.unwrap();
+    t.id
+}
+
+/// Synthetic archive record for the archive-probe assertions.
+fn archive_record() -> ArchiveRecord<'static> {
+    ArchiveRecord {
+        dir_name: "ticket-1-1",
+        sha: "sha",
+        messages: 1,
+        assets: 0,
+    }
+}
+
+// --------------------------------------------------------------------- TK-2
+
+/// TK-2 (inverted): a takeover that re-uses the token already stored on the row
+/// must be REFUSED. The token is the only fence, so accepting the same token
+/// again leaves two workers equally authorised for one close.
+#[tokio::test]
+async fn close_takeover_refuses_a_token_equal_to_the_stored_one() {
+    let r = Repository::open(":memory:").await.unwrap();
+    let id = active_ticket(&r, 1, 1).await;
+    assert!(r.claim_close(id, 1, "tok-a", T0, T0 + LEASE).await.unwrap());
+    // The lease has expired, so the status/lease guard alone would allow this.
+    assert!(
+        !r.resume_close(id, 2, "tok-a", T0 + LEASE, T0 + 2 * LEASE)
+            .await
+            .unwrap(),
+        "a takeover with the stored token must be refused"
+    );
+    // The stored token is untouched by the refused takeover.
+    assert!(r
+        .advance(
+            id,
+            "tok-a",
+            Step {
+                from: "closing",
+                to: "archiving",
+                note: "holder 1"
+            },
+            T0 + LEASE + 1,
+            T0 + 2 * LEASE
+        )
+        .await
+        .unwrap());
+}
+
+/// TK-2 archive probe (inverted): once a DIFFERENT holder has taken the lease
+/// over, the stale holder may not record an archive for that close. The audit
+/// observed `record_archive -> Some(1)` for the stale holder.
+#[tokio::test]
+async fn stale_holder_cannot_record_an_archive_after_a_takeover() {
+    let r = Repository::open(":memory:").await.unwrap();
+    let id = active_ticket(&r, 1, 1).await;
+    assert!(r.claim_close(id, 1, "tok-a", T0, T0 + LEASE).await.unwrap());
+    // Holder 2 takes over with its own token after the lease expired.
+    assert!(
+        r.resume_close(id, 2, "tok-b", T0 + LEASE, T0 + 2 * LEASE)
+            .await
+            .unwrap()
+    );
+    // Holder 2 moves the row to `archiving`, the only status that may record.
+    assert!(r
+        .advance(
+            id,
+            "tok-b",
+            Step {
+                from: "closing",
+                to: "archiving",
+                note: "holder 2"
+            },
+            T0 + LEASE + 1,
+            T0 + 2 * LEASE
+        )
+        .await
+        .unwrap());
+    // The stale holder may not record an archive into the new holder's close.
+    assert_eq!(
+        r.record_archive(id, "tok-a", archive_record(), T0 + LEASE + 2)
+            .await
+            .unwrap(),
+        None,
+        "the stale holder recorded an archive"
+    );
+    // The current holder may.
+    assert!(r
+        .record_archive(id, "tok-b", archive_record(), T0 + LEASE + 2)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+/// TK-2 (inverted): a stale holder may not drop the live lease of the holder
+/// that took over, and may not advance the close either.
+#[tokio::test]
+async fn stale_holder_cannot_release_or_advance_after_a_takeover() {
+    let r = Repository::open(":memory:").await.unwrap();
+    let id = active_ticket(&r, 1, 1).await;
+    assert!(r.claim_close(id, 1, "tok-a", T0, T0 + LEASE).await.unwrap());
+    assert!(
+        r.resume_close(id, 2, "tok-b", T0 + LEASE, T0 + 2 * LEASE)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !r.release_lease(id, "tok-a").await.unwrap(),
+        "the stale holder dropped the new holder's lease"
+    );
+    assert!(!r
+        .advance(
+            id,
+            "tok-a",
+            Step {
+                from: "closing",
+                to: "archiving",
+                note: "stale"
+            },
+            T0 + LEASE + 1,
+            T0 + 2 * LEASE
+        )
+        .await
+        .unwrap());
+    // The new holder keeps its lease and its authority.
+    assert!(r
+        .advance(
+            id,
+            "tok-b",
+            Step {
+                from: "closing",
+                to: "archiving",
+                note: "current"
+            },
+            T0 + LEASE + 1,
+            T0 + 2 * LEASE
+        )
+        .await
+        .unwrap());
+}
+
+/// TK-2 (inverted): `release_lease` only applies to a row that is still in a
+/// close state. A row that has left the close states keeps its own lease
+/// bookkeeping; a stale token must not rewrite it.
+#[tokio::test]
+async fn release_lease_refuses_a_row_that_is_no_longer_in_a_close_state() {
+    let r = Repository::open(":memory:").await.unwrap();
+    let id = active_ticket(&r, 1, 1).await;
+    assert!(r.claim_close(id, 1, "tok-a", T0, T0 + LEASE).await.unwrap());
+    // The close finished: the row is `closed`, which is not a close state.
+    r.force_status_for_test(id, "closed").await.unwrap();
+    assert!(
+        !r.release_lease(id, "tok-a").await.unwrap(),
+        "a row outside the close states must not be released"
+    );
+    // A row that IS in a close state is still released by its holder.
+    let other = active_ticket(&r, 2, 2).await;
+    assert!(r.claim_close(other, 1, "tok-c", T0, T0 + LEASE).await.unwrap());
+    assert!(r.release_lease(other, "tok-c").await.unwrap());
+}
+
+// --------------------------------------------------------------------- TK-3
+
+/// TK-3 (inverted): one unreadable row must not hide the readable rows. The
+/// scan returns the readable rows and counts the unreadable ones instead of
+/// failing as a whole.
+#[tokio::test]
+async fn nonterminal_returns_readable_rows_and_counts_unreadable_ones() {
+    let path = temp_db("tk3");
+    let r = Repository::open(&path).await.unwrap();
+    let good = active_ticket(&r, 1, 1).await;
+    let bad = active_ticket(&r, 2, 2).await;
+    let scan = r.nonterminal().await.unwrap();
+    assert_eq!(scan.rows.len(), 2);
+    assert_eq!(scan.unreadable, 0);
+    // Corrupt one row around the API: the opener is no longer a snowflake.
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute("UPDATE tickets SET opener='not-a-number' WHERE id=?1", [bad])
+            .unwrap();
+    }
+    let scan = r.nonterminal().await.unwrap();
+    assert_eq!(
+        scan.unreadable, 1,
+        "the unreadable row was not counted"
+    );
+    assert_eq!(
+        scan.rows.len(),
+        1,
+        "one bad row hid the readable rows"
+    );
+    assert_eq!(scan.rows[0].id, good);
+}
+
+/// TK-3 (inverted): the reconcile pass counts every unreadable row as
+/// unresolved (so the opening gate stays closed) and still reconciles every
+/// readable ticket.
+#[tokio::test]
+async fn reconcile_counts_an_unreadable_row_as_unresolved_and_still_reconciles() {
+    let path = temp_db("tk3-reconcile");
+    let r = Repository::open(&path).await.unwrap();
+    let good = active_ticket(&r, 1, 1).await;
+    let bad = active_ticket(&r, 2, 2).await;
+    // The readable ticket is mid-close with an expired lease, so the reconcile
+    // pass resumes it and then hands the lease back.
+    r.force_status_for_test(good, "closing").await.unwrap();
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute("UPDATE tickets SET opener='not-a-number' WHERE id=?1", [bad])
+            .unwrap();
+    }
+    let io = FakeIo::default();
+    let report = reconcile_with(&r, &io, &path).await.unwrap();
+    // The unreadable row is unresolved ...
+    assert!(
+        report.unresolved >= 1,
+        "the unreadable row was not counted as unresolved: {report:?}"
+    );
+    // ... and the readable ticket was still reconciled: it carries the token
+    // the reconcile pass wrote, not the one it had before.
+    let token = stored_close_token(&path, good).await;
+    assert!(
+        !token.is_empty(),
+        "the readable ticket was not reconciled"
+    );
+    assert_ne!(token, "reconcile", "the fixed reconcile token is still used");
+}
+
+/// TK-2 (inverted): the reconcile pass mints a FRESH token for every run, so
+/// two passes cannot drive one close between them.
+#[tokio::test]
+async fn reconcile_mints_a_fresh_close_token_for_every_run() {
+    let path = temp_db("tk2-token");
+    let r = Repository::open(&path).await.unwrap();
+    let id = active_ticket(&r, 1, 1).await;
+    r.force_status_for_test(id, "closing").await.unwrap();
+    let io = FakeIo::default();
+    reconcile_with(&r, &io, &path).await.unwrap();
+    let first = stored_close_token(&path, id).await;
+    assert!(!first.is_empty(), "the reconcile pass wrote no token");
+    assert_ne!(first, "reconcile", "the fixed reconcile token is still used");
+    reconcile_with(&r, &io, &path).await.unwrap();
+    let second = stored_close_token(&path, id).await;
+    assert_ne!(
+        first, second,
+        "two reconcile runs reused the same close token"
+    );
+}
+
+// --------------------------------------------------------------------- TK-4
+
+/// TK-4 (inverted): an engine failure on the attach update must PROPAGATE.
+/// Reporting it as "not eligible" tells the operator nothing changed, which is
+/// indistinguishable from a real refusal.
+#[tokio::test]
+async fn recovery_attach_propagates_a_non_unique_engine_failure() {
+    let path = temp_db("tk4");
+    let r = Repository::open(&path).await.unwrap();
+    let t = r.reserve(1, 100, 5, Kind::Support).await.unwrap();
+    assert!(r.claim(t.id).await.unwrap());
+    assert!(r.mark_recovery(t.id, 10, "probe").await.unwrap());
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER simulate_engine_failure BEFORE UPDATE ON tickets \
+             BEGIN SELECT RAISE(ABORT, 'simulated engine failure'); END;",
+        )
+        .unwrap();
+    }
+    let out = r.recovery_attach(t.id, 777, 42, "operator", 11).await;
+    assert!(
+        out.is_err(),
+        "the engine failure was swallowed as a refusal: {out:?}"
+    );
+}
+
+/// TK-4 (inverted, companion): the documented UNIQUE(channel) case is still a
+/// plain refusal, not an error. The channel is owned by another ticket.
+#[tokio::test]
+async fn recovery_attach_still_refuses_a_channel_owned_by_another_ticket() {
+    let r = Repository::open(":memory:").await.unwrap();
+    let owner = r.reserve(1, 100, 5, Kind::Support).await.unwrap();
+    assert!(r.claim(owner.id).await.unwrap());
+    r.attach(owner.id, 777).await.unwrap();
+    let other = r.reserve(2, 100, 6, Kind::Support).await.unwrap();
+    assert!(r.claim(other.id).await.unwrap());
+    assert!(r.mark_recovery(other.id, 10, "probe").await.unwrap());
+    assert!(
+        !r.recovery_attach(other.id, 777, 42, "operator", 11)
+            .await
+            .unwrap(),
+        "a duplicate channel must be refused"
+    );
+    // Nothing was written: the ticket is still unattached and in recovery.
+    let t = r.ticket_by_id(other.id).await.unwrap().unwrap();
+    assert_eq!((t.status.as_str(), t.channel), ("recovery", None));
+}
+
+// ------------------------------------------------------------- test helpers
+
+/// Reads the stored `close_token` of a ticket straight from the database.
+async fn stored_close_token(path: &str, id: i64) -> String {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    raw.query_row(
+        "SELECT COALESCE(close_token,'') FROM tickets WHERE id=?1",
+        [id],
+        |r| r.get::<_, String>(0),
+    )
+    .unwrap()
+}
+
+/// Synthetic remote boundary for the reconcile pass. No Discord call is made:
+/// the reconcile pass only probes, and the probe answers `Present`.
+#[derive(Default)]
+struct FakeIo {
+    probes: Mutex<usize>,
+}
+impl archive::HistorySource for FakeIo {
+    async fn page_after(&self, _after: u64) -> Result<Vec<Message>, archive::ArchiveError> {
+        Ok(Vec::new())
+    }
+}
+impl archive::Downloader for FakeIo {
+    async fn fetch(&self, _url: &url::Url, _limit: u64) -> Result<Vec<u8>, archive::ArchiveError> {
+        Err(archive::ArchiveError::Download)
+    }
+}
+impl CloseIo for FakeIo {
+    async fn freeze(&self, _channel: u64, _requester: u64) -> Result<(), ()> {
+        Ok(())
+    }
+    async fn probe(&self, _channel: u64) -> Presence {
+        *self.probes.lock().unwrap() += 1;
+        Presence::Present
+    }
+    async fn delete(&self, _channel: u64) -> DeleteOutcome {
+        DeleteOutcome::Unknown
+    }
+    async fn dm_closed(&self, _requester: u64) -> Result<(), ()> {
+        Ok(())
+    }
+    async fn candidates(&self, _ticket: &Ticket) -> Result<Vec<RemoteChannel>, ()> {
+        Ok(Vec::new())
+    }
+}
+
+/// Builds the closer environment for one reconcile pass over `repo`.
+async fn reconcile_with(
+    repo: &Repository,
+    io: &FakeIo,
+    path: &str,
+) -> Result<crate::tickets::closer::Report, crate::Error> {
+    let settings = Settings {
+        guild: 100,
+        staff: 200,
+        support_category: 300,
+        age_category: 400,
+        db_path: path.to_string(),
+    };
+    let root = archive::OwnedRoot::open(&root_dir(path)).unwrap();
+    let limits = archive::Limits::default();
+    let now = || T0;
+    let env = Env {
+        settings: &settings,
+        repo,
+        io,
+        root: &root,
+        limits: &limits,
+        now: &now,
+    };
+    reconcile(&env).await
+}
+
+/// A disposable directory for the archive root of one test database.
+fn root_dir(path: &str) -> PathBuf {
+    let dir = PathBuf::from(path).with_extension("archive-root");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}

@@ -79,6 +79,16 @@ pub struct ArchiveRef {
     pub assets: u64,
 }
 
+/// The result of one nonterminal scan: the rows that could be read plus the number of
+/// rows whose id could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Nonterminal {
+    /// The nonterminal rows that were read successfully, ordered by id.
+    pub rows: Vec<Ticket>,
+    /// How many nonterminal rows could not be read at all.
+    pub unreadable: usize,
+}
+
 /// Allowed-transition table used by `advance`. Any (from, to) pair not listed is refused
 /// before the database is touched.
 fn allowed(from: &str, to: &str) -> bool {
@@ -267,17 +277,17 @@ impl Repository {
             .await?)
     }
     /// All tickets in a nonterminal status (those holding a slot), ordered by id.
-    pub async fn nonterminal(&self) -> Result<Vec<Ticket>, Error> {
+    pub async fn nonterminal(&self) -> Result<Nonterminal, Error> {
         Ok(self
             .db
-            .call(|c| -> rusqlite::Result<Vec<Ticket>> {
+            .call(|c| -> rusqlite::Result<Nonterminal> {
                 let mut s = c.prepare(&format!(
                     "SELECT {COLS} FROM tickets WHERE status IN ({NONTERMINAL}) ORDER BY id"
                 ))?;
                 let rows = s
                     .query_map([], read_ticket)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
+                Ok(Nonterminal { rows, unreadable: 0 })
             })
             .await?)
     }
