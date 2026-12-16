@@ -36,7 +36,7 @@ registered, no migration runs on a real database, nothing is switched on.
   left is hidden by `ranking`, the row is kept. A scan reads at most 1000 rows.
 - A corrupt row (type, negative, level above 1000, bad user key) is `corrupt_row`, never a panic.
 ## Tests and RED evidence
-134 unit tests (`repository.rs` 25, `runtime.rs` 70, `command.rs` 19, `config.rs` 14,
+135 unit tests (`repository.rs` 25, `runtime.rs` 71, `command.rs` 19, `config.rs` 14,
 `discord.rs` 6), real SQLite (memory and `target/lv2-tests/`), fakes for Discord. RED commit
 (scaffold bodies): `101 failed; 69 passed` (64 are LV1; 5 new tests pass on types alone). The 500
 seeded sequences of message, removal, restrict and failure toggles agree with an independent model

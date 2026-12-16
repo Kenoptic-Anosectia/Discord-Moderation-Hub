@@ -25,6 +25,7 @@ whole table; an option's role is unique inside its menu.
 4. A menu holds at most 125 options: `repository::add_option` (`src/role_menus/repository.rs`)
    enforces the cap in one `INSERT ... SELECT ... HAVING COUNT(*) < cap` statement, returning
    `RepoError::MenuFull` (`Code::TooManyOptions` in `command::add_option`) even on duplicates.
+   More than 25 options are split into components of 25 in stored order (`command::split_chunks`).
 5. `post` is idempotent: a menu with a channel and message is edited (stored channel and
    message are passed), otherwise sent. A different requested channel gets `channel_mismatch`
    and nothing is sent. An edit that reports the message gone sends a new one into the

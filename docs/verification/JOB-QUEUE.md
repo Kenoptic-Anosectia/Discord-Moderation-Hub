@@ -29,7 +29,7 @@ Not wired into the running bot (`#![allow(dead_code)]` stays until W1). No lease
 `complete_run`, `fail_run`, and `pub(super)` `fail_after(conn, id, run_attempts, code, now,
 policy, min_delay_secs, track_uncertainty)` (`src/jobs/queue.rs`) bind acknowledgements to the
 claim's `run_attempts` (`WHERE id = ?1 AND state = 'running' AND attempts = ?3`), so a stale ack
-from an earlier claim returns `QueueError::NotRunning` and leaves a newer claim untouched (5
+from an earlier claim returns `QueueError::NotRunning` and leaves a newer claim untouched (4
 stale-ack tests in `queue.rs`). Unbound `complete`/`fail` read current `running` `attempts`. No
 pruning of old rows. The restart `Report` is in memory only. Concurrency is tested only in one
 process.
