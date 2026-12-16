@@ -400,7 +400,10 @@ const LEASE: i64 = 900;
 
 /// Reserves, claims and attaches a synthetic ticket so it is `active` with a channel.
 async fn active_ticket(r: &Repository, interaction: u64, opener: u64) -> i64 {
-    let t = r.reserve(interaction, 100, opener, Kind::Support).await.unwrap();
+    let t = r
+        .reserve(interaction, 100, opener, Kind::Support)
+        .await
+        .unwrap();
     assert!(r.claim(t.id).await.unwrap());
     r.attach(t.id, 900 + opener).await.unwrap();
     t.id
@@ -459,11 +462,10 @@ async fn stale_holder_cannot_record_an_archive_after_a_takeover() {
     let id = active_ticket(&r, 1, 1).await;
     assert!(r.claim_close(id, 1, "tok-a", T0, T0 + LEASE).await.unwrap());
     // Holder 2 takes over with its own token after the lease expired.
-    assert!(
-        r.resume_close(id, 2, "tok-b", T0 + LEASE, T0 + 2 * LEASE)
-            .await
-            .unwrap()
-    );
+    assert!(r
+        .resume_close(id, 2, "tok-b", T0 + LEASE, T0 + 2 * LEASE)
+        .await
+        .unwrap());
     // Holder 2 moves the row to `archiving`, the only status that may record.
     assert!(r
         .advance(
@@ -502,11 +504,10 @@ async fn stale_holder_cannot_release_or_advance_after_a_takeover() {
     let r = Repository::open(":memory:").await.unwrap();
     let id = active_ticket(&r, 1, 1).await;
     assert!(r.claim_close(id, 1, "tok-a", T0, T0 + LEASE).await.unwrap());
-    assert!(
-        r.resume_close(id, 2, "tok-b", T0 + LEASE, T0 + 2 * LEASE)
-            .await
-            .unwrap()
-    );
+    assert!(r
+        .resume_close(id, 2, "tok-b", T0 + LEASE, T0 + 2 * LEASE)
+        .await
+        .unwrap());
     assert!(
         !r.release_lease(id, "tok-a").await.unwrap(),
         "the stale holder dropped the new holder's lease"
@@ -558,7 +559,10 @@ async fn release_lease_refuses_a_row_that_is_no_longer_in_a_close_state() {
     );
     // A row that IS in a close state is still released by its holder.
     let other = active_ticket(&r, 2, 2).await;
-    assert!(r.claim_close(other, 1, "tok-c", T0, T0 + LEASE).await.unwrap());
+    assert!(r
+        .claim_close(other, 1, "tok-c", T0, T0 + LEASE)
+        .await
+        .unwrap());
     assert!(r.release_lease(other, "tok-c").await.unwrap());
 }
 
@@ -579,19 +583,15 @@ async fn nonterminal_returns_readable_rows_and_counts_unreadable_ones() {
     // Corrupt one row around the API: the opener is no longer a snowflake.
     {
         let raw = rusqlite::Connection::open(&path).unwrap();
-        raw.execute("UPDATE tickets SET opener='not-a-number' WHERE id=?1", [bad])
-            .unwrap();
+        raw.execute(
+            "UPDATE tickets SET opener='not-a-number' WHERE id=?1",
+            [bad],
+        )
+        .unwrap();
     }
     let scan = r.nonterminal().await.unwrap();
-    assert_eq!(
-        scan.unreadable, 1,
-        "the unreadable row was not counted"
-    );
-    assert_eq!(
-        scan.rows.len(),
-        1,
-        "one bad row hid the readable rows"
-    );
+    assert_eq!(scan.unreadable, 1, "the unreadable row was not counted");
+    assert_eq!(scan.rows.len(), 1, "one bad row hid the readable rows");
     assert_eq!(scan.rows[0].id, good);
 }
 
@@ -609,8 +609,11 @@ async fn reconcile_counts_an_unreadable_row_as_unresolved_and_still_reconciles()
     r.force_status_for_test(good, "closing").await.unwrap();
     {
         let raw = rusqlite::Connection::open(&path).unwrap();
-        raw.execute("UPDATE tickets SET opener='not-a-number' WHERE id=?1", [bad])
-            .unwrap();
+        raw.execute(
+            "UPDATE tickets SET opener='not-a-number' WHERE id=?1",
+            [bad],
+        )
+        .unwrap();
     }
     let io = FakeIo::default();
     let report = reconcile_with(&r, &io, &path).await.unwrap();
@@ -622,11 +625,11 @@ async fn reconcile_counts_an_unreadable_row_as_unresolved_and_still_reconciles()
     // ... and the readable ticket was still reconciled: it carries the token
     // the reconcile pass wrote, not the one it had before.
     let token = stored_close_token(&path, good).await;
-    assert!(
-        !token.is_empty(),
-        "the readable ticket was not reconciled"
+    assert!(!token.is_empty(), "the readable ticket was not reconciled");
+    assert_ne!(
+        token, "reconcile",
+        "the fixed reconcile token is still used"
     );
-    assert_ne!(token, "reconcile", "the fixed reconcile token is still used");
 }
 
 /// TK-2 (inverted): the reconcile pass mints a FRESH token for every run, so
@@ -641,7 +644,10 @@ async fn reconcile_mints_a_fresh_close_token_for_every_run() {
     reconcile_with(&r, &io, &path).await.unwrap();
     let first = stored_close_token(&path, id).await;
     assert!(!first.is_empty(), "the reconcile pass wrote no token");
-    assert_ne!(first, "reconcile", "the fixed reconcile token is still used");
+    assert_ne!(
+        first, "reconcile",
+        "the fixed reconcile token is still used"
+    );
     reconcile_with(&r, &io, &path).await.unwrap();
     let second = stored_close_token(&path, id).await;
     assert_ne!(
