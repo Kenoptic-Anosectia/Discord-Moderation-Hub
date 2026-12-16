@@ -23,6 +23,10 @@
 # Comma-separated roles protected from automatic grants; default empty; bad list blocks guarded grants.
 # PROTECTED_ROLE_IDS = "123456789012345678"
 
+# Reserved for the migration gate; neither setting is read yet.
+# MIGRATION_APPROVALS = ""
+# MIGRATION_BACKUP_VERIFIED = "false"
+
 # Logger
 # Exclude channels and their threads; default empty; bad list pauses guild message caching and edit/delete logs.
 # LOG_EXCLUDED_CHANNEL_IDS = "123456789012345678"
