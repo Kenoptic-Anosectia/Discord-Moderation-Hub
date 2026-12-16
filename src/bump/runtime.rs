@@ -46,6 +46,11 @@ pub const KIND_TABLE: &[(&str, crate::jobs::queue::RestartPolicy)] =
 pub enum RuntimeError {
     /// The stored row could not be read back exactly.
     CorruptState,
+    /// The database or table was temporarily busy or locked.
+    ///
+    /// Errors already converted through `StorageError` at startup cannot be
+    /// reclassified here because `StorageError` erases the raw SQLite error code.
+    StorageBusy,
     /// The job queue refused the schedule.
     QueueRefused,
     /// The reminder could not be posted.
@@ -64,6 +69,7 @@ impl RuntimeError {
     pub fn code(&self) -> &'static str {
         match self {
             RuntimeError::CorruptState => "corrupt_state",
+            RuntimeError::StorageBusy => "storage_busy",
             RuntimeError::QueueRefused => "queue_refused",
             RuntimeError::SendFailed => "send_failed",
             RuntimeError::NotStaff => "not_staff",
@@ -84,6 +90,7 @@ impl std::error::Error for RuntimeError {}
 impl From<RepoError> for RuntimeError {
     fn from(e: RepoError) -> Self {
         match e {
+            RepoError::Busy => RuntimeError::StorageBusy,
             // The storage layer's own codes stay visible to the caller.
             RepoError::Storage(_) => RuntimeError::CorruptState,
             RepoError::CorruptRow => RuntimeError::CorruptState,
@@ -2542,6 +2549,7 @@ mod tests {
     fn the_error_codes_are_stable_and_carry_no_text() {
         for e in [
             RuntimeError::CorruptState,
+            RuntimeError::StorageBusy,
             RuntimeError::QueueRefused,
             RuntimeError::SendFailed,
             RuntimeError::NotStaff,
@@ -2568,6 +2576,7 @@ mod tests {
                 None,
             ));
             let rt_err = RuntimeError::from(repo_err);
+            assert_eq!(rt_err, RuntimeError::StorageBusy, "rc={rc}");
             assert_eq!(rt_err.code(), "storage_busy", "rc={rc}");
             assert_eq!(format!("{rt_err}"), "storage_busy", "rc={rc}");
         }
@@ -2624,6 +2633,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         let rt_err = RuntimeError::from(repo_err);
+        assert_eq!(rt_err, RuntimeError::StorageBusy);
         assert_eq!(rt_err.code(), "storage_busy");
     }
 

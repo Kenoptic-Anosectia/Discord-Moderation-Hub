@@ -46,6 +46,13 @@ const MIGRATIONS: &[Migration] = &[
 pub enum RepoError {
     /// A stored column has the wrong type or an impossible value.
     CorruptRow,
+    /// The database or table was temporarily busy or locked (`SQLITE_BUSY` or
+    /// `SQLITE_LOCKED`, including extended codes).
+    ///
+    /// Errors already converted through [`StorageError`] at startup (such as
+    /// `Repository::open` or `Repository::new`) cannot be reclassified here because
+    /// `StorageError` erases the underlying SQLite error code.
+    Busy,
     /// Underlying storage failure (code from the storage layer).
     Storage(StorageError),
 }
@@ -55,6 +62,7 @@ impl RepoError {
     pub fn code(&self) -> &'static str {
         match self {
             RepoError::CorruptRow => "corrupt_row",
+            RepoError::Busy => "storage_busy",
             RepoError::Storage(e) => e.code(),
         }
     }
@@ -75,8 +83,23 @@ impl From<StorageError> for RepoError {
 }
 
 impl From<rusqlite::Error> for RepoError {
-    fn from(_: rusqlite::Error) -> Self {
-        RepoError::Storage(StorageError::Sqlite)
+    /// Maps only `SqliteFailure` with primary code `DatabaseBusy` or `DatabaseLocked`
+    /// (including extended forms of those primaries) to [`RepoError::Busy`].
+    ///
+    /// Errors already converted through [`StorageError`] at startup cannot be
+    /// reclassified here because `StorageError` erases the raw SQLite error code.
+    fn from(err: rusqlite::Error) -> Self {
+        match err {
+            rusqlite::Error::SqliteFailure(failure, _)
+                if matches!(
+                    failure.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) =>
+            {
+                RepoError::Busy
+            }
+            _ => RepoError::Storage(StorageError::Sqlite),
+        }
     }
 }
 
@@ -567,6 +590,7 @@ mod tests {
         blocker.execute_batch("ROLLBACK").unwrap();
         drop(blocker);
 
+        assert_eq!(err, RepoError::Busy);
         assert_eq!(err.code(), "storage_busy");
         assert_eq!(format!("{err}"), "storage_busy");
         assert!(!repo.load(GUILD).unwrap().unwrap().reminded);
@@ -591,6 +615,7 @@ mod tests {
                 rusqlite::ffi::Error::new(rc),
                 None,
             ));
+            assert_eq!(err, RepoError::Busy, "rc={rc}");
             assert_eq!(err.code(), "storage_busy", "rc={rc}");
             let shown = format!("{err:?} {err}");
             assert!(!shown.contains("SELECT"), "{shown}");
