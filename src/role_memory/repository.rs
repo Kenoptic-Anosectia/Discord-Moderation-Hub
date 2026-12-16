@@ -139,6 +139,34 @@ impl std::fmt::Debug for DueBatch {
     }
 }
 
+/// Opaque keyset cursor for [`Repository::due_after`]. `Debug` hides all row values.
+#[derive(Clone, PartialEq)]
+pub struct DueCursor;
+
+impl std::fmt::Debug for DueCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DueCursor").finish_non_exhaustive()
+    }
+}
+
+/// One page from [`Repository::due_after`].
+#[derive(Clone, Default, PartialEq)]
+pub struct DuePage {
+    /// Rows examined in this page, split into purge keys, corrupt users, and counts.
+    pub batch: DueBatch,
+    /// Continuation cursor when more rows remain for this guild after this page.
+    pub next: Option<DueCursor>,
+}
+
+impl std::fmt::Debug for DuePage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DuePage")
+            .field("batch", &self.batch)
+            .field("has_next", &self.next.is_some())
+            .finish()
+    }
+}
+
 /// Apply the role-memory migration. NOT called at startup by RJ2.
 pub fn migrate(conn: &mut Connection) -> Result<u32, StorageError> {
     storage::migrate(conn, FEATURE, MIGRATIONS)
@@ -359,6 +387,20 @@ impl<'a> Repository<'a> {
         batch.purge = sweep.purge;
         batch.clock_anomalies = sweep.clock_anomalies;
         Ok(batch)
+    }
+
+    /// Minimal non-fixing stub for behavioural RED tests: delegates to `due` with `next: None`.
+    pub fn due_after(
+        &self,
+        guild: u64,
+        now: i64,
+        limit: u32,
+        after: Option<&DueCursor>,
+        settings: &RoleMemorySettings,
+    ) -> Result<DuePage, RepoError> {
+        let _ = after;
+        let batch = self.due(guild, now, limit, settings)?;
+        Ok(DuePage { batch, next: None })
     }
 
     /// Deletes the given keys in one transaction: all or nothing on a storage error. Each key
@@ -1191,6 +1233,206 @@ mod tests {
                     repo.load(g, u).unwrap().as_ref(),
                     model.get(&(g, u)).map(|m| &m.0)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn r3_corrupt_prefix_must_not_hide_later_expired_row() {
+        let c = conn();
+        let repo = Repository::new(&c);
+        let s = settings(None);
+        raw(
+            &c,
+            G1,
+            &U1.to_string(),
+            txt("not-roles"),
+            txt("left"),
+            Value::Integer(T0),
+        );
+        let later = rec(G1, U2, &[9], T0 + 10, SavedKind::Left);
+        assert_eq!(repo.save(&later), Ok(SaveOutcome::Inserted));
+        let now = T0 + 10 + TTL + 5;
+
+        let first = repo.due_after(G1, now, 1, None, &s).unwrap();
+        assert!(first.batch.purge.is_empty());
+        assert_eq!(first.batch.corrupt, vec![U1]);
+        assert!(first.next.is_some());
+
+        let second = repo.due_after(G1, now, 1, first.next.as_ref(), &s).unwrap();
+        assert_eq!(second.batch.purge, vec![PurgeKey::observing(&later)]);
+        assert!(second.batch.corrupt.is_empty());
+        assert_eq!(second.next, None);
+
+        // Corrupt row remains stored; purging the second page deletes only the valid expired row.
+        assert_eq!(repo.count(G1), Ok(2));
+        assert_eq!(repo.load(G1, U1), Err(RepoError::CorruptRow));
+        assert_eq!(repo.load(G1, U2).unwrap().as_ref(), Some(&later));
+        assert_eq!(repo.purge(G1, &second.batch.purge), Ok(1));
+        assert_eq!(repo.count(G1), Ok(1));
+        assert_eq!(repo.load(G1, U1), Err(RepoError::CorruptRow));
+    }
+
+    #[test]
+    fn due_after_reaches_later_row_when_page_still_has_room() {
+        let c = conn();
+        let repo = Repository::new(&c);
+        let s = settings(None);
+        raw(
+            &c,
+            G1,
+            &U1.to_string(),
+            txt("not-roles"),
+            txt("left"),
+            Value::Integer(T0),
+        );
+        let later = rec(G1, U2, &[9], T0 + 10, SavedKind::Left);
+        assert_eq!(repo.save(&later), Ok(SaveOutcome::Inserted));
+        let now = T0 + 10 + TTL + 5;
+
+        let page = repo.due_after(G1, now, 10, None, &s).unwrap();
+        assert_eq!(page.batch.corrupt, vec![U1]);
+        assert_eq!(page.batch.purge, vec![PurgeKey::observing(&later)]);
+        assert_eq!(page.next, None);
+        assert_eq!(repo.count(G1), Ok(2));
+    }
+
+    #[test]
+    fn due_after_advances_across_corrupt_prefix_of_max_batch() {
+        let c = conn();
+        let repo = Repository::new(&c);
+        let s = settings(None);
+        for i in 0..u64::from(MAX_BATCH) {
+            let user = if i % 2 == 0 {
+                (10_000 + i).to_string()
+            } else {
+                format!("bad-{i}")
+            };
+            raw(
+                &c,
+                G1,
+                &user,
+                txt("not-roles"),
+                txt("left"),
+                Value::Integer(T0 + i as i64),
+            );
+        }
+        let later = rec(
+            G1,
+            99_999,
+            &[4],
+            T0 + i64::from(MAX_BATCH) + 1,
+            SavedKind::Kicked,
+        );
+        assert_eq!(repo.save(&later), Ok(SaveOutcome::Inserted));
+        let now = T0 + i64::from(MAX_BATCH) + 1 + TTL + 5;
+
+        let first = repo.due_after(G1, now, MAX_BATCH, None, &s).unwrap();
+        assert!(first.batch.purge.is_empty());
+        assert_eq!(
+            first.batch.corrupt.len() + first.batch.unkeyed_corrupt,
+            MAX_BATCH as usize
+        );
+        assert!(first.next.is_some());
+
+        let second = repo
+            .due_after(G1, now, u32::MAX, first.next.as_ref(), &s)
+            .unwrap();
+        assert_eq!(second.batch.purge, vec![PurgeKey::observing(&later)]);
+        assert!(second.batch.corrupt.is_empty());
+        assert_eq!(second.batch.unkeyed_corrupt, 0);
+        assert_eq!(second.next, None);
+        assert_eq!(repo.count(G1), Ok(u64::from(MAX_BATCH) + 1));
+    }
+
+    #[test]
+    fn due_after_rejects_zero_guild_and_mismatched_cursor_guild() {
+        let c = conn();
+        let repo = Repository::new(&c);
+        let s = settings(None);
+        assert_eq!(
+            repo.due_after(0, NOW, 1, None, &s).unwrap_err(),
+            RepoError::InvalidInput
+        );
+        repo.save(&rec(G1, U1, &[3], T0, SavedKind::Left)).unwrap();
+        repo.save(&rec(G1, U2, &[4], T0 + 1, SavedKind::Left))
+            .unwrap();
+        repo.save(&rec(G2, U1, &[5], T0, SavedKind::Left)).unwrap();
+        let now = T0 + TTL + 10;
+
+        let first = repo.due_after(G1, now, 1, None, &s).unwrap();
+        let cursor = first.next.as_ref().unwrap();
+        assert_eq!(
+            repo.due_after(G2, now, 1, Some(cursor), &s).unwrap_err(),
+            RepoError::InvalidInput
+        );
+        assert_eq!(
+            repo.due_after(G2, now, 0, Some(cursor), &s).unwrap_err(),
+            RepoError::InvalidInput
+        );
+        // Guild isolation: G2's row is never returned when continuing G1.
+        let second = repo.due_after(G1, now, 10, Some(cursor), &s).unwrap();
+        assert_eq!(second.batch.purge.len(), 1);
+        assert_eq!(second.batch.purge[0].user, U2);
+        assert_eq!(second.next, None);
+    }
+
+    #[test]
+    fn due_after_zero_limit_returns_empty_without_cursor() {
+        let c = conn();
+        let repo = Repository::new(&c);
+        let s = settings(None);
+        repo.save(&rec(G1, U1, &[3], T0, SavedKind::Left)).unwrap();
+        let page = repo.due_after(G1, T0 + TTL + 5, 0, None, &s).unwrap();
+        assert_eq!(page.batch, DueBatch::default());
+        assert_eq!(page.next, None);
+    }
+
+    #[test]
+    fn due_after_tiebreaks_equal_saved_at_by_user_length_and_lex_order() {
+        let c = conn();
+        let repo = Repository::new(&c);
+        let s = settings(None);
+        raw(&c, G1, "9", txt("bad"), txt("left"), Value::Integer(T0));
+        raw(&c, G1, "10", txt("bad"), txt("left"), Value::Integer(T0));
+        let expired = rec(G1, 11, &[3], T0, SavedKind::Left);
+        repo.save(&expired).unwrap();
+        let now = T0 + TTL + 5;
+
+        let p1 = repo.due_after(G1, now, 1, None, &s).unwrap();
+        assert_eq!(p1.batch.corrupt, vec![9]);
+        assert!(p1.next.is_some());
+
+        let p2 = repo.due_after(G1, now, 1, p1.next.as_ref(), &s).unwrap();
+        assert_eq!(p2.batch.corrupt, vec![10]);
+        assert!(p2.next.is_some());
+
+        let p3 = repo.due_after(G1, now, 1, p2.next.as_ref(), &s).unwrap();
+        assert_eq!(p3.batch.purge, vec![PurgeKey::observing(&expired)]);
+        assert_eq!(p3.next, None);
+    }
+
+    #[test]
+    fn due_after_debug_hides_ids_and_sql() {
+        let c = conn();
+        let repo = Repository::new(&c);
+        let s = settings(None);
+        repo.save(&rec(G1, 777_123_456, &[888_654_321], T0, SavedKind::Left))
+            .unwrap();
+        repo.save(&rec(
+            G1,
+            777_123_457,
+            &[888_654_322],
+            T0 + 1,
+            SavedKind::Left,
+        ))
+        .unwrap();
+        let page = repo.due_after(G1, T0 + TTL + 10, 1, None, &s).unwrap();
+        let cursor = page.next.as_ref().unwrap();
+        let text = [format!("{page:?}"), format!("{cursor:?}")];
+        for t in &text {
+            for needle in ["777", "888", "role_memory", "SELECT", &T0.to_string()] {
+                assert!(!t.contains(needle), "{t} contains {needle}");
             }
         }
     }
