@@ -500,12 +500,15 @@ fn missing_job_error(conn: &Connection, id: i64) -> Result<QueueError, QueueErro
     })
 }
 
-/// `running` -> `done`. Refused (`NotRunning`/`NotFound`) for any other state.
-pub fn complete(conn: &Connection, id: i64, now: i64) -> Result<(), QueueError> {
+/// `running` -> `done` for the run that was claimed with `attempts` (the value
+/// in [`ClaimedJob::attempts`]). Refused (`NotRunning`/`NotFound`) for any other
+/// state, and `NotRunning` when the row is `running` under a different claim.
+pub fn complete_run(conn: &Connection, id: i64, attempts: i64, now: i64) -> Result<(), QueueError> {
     check_time(now)?;
     let n = conn.execute(
-        "UPDATE jobs SET state = 'done', updated_at = ?2 WHERE id = ?1 AND state = 'running'",
-        params![id, now],
+        "UPDATE jobs SET state = 'done', updated_at = ?2 \
+         WHERE id = ?1 AND state = 'running' AND attempts = ?3",
+        params![id, now, attempts],
     )?;
     if n == 1 {
         Ok(())
@@ -514,11 +517,37 @@ pub fn complete(conn: &Connection, id: i64, now: i64) -> Result<(), QueueError> 
     }
 }
 
-/// Record a failed run of a `running` job. Retry (back to `pending` at
-/// `now + backoff`) while claims used `< max_attempts`; otherwise `failed`.
-/// The retry decision comes from the per-job `attempts` count, not from the
-/// error code. A `code` that is not `[a-z0-9_]{1,48}` is stored as
-/// [`CODE_INVALID_CODE`] so a bad code cannot leave the job stuck running.
+/// `running` -> `done` for whatever run is current. For callers that never
+/// held a claim (tests, tools): it takes the row's present `attempts`, so it
+/// cannot tell an old run from a new one. A runner must use [`complete_run`].
+pub fn complete(conn: &Connection, id: i64, now: i64) -> Result<(), QueueError> {
+    check_time(now)?;
+    let attempts = running_attempts(conn, id)?;
+    complete_run(conn, id, attempts, now)
+}
+
+/// The `attempts` of a row that is `running`; `NotRunning`/`NotFound` otherwise.
+fn running_attempts(conn: &Connection, id: i64) -> Result<i64, QueueError> {
+    let attempts: Option<i64> = conn
+        .query_row(
+            "SELECT attempts FROM jobs WHERE id = ?1 AND state = 'running'",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match attempts {
+        Some(a) => Ok(a),
+        None => Err(missing_job_error(conn, id)?),
+    }
+}
+
+/// Record a failed run of a `running` job, for any run that is current. Like
+/// [`complete`], for callers that never held a claim; see [`fail_run`].
+/// Retry (back to `pending` at `now + backoff`) while claims used
+/// `< max_attempts`; otherwise `failed`. The retry decision comes from the
+/// per-job `attempts` count, not from the error code. A `code` that is not
+/// `[a-z0-9_]{1,48}` is stored as [`CODE_INVALID_CODE`] so a bad code cannot
+/// leave the job stuck running.
 pub fn fail(
     conn: &Connection,
     id: i64,
@@ -526,16 +555,35 @@ pub fn fail(
     now: i64,
     policy: &RetryPolicy,
 ) -> Result<FailOutcome, QueueError> {
-    fail_after(conn, id, code, now, policy, 0, false).map(|(outcome, _)| outcome)
+    policy.validate()?;
+    check_time(now)?;
+    let attempts = running_attempts(conn, id)?;
+    fail_run(conn, id, attempts, code, now, policy)
+}
+
+/// [`fail`] for the run that was claimed with `attempts`: a stale call from an
+/// earlier claim of the same job is refused with `NotRunning` and changes
+/// nothing.
+pub fn fail_run(
+    conn: &Connection,
+    id: i64,
+    attempts: i64,
+    code: &str,
+    now: i64,
+    policy: &RetryPolicy,
+) -> Result<FailOutcome, QueueError> {
+    fail_after(conn, id, attempts, code, now, policy, 0, false).map(|(outcome, _)| outcome)
 }
 
 pub(super) const CODE_OUTCOME_UNKNOWN: &str = "job_outcome_unknown";
 
-/// Like `fail`, but honors Retry-After and can preserve an unresolved effect.
+/// Like `fail_run`, but honors Retry-After and can preserve an unresolved effect.
 /// The second return value says whether exhaustion abandoned an uncertain job.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn fail_after(
     conn: &Connection,
     id: i64,
+    run_attempts: i64,
     code: &str,
     now: i64,
     policy: &RetryPolicy,
@@ -546,12 +594,12 @@ pub(super) fn fail_after(
     check_time(now)?;
     let row = conn
         .query_row(
-            "SELECT attempts, last_error_code FROM jobs WHERE id = ?1 AND state = 'running'",
+            "SELECT last_error_code FROM jobs WHERE id = ?1 AND state = 'running'",
             [id],
-            |r| Ok((r.get::<_, i64>(0)?, text_col(r, 1)?)),
+            |r| text_col(r, 0),
         )
         .optional()?;
-    let Some((attempts, previous)) = row else {
+    let Some(previous) = row else {
         return Err(missing_job_error(conn, id)?);
     };
     let uncertain = track_uncertainty
@@ -563,11 +611,14 @@ pub(super) fn fail_after(
     } else {
         CODE_INVALID_CODE
     };
+    // The run's own claim count, as handed out by `claim_due`. It is never
+    // re-read from the row: that would adopt a newer claim's count.
+    let attempts = run_attempts;
     let exhausted = attempts >= i64::from(policy.max_attempts);
     let due_at = now.saturating_add(policy.backoff_secs(attempts).max(min_delay_secs));
-    // `attempts = ?3` makes this a CAS on the run we just read: if the row
-    // changed between the read and this write, nothing is updated. It does not
-    // identify the worker: a stale `fail` from an earlier run is not detectable.
+    // `attempts = ?3` binds this write to the claim that produced it: a stale
+    // `fail` from an earlier claim of the same job matches no row and is
+    // refused, whatever state the row is in now.
     let n = if exhausted {
         conn.execute(
             "UPDATE jobs SET state = ?5, last_error_code = ?4, updated_at = ?2 \
@@ -1080,6 +1131,172 @@ mod tests {
         assert_eq!(get(&c, id).unwrap().unwrap().updated_at, 7);
         assert_eq!(complete(&c, 9999, 8), Err(QueueError::NotFound));
         assert!(claim_due(&c, 100, 10).unwrap().claimed.is_empty());
+    }
+
+    // ---- acknowledgements are bound to the claim that produced them ----
+
+    /// Another process starts on the same file, runs the startup reconcile
+    /// (which requeues the running job) and claims it again: the job is now
+    /// `running` under a new claim. Returns that new claim.
+    fn second_claim(c: &Connection, now: i64) -> ClaimedJob {
+        let rep = reconcile_after_restart(c, now, TABLE, &D).unwrap();
+        assert_eq!(rep.entries.len(), 1);
+        let mut batch = claim_due(c, now, 1).unwrap();
+        assert_eq!(batch.claimed.len(), 1);
+        batch.claimed.remove(0)
+    }
+
+    /// The whole row as stored, to prove a refused ack changed nothing.
+    fn row_of(c: &Connection, id: i64) -> (JobState, i64, i64, Option<String>) {
+        let v = get(c, id).unwrap().unwrap();
+        (v.state, v.attempts, v.updated_at, v.last_error_code)
+    }
+
+    /// JB-1a: a late `complete` from the earlier claim must not finish the
+    /// newer claim's run.
+    #[test]
+    fn jb1a_stale_complete_does_not_finish_another_runs_job() {
+        let c = mem();
+        let id = created(&c, "rerun", "k1", 0, 0);
+        let first = claim_due(&c, 0, 1).unwrap().claimed.remove(0);
+        assert_eq!(first.attempts, 1);
+        let second = second_claim(&c, 5);
+        assert_eq!(second.attempts, 2);
+        let before = row_of(&c, id);
+        assert_eq!(
+            complete_run(&c, id, first.attempts, 6),
+            Err(QueueError::NotRunning)
+        );
+        assert_eq!(row_of(&c, id), before, "the stale ack changed the row");
+        assert_eq!(before.0, JobState::Running);
+        // The run that owns the claim can still acknowledge.
+        complete_run(&c, id, second.attempts, 7).unwrap();
+        assert_eq!(state_of(&c, id), JobState::Done);
+    }
+
+    /// JB-1b: a late retryable `fail` from the earlier claim must not put the
+    /// newer claim's still-running job back to `pending`.
+    #[test]
+    fn jb1b_stale_fail_does_not_requeue_a_job_another_run_is_running() {
+        let c = mem();
+        let id = created(&c, "rerun", "k1", 0, 0);
+        let first = claim_due(&c, 0, 1).unwrap().claimed.remove(0);
+        let second = second_claim(&c, 5);
+        let before = row_of(&c, id);
+        assert_eq!(
+            fail_run(&c, id, first.attempts, "unavailable", 6, &D),
+            Err(QueueError::NotRunning)
+        );
+        assert_eq!(row_of(&c, id), before, "the stale ack changed the row");
+        assert!(
+            claim_due(&c, 6 + 3600, 1).unwrap().claimed.is_empty(),
+            "no third claim may start while the second run is running"
+        );
+        // The run that owns the claim keeps its own attempts count.
+        assert_eq!(
+            fail_run(&c, id, second.attempts, "unavailable", 7, &D),
+            Ok(FailOutcome::Retry {
+                due_at: 7 + 60,
+                attempts: 2
+            })
+        );
+    }
+
+    /// The exhausted branch is its own statement: a stale `fail` whose claim
+    /// count would exhaust the policy must not mark the newer run `failed`.
+    #[test]
+    fn stale_fail_that_would_exhaust_does_not_fail_another_runs_job() {
+        let one_shot = RetryPolicy {
+            base_secs: 1,
+            cap_secs: 1,
+            max_attempts: 1,
+        };
+        let c = mem();
+        let id = created(&c, "rerun", "k1", 0, 0);
+        let first = claim_due(&c, 0, 1).unwrap().claimed.remove(0);
+        let second = second_claim(&c, 5);
+        let before = row_of(&c, id);
+        assert_eq!(
+            fail_run(&c, id, first.attempts, "unavailable", 6, &one_shot),
+            Err(QueueError::NotRunning)
+        );
+        assert_eq!(row_of(&c, id), before, "the stale ack changed the row");
+        assert_eq!(before.0, JobState::Running);
+        assert_eq!(
+            fail_run(&c, id, second.attempts, "unavailable", 7, &one_shot),
+            Ok(FailOutcome::Failed { attempts: 2 })
+        );
+        assert_eq!(state_of(&c, id), JobState::Failed);
+    }
+
+    /// Only the exact claim count matches: neither an older nor a newer count
+    /// acknowledges (so the compare is `=`, not an ordering).
+    #[test]
+    fn an_ack_must_carry_exactly_the_claim_count() {
+        let c = mem();
+        let id = created(&c, "rerun", "k1", 0, 0);
+        let run = claim_due(&c, 0, 1).unwrap().claimed.remove(0);
+        assert_eq!(run.attempts, 1);
+        let before = row_of(&c, id);
+        for wrong in [0, 2, 3] {
+            assert_eq!(
+                complete_run(&c, id, wrong, 1),
+                Err(QueueError::NotRunning),
+                "complete with {wrong}"
+            );
+            assert_eq!(
+                fail_run(&c, id, wrong, "e", 1, &D),
+                Err(QueueError::NotRunning),
+                "retry fail with {wrong}"
+            );
+            let one_shot = RetryPolicy {
+                base_secs: 1,
+                cap_secs: 1,
+                max_attempts: 1,
+            };
+            assert_eq!(
+                fail_run(&c, id, wrong, "e", 1, &one_shot),
+                Err(QueueError::NotRunning),
+                "exhausting fail with {wrong}"
+            );
+        }
+        assert_eq!(row_of(&c, id), before);
+        complete_run(&c, id, run.attempts, 2).unwrap();
+        assert_eq!(state_of(&c, id), JobState::Done);
+    }
+
+    /// The attempt-bound calls keep every check the unbound ones have.
+    #[test]
+    fn bound_ack_keeps_the_state_missing_row_and_time_checks() {
+        let c = mem();
+        let id = created(&c, "rerun", "k1", 0, 0);
+        // pending, not running
+        assert_eq!(complete_run(&c, id, 0, 1), Err(QueueError::NotRunning));
+        assert_eq!(fail_run(&c, id, 0, "e", 1, &D), Err(QueueError::NotRunning));
+        // no such row
+        assert_eq!(complete_run(&c, 9999, 1, 1), Err(QueueError::NotFound));
+        assert_eq!(fail_run(&c, 9999, 1, "e", 1, &D), Err(QueueError::NotFound));
+        // negative time is refused before anything is written
+        let run = claim_due(&c, 0, 1).unwrap().claimed.remove(0);
+        assert_eq!(
+            complete_run(&c, id, run.attempts, -1),
+            Err(QueueError::InvalidTime)
+        );
+        assert_eq!(
+            fail_run(&c, id, run.attempts, "e", -1, &D),
+            Err(QueueError::InvalidTime)
+        );
+        assert_eq!(state_of(&c, id), JobState::Running);
+        // already done
+        complete_run(&c, id, run.attempts, 2).unwrap();
+        assert_eq!(
+            complete_run(&c, id, run.attempts, 3),
+            Err(QueueError::NotRunning)
+        );
+        assert_eq!(
+            fail_run(&c, id, run.attempts, "e", 3, &D),
+            Err(QueueError::NotRunning)
+        );
     }
 
     // ---- retry / backoff ----
