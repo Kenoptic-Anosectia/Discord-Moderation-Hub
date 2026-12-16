@@ -3213,6 +3213,39 @@ mod member_race_tests {
     }
 
     #[tokio::test]
+    async fn a_lost_settle_keeps_the_roles_of_the_level_the_xp_still_reaches() {
+        let (env, p) = file_env("repair-partial", Mode::Live);
+        member_at_level_two(&env).await;
+        // The rival lowers XP only to level 1 and leaves every role alone: the repair must
+        // revoke R3 (above the reached level) and keep R1 and R2 (at or below it).
+        let roles = HookedRoles::new(&env.world, 0, 0).with_hook(move |_| {
+            let mut rival = Repository::open(&p, &[]).unwrap();
+            assert!(rival
+                .remove_xp(&RemoveWrite {
+                    guild: HOME,
+                    user: U1,
+                    expected_xp: 30,
+                    new_xp: 25,
+                })
+                .unwrap());
+            assert!(rival
+                .settle_level(&SettleWrite {
+                    guild: HOME,
+                    user: U1,
+                    expected_level: 2,
+                    new_level: 1,
+                })
+                .unwrap());
+        });
+        award_report(runtime_with(&env, &roles).on_message(&event(U1)).await);
+        assert_eq!(
+            env.world.with(|w| w.revoke_calls.clone()),
+            vec![(U1, vec![R3])]
+        );
+        assert_eq!(env.world.held(U1), vec![R1, R2]);
+    }
+
+    #[tokio::test]
     async fn a_denied_repair_revoke_alerts_and_is_counted() {
         let (env, p) = file_env("repair-denied", Mode::Live);
         member_at_level_two(&env).await;
