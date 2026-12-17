@@ -28,6 +28,9 @@ holds no Discord types, and runs no migration at startup: nothing calls `migrate
   first, and passes them to `policy::sweep_expired`; the repository has no expiry arithmetic.
   Age equal to the TTL is kept, one second more is due; a row saved after `now` is a clock
   anomaly and is never purged. `settings` was added to the card's signature (the TTL).
+- `due_after(guild, now, limit, after, settings)` (`src/role_memory/repository.rs`) returns
+  `DuePage { batch, next }`, using keyset `(saved_at, length(user), user)` so a sweep can
+  continue past a non-actionable or corrupt page (`due` calls `due_after(..., None, settings)`).
 - Corrupt rows do not poison a batch: `DueBatch.corrupt` lists their user ids and
   `unkeyed_corrupt` counts rows whose user key is unreadable. Never deleted by `due`.
 - `purge(guild, keys)`: one transaction. A `PurgeKey` (built only by `PurgeKey::observing`)
@@ -47,7 +50,9 @@ holds no Discord types, and runs no migration at startup: nothing calls `migrate
   `saved_at`, or damage is spared. A 64-bit collision is possible in theory only.
 - Safety against other connections rests on SQLite transaction locking: a busy or stale
   snapshot is a `Storage` error, never a wrong delete. No multi-connection test ran.
-- A page full of old corrupt rows blocks later valid ones; the runtime needs a recovery step.
+- `due` (with `after = None`) reads only the first page; callers must pass `DuePage.next` to
+  `due_after` to advance past a non-actionable page. Not wired into the running bot (`main.rs`
+  declares `mod role_memory;` only).
 - Unreadable user keys cannot be addressed through the u64-keyed `forget`.
 
 ## History: RED to GREEN test differences (round 1, 0c12c4d to e86b2c0)
@@ -62,7 +67,8 @@ its GREEN commit leaves the test module byte-identical to its RED commit.
 
 ## Tests
 
-In-memory SQLite, 25 tests: extreme round trip, upsert, guild isolation, forget, caps
+In-memory SQLite, 32 tests in `src/role_memory/repository.rs`: extreme round trip, upsert,
+guild isolation, forget, caps
 (0/1/499/500/501), exact TTL edge, stale and same-second purge, damage between `due` and
 `purge` (7 shapes), mixed batch, rollback and retry, digest known answers, 15 corrupt shapes,
 migration twice, sentinels, a seeded 20,000-operation model sweep. Round 2 RED: 6 of 25 fail.

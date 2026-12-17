@@ -18,10 +18,12 @@ with empty allowed mentions. It updates the count in the existing embed, not the
   skipped, not treated as deleted. Cleanup uses the tracked source channel even if it has
   become excluded. The rotating sweep checks at most 25 rows total per invocation: Posted
   rows created in the last 7 days and Pending attempts at least 10 minutes old.
-- A `Post` claims a Pending row before I/O. If a worker crashes, reconcile searches up to
-  100 recent board messages for the bot's own embed with the exact canonical source footer.
-  Adopt a match before deciding again, including on deletion. A covered miss waits until
-  10 minutes; any new claim replaces the old one atomically. Lookup failure never sends blind.
+- `Runtime::lock_source` (`src/starboard/runtime.rs`) takes a process-wide per-`(guild, id)`
+  mutex (`SourceLocks::acquire`) before reading reactions and drops it before board I/O.
+- `Runtime::post` claims a Pending row before I/O. If `Repository::finish_post` loses its
+  claim, `Runtime::discard_untracked_board` deletes the extra copy (errors propagate). If
+  `Repository::finish_edit` loses its claim, `Repository::clear_shown_count`
+  (`src/starboard/repository.rs`) clears `shown_count` on `posted` rows for a later sweep.
 - Reconcile is best effort over the last 100 board posts. If the page cannot cover the
   attempt, `starboard_reconcile_gap` is alerted once for that attempt and it stays Pending
   unless a later lookup finds the copy. Wiring must verify current board history permissions.
@@ -57,7 +59,8 @@ were caught by the lifecycle, persist-before-send, SQLite CAS, retry-edge and re
 
 Tests use SQLite with synthetic data, fake ports and injected time. The bounded sweep cannot
 find old missed deletions outside its seven-day Posted window. A delete during an ambiguous
-in-flight post may need a later event or sweep. This does not provide exactly-once delivery
-if Discord's visible history is incomplete or a request arrives after the grace window.
+in-flight post may need a later event or sweep. `SourceLocks` is process-wide only: a second
+process has its own map and can still write a stale count. This does not provide exactly-once
+delivery if Discord history is incomplete.
 No command, feature registration, event wiring, live Discord call, production migration, or
 bot startup. Nothing calls this runtime from `main.rs`.

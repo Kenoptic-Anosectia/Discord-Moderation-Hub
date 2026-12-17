@@ -83,6 +83,15 @@ reached.
   * `release` (needs `confirm=true`, `reason`) — frees the slot of a reserved/creating/recovery
     ticket that has NO linked channel and no matching remote candidate; audited with actor and
     reason. Refused for any channel-linked ticket.
+* Startup reconcile (`closer::reconcile` in `src/tickets/closer.rs`) mints a fresh per-run
+  token via `Repository::mint_close_token` (`reconcile-{ticket}-{now}-{random}`), never a fixed
+  token. `Repository::resume_close` (`src/tickets/repository_close.rs`) refuses a takeover whose
+  token matches the `close_token` already stored on the row, and `Repository::release_lease`
+  clears `lease_until` only while `status IN (IN_CLOSE)`.
+* `Repository::nonterminal` (`src/tickets/repository_close.rs`) returns `Nonterminal { rows,
+  unreadable }`; unreadable rows are skipped and `reconcile` adds `scan.unreadable` to
+  `Report::unresolved` so the opening gate stays closed. `Repository::recovery_attach` treats
+  only `SQLITE_CONSTRAINT_UNIQUE` (2067) as `Ok(false)` and propagates other engine errors.
 * Startup reconcile reports and holds slots: active tickets with an Unknown probe and any
   reserved/creating/recovery row count as unresolved; opening requires `OPENING_APPROVED`
   (false) AND a clean report (`runtime::permitted(approved)`, tested for approval true/false with

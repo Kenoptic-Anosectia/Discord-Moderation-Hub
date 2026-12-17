@@ -14,14 +14,25 @@
    immediately and legacy `RunAgain` jobs retry on interruption, with the existing stable codes.
    A `RunAgain` kind opting into `track_uncertainty` retries interruptions as unconfirmed effects,
    and unresolved effects end `abandoned` rather than `failed`. See JOB-RETRY.md for Flash tests.
-5. Nothing due: sleep until the next pending `due_at`, but at most `max_poll`, or until `WakeHandle::wake()`. The wake is `Notify::notify_one` (a permit is kept if the runner is not waiting; not separately tested). Time is injected; `sleep_until` takes an absolute deadline. A due job that cannot be claimed (another claimer won it) is looked at again one second later, never in a tight loop (test: a trigger makes every claim lose, frozen clock, one sleep). Database errors on claim or acknowledgement: retried after a 1 s sleep. A result that cannot be written is kept and retried; on shutdown it is listed in `left_running`. An acknowledgement the queue refuses (the job was no longer `running`) is counted in `RunSummary::refused_acks`.
+5. Nothing due: sleep until the next pending `due_at`, but at most `max_poll`, or until
+   `WakeHandle::wake()`. The wake is `Notify::notify_one` (a permit is kept if the runner is not
+   waiting; not separately tested). Time is injected; `sleep_until` takes an absolute deadline.
+   A due job that cannot be claimed (another claimer won it) is looked at again one second later,
+   never in a tight loop (test: a trigger makes every claim lose, frozen clock, one sleep).
+   Database errors on claim or acknowledgement: retried after a 1 s sleep. A result that cannot
+   be written is kept and retried; on shutdown it is listed in `left_running`. `Runner::dispatch`
+   stores `ClaimedJob::attempts` on `InFlight`/`Ack` (`src/jobs/runner.rs`),
+   and `Runner::write_ack` passes it to `queue::complete_run` and `queue::fail_after`
+   (`run_attempts`). A stale ack after takeover returns `QueueError::NotRunning` and increments
+   `RunSummary::refused_acks` without affecting the newer claim.
 6. Shutdown: stops claiming, waits `shutdown_grace` for in-flight handlers, writes final results,
    then aborts the rest. Their rows stay `running` (`RunSummary::left_running`); the next `start`
    applies the kind's restart policy and remaining claim budget. A final observer is awaited inline
    for up to `handler_timeout` per yielding callback, in addition to acknowledgement I/O.
 7. Errors, `RunSummary` and `last_error_code` carry stable codes and job ids only. `HandlerError` holds a `&'static str`, so a handler cannot put runtime text into it; a code that is not `[a-z0-9_]{1,48}` is stored as `invalid_error_code`.
 
-## KJ2 tests (34 in `runner.rs`, files under `target/kj2-tests/`; KJ3 in JOB-RETRY.md)
+## KJ2 tests (39 in `runner.rs`, files under `target/kj2-tests/`; KJ3 in JOB-RETRY.md;
+includes 3 stale-claim ack tests after takeover)
 Due order with ties and the `due_at == now+1` boundary, backoff 30/60 s then `failed`, unknown kind (one, and seven rows on a frozen clock), malformed payload/kind rows, panic (text not in the summary), at-most-once panic, concurrency 1/2/5 reaches and never exceeds N (12 jobs, multi-thread runtime), empty queue (fake clock: no wake-ups until time moves), exact sleep-until-due, wake vs no wake, no spin when the claim always loses, handler timeout (RunAgain retried with backoff, AtMostOnce terminal, the `ok` job runs after the hung one times out, a handler that finishes in time is untouched), shutdown with a stuck handler then restart (file DB), shutdown inside the grace period, a failed acknowledgement retried (SQL trigger), a refused acknowledgement counted, DB closed -> `db_closed`, registry kinds == queue kinds, config bounds with both-side boundary tests for `shutdown_grace` and `handler_timeout` (the literal documented values too), and a liveness test (12 seeded LCG runs x 40 steps: schedule, ok/flaky/fail/panic/hang handlers, restarts; ends with every job terminal, every abandonment reported, the at-most-once hang and panic kinds ran exactly once; a hung job may be `running` only until its timeout).
 RED, round 1: `538df5e` (stubs + 26 tests): 24 failed, 2 passed. RED, round 2: `13882b8` (config/error stubs + new tests): 6 failed (grace and timeout validation, runner refusal, two timeout tests, refused_acks) plus the tightened liveness test; the no-spin and bulk-unknown-kind tests are regression tests that pass on the original code and fail on their mutants. After round-1 GREEN, test-side races were fixed with no assertion weakened.
 Mutations, each made tests fail. Round 1: claim limit `free+1`; at-most-once panic retried; idle sleep shortened to now+1; poll cap removed; reconcile table all `RunAgain`; failed acknowledgement dropped; grace ignored. Round 2: timeout never fires; at-most-once timeout retried; timeout code swapped; timeout doubled; grace maximum +1 s; grace floor 0; timeout validation off; timeout maximum +1 s; refused ack not counted; idle no-spin guard removed (`due.max(now+1)`); claim loop `continue` removed.

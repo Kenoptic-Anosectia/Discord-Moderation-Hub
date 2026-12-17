@@ -16,8 +16,13 @@ registered, no migration runs on a real database, nothing is switched on.
 - Home guild only. Another guild, a DM, or an unset/zero home guild reads and writes nothing.
 - Bots, user 0 and channels the privacy predicate skips (`may_log`) are ignored; a failed bot
   lookup fails closed (no XP).
-- The award is a compare-and-swap on xp AND last_award_at. A lost race re-reads and decides again
-  (five tries, then `contended`). Roles and the post happen only after the write landed.
+- `MemberLocks` (`src/levels/runtime.rs`) provides a process-wide per-`(guild, user)` async
+  lock held by `on_message` (before `is_bot`) and `remove_xp` through `reconcile`; ban/erasure
+  wiring must take the same lock. On a lost award CAS where an earlier read saw a row and the
+  re-read sees `None`, `on_message` stops with `NoSuchMember` (erasure wins, no re-insert).
+- `upsert_award` (update), `remove_xp`, and `settle_level` (`src/levels/repository.rs`) enforce
+  `whole_row_is_valid!` (`xp`, `level`, `last_award_at`), returning `Ok(false)` on damaged rows.
+  If `settle_level` loses, `after_lost_settle` re-reads once and revokes stale reward roles.
 - After each live award the plan runs from the SETTLED level to the reached level, so what is owed
   (shadow period, deferred, failed) is retried by the next award, derived from the row, not from an
   error. Settled only when no role is deferred or failed; a refused role alerts once and settles.
@@ -31,8 +36,8 @@ registered, no migration runs on a real database, nothing is switched on.
   left is hidden by `ranking`, the row is kept. A scan reads at most 1000 rows.
 - A corrupt row (type, negative, level above 1000, bad user key) is `corrupt_row`, never a panic.
 ## Tests and RED evidence
-107 new unit tests (repository 22, runtime 46, command 19, config 14, discord 6), real SQLite (in
-memory, and files under `target/lv2-tests/` for races), fakes for Discord. RED commit `51c461f`
+135 unit tests (`repository.rs` 25, `runtime.rs` 71, `command.rs` 19, `config.rs` 14,
+`discord.rs` 6), real SQLite (memory and `target/lv2-tests/`), fakes for Discord. RED commit
 (scaffold bodies): `101 failed; 69 passed` (64 are LV1; 5 new tests pass on types alone). The 500
 seeded sequences of message, removal, restrict and failure toggles agree with an independent model
 of xp, last award, settled level and held roles, and end converged. Eight simultaneous messages
@@ -54,4 +59,5 @@ check (6), failures settle (6), unanswered role ok (1).
   executor yet), no system `Clock`/`Rng`, no event hook, slash shell, `.env.example` or `main.rs`.
 - Staff status is a flag the caller passes. No voice XP. No timer: owed rewards wait for the
   member's next award. The level-up post is not retried. `forget` erases a row and is not called.
+- `MemberLocks` is one-process only; a second process on the same DB is not excluded.
 - XP above `i64::MAX` is stored as `i64::MAX`. Rank beyond the 1000-row scan shows no position.
