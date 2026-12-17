@@ -1327,3 +1327,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "recovery_tests.rs"]
+mod recovery_tests;
