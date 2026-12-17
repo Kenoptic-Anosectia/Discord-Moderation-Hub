@@ -46,6 +46,13 @@ const MIGRATIONS: &[Migration] = &[
 pub enum RepoError {
     /// A stored column has the wrong type or an impossible value.
     CorruptRow,
+    /// The database or table was temporarily busy or locked (`SQLITE_BUSY` or
+    /// `SQLITE_LOCKED`, including extended codes).
+    ///
+    /// Errors already converted through [`StorageError`] at startup (such as
+    /// `Repository::open` or `Repository::new`) cannot be reclassified here because
+    /// `StorageError` erases the underlying SQLite error code.
+    Busy,
     /// Underlying storage failure (code from the storage layer).
     Storage(StorageError),
 }
@@ -55,6 +62,7 @@ impl RepoError {
     pub fn code(&self) -> &'static str {
         match self {
             RepoError::CorruptRow => "corrupt_row",
+            RepoError::Busy => "storage_busy",
             RepoError::Storage(e) => e.code(),
         }
     }
@@ -75,8 +83,23 @@ impl From<StorageError> for RepoError {
 }
 
 impl From<rusqlite::Error> for RepoError {
-    fn from(_: rusqlite::Error) -> Self {
-        RepoError::Storage(StorageError::Sqlite)
+    /// Maps only `SqliteFailure` with primary code `DatabaseBusy` or `DatabaseLocked`
+    /// (including extended forms of those primaries) to [`RepoError::Busy`].
+    ///
+    /// Errors already converted through [`StorageError`] at startup cannot be
+    /// reclassified here because `StorageError` erases the raw SQLite error code.
+    fn from(err: rusqlite::Error) -> Self {
+        match err {
+            rusqlite::Error::SqliteFailure(failure, _)
+                if matches!(
+                    failure.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) =>
+            {
+                RepoError::Busy
+            }
+            _ => RepoError::Storage(StorageError::Sqlite),
+        }
     }
 }
 
@@ -542,5 +565,88 @@ mod tests {
         drop(repo);
         let repo = Repository::open(path.to_str().unwrap(), &[]).unwrap();
         assert_eq!(repo.load(GUILD), Ok(Some(state())));
+    }
+
+    fn disposable_db_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("skynet-bump-a-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("core.sqlite")
+    }
+
+    #[test]
+    fn a_real_locked_mark_reports_storage_busy_and_leaves_the_row_unmarked() {
+        let path = disposable_db_path("locked-mark");
+        let path_str = path.to_str().unwrap();
+        let mut repo = Repository::open(path_str, &[]).unwrap();
+        let initial = state();
+        repo.save(&initial).unwrap();
+
+        let blocker = storage::open(path_str, &[]).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let err = repo
+            .mark_reminded(GUILD, initial.cycle, initial.next_due_at.unwrap())
+            .unwrap_err();
+        blocker.execute_batch("ROLLBACK").unwrap();
+        drop(blocker);
+
+        assert_eq!(err, RepoError::Busy);
+        assert_eq!(err.code(), "storage_busy");
+        assert_eq!(format!("{err}"), "storage_busy");
+        assert!(!repo.load(GUILD).unwrap().unwrap().reminded);
+
+        drop(repo);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn constructed_busy_and_locked_codes_map_to_busy_with_extended_forms() {
+        let codes = [
+            rusqlite::ffi::SQLITE_BUSY,
+            rusqlite::ffi::SQLITE_LOCKED,
+            rusqlite::ffi::SQLITE_BUSY | (1 << 8),
+            rusqlite::ffi::SQLITE_BUSY | (2 << 8),
+            rusqlite::ffi::SQLITE_LOCKED | (1 << 8),
+        ];
+        for rc in codes {
+            let err = RepoError::from(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rc),
+                None,
+            ));
+            assert_eq!(err, RepoError::Busy, "rc={rc}");
+            assert_eq!(err.code(), "storage_busy", "rc={rc}");
+            let shown = format!("{err:?} {err}");
+            assert!(!shown.contains("SELECT"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn non_busy_errors_do_not_map_to_busy() {
+        let non_busy_sqlite = [
+            rusqlite::ffi::SQLITE_CORRUPT,
+            rusqlite::ffi::SQLITE_NOTADB,
+            rusqlite::ffi::SQLITE_IOERR,
+            rusqlite::ffi::SQLITE_FULL,
+        ];
+        for rc in non_busy_sqlite {
+            let err = RepoError::from(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rc),
+                None,
+            ));
+            assert_eq!(err, RepoError::Storage(StorageError::Sqlite), "rc={rc}");
+            assert_eq!(err.code(), "sqlite_error", "rc={rc}");
+        }
+
+        let non_sqlite = RepoError::from(rusqlite::Error::QueryReturnedNoRows);
+        assert_eq!(non_sqlite, RepoError::Storage(StorageError::Sqlite));
+        assert_eq!(non_sqlite.code(), "sqlite_error");
+
+        assert_eq!(RepoError::CorruptRow.code(), "corrupt_row");
+
+        let pre_erased = RepoError::from(StorageError::Sqlite);
+        assert_eq!(pre_erased, RepoError::Storage(StorageError::Sqlite));
+        assert_eq!(pre_erased.code(), "sqlite_error");
     }
 }
