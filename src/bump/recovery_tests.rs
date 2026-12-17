@@ -393,7 +393,10 @@ impl Rig {
 
     async fn settle(&self, id: i64) {
         let settled = wait_for(
-            || self.job(id).is_some_and(|j| j.state != JobState::Running),
+            || {
+                self.job(id)
+                    .is_some_and(|j| j.attempts >= 1 && j.state != JobState::Running)
+            },
             25,
         )
         .await;
@@ -406,7 +409,16 @@ impl Rig {
 
     async fn drive_to_terminal(&self, runtime: &Arc<BumpRuntime>, id: i64, max_rounds: usize) {
         for _ in 0..max_rounds {
-            self.settle(id).await;
+            let not_running = wait_for(
+                || self.job(id).is_some_and(|j| j.state != JobState::Running),
+                25,
+            )
+            .await;
+            assert!(
+                not_running,
+                "timed out waiting for job {id} to leave running: {:?}",
+                self.job(id)
+            );
             let Some(current) = self.job(id) else {
                 panic!("job {id} disappeared before reaching terminal");
             };
