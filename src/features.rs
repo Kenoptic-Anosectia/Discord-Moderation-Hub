@@ -591,6 +591,9 @@ pub struct FeaturePlan {
     pub embeds: Option<EmbedPlan>,
     pub bump: Option<BumpPlan>,
     pub log_outbox: Option<crate::log_outbox::wiring::Plan>,
+    /// The voice-room shadow (W8-VR-B): present only for a valid `shadow` mode with a usable
+    /// home guild, a category and a hub. `live` is refused, so this is never a live plan.
+    pub voice_rooms: Option<VoiceRoomsPlan>,
     pub staff_alert_channel: Option<u64>,
     /// The home guild (`GUILD_ID`) when it is usable; every optional feature works there only.
     pub home_guild: Option<u64>,
@@ -874,6 +877,7 @@ pub fn plan_features(lookup: &dyn Fn(&str) -> Option<String>, config: &Config) -
     plan_bump(&mut plan, lookup, config.staff_role_id);
     plan_log_outbox(&mut plan, lookup, config);
     plan_log_routing_feature(&mut plan, lookup, config);
+    plan_voice_rooms_feature(&mut plan, lookup, config);
     plan
 }
 
@@ -2217,6 +2221,113 @@ pub fn log_routing_needs_core_db(_plan: &LogRoutingPlan) -> bool {
     false
 }
 
+// ---------------------------------------------------------------------------
+// The voice-room shadow composition (W8-VR-B)
+// ---------------------------------------------------------------------------
+
+/// The voice-room feature, as planned from the settings (W8-VR-B).
+///
+/// The plan exists only for a valid `shadow` mode with a usable home guild, a category and a
+/// hub channel. `live` is refused and `off` is silent, so the plan is never a live plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceRoomsPlan {
+    /// The parsed `VC_*` keys.
+    pub settings: crate::voice_rooms::config::VoiceSettings,
+    /// `GUILD_ID`: the one guild the shadow counts hub joins in.
+    pub home_guild: u64,
+}
+
+/// The outcome of planning the voice-room feature (W8-VR-B): the plan and the start-up lines
+/// travel together.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VoiceRoomsOutcome {
+    /// The plan, present only for a valid shadow.
+    pub plan: Option<VoiceRoomsPlan>,
+    /// Start-up lines: states and stable codes. Never an id, a value or a name.
+    pub lines: Vec<String>,
+}
+
+/// Plans the voice-room feature (W8-VR-B). STUB: the card's tests come first.
+pub fn plan_voice_rooms(
+    _lookup: &dyn Fn(&str) -> Option<String>,
+    _config: &Config,
+) -> VoiceRoomsOutcome {
+    VoiceRoomsOutcome::default()
+}
+
+/// Plans the voice-room feature into the plan. STUB.
+fn plan_voice_rooms_feature(
+    _plan: &mut FeaturePlan,
+    _lookup: &dyn Fn(&str) -> Option<String>,
+    _config: &Config,
+) {
+}
+
+/// What the composed voice-room shadow is built on. The ports are never called in shadow.
+pub struct VoiceRoomsParts {
+    pub ports: Arc<dyn crate::voice_rooms::runtime::RoomPorts>,
+    pub alerts: Arc<dyn crate::voice_rooms::runtime::StaffAlerter>,
+    pub clock: Arc<dyn crate::jobs::runner::Clock>,
+    pub bot_user_id: Option<u64>,
+}
+
+/// The composed voice-room shadow. STUB.
+pub struct VoiceRoomsComposition {
+    feature: Arc<crate::voice_rooms::runtime::VoiceRoomsFeature>,
+}
+
+impl fmt::Debug for VoiceRoomsComposition {
+    /// The tally as codes and counts only: no id, no setting and no name.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VoiceRoomsComposition")
+            .field("tally", &self.feature.shadow_summary())
+            .finish()
+    }
+}
+
+impl VoiceRoomsComposition {
+    /// The shadow runtime.
+    pub fn feature(&self) -> &Arc<crate::voice_rooms::runtime::VoiceRoomsFeature> {
+        &self.feature
+    }
+
+    /// The registry hook of the shadow.
+    pub fn hook(&self) -> VoiceRoomsHook {
+        VoiceRoomsHook {
+            feature: self.feature.clone(),
+        }
+    }
+}
+
+/// The registry hook of the voice-room shadow. STUB: it handles nothing yet.
+pub struct VoiceRoomsHook {
+    feature: Arc<crate::voice_rooms::runtime::VoiceRoomsFeature>,
+}
+
+impl<X: Sync + 'static, D: Sync + 'static> Feature<X, D> for VoiceRoomsHook {
+    fn name(&self) -> &'static str {
+        "voice_rooms"
+    }
+
+    fn enabled(&self) -> bool {
+        <crate::voice_rooms::runtime::VoiceRoomsFeature as Feature<X, D>>::enabled(&self.feature)
+    }
+}
+
+/// Composes the voice-room shadow from the gated plan. STUB: composes nothing.
+pub fn compose_voice_rooms(
+    _plan: &VoiceRoomsPlan,
+    _parts: VoiceRoomsParts,
+) -> Option<VoiceRoomsComposition> {
+    None
+}
+
+/// True when the voice-room shadow needs the core database. STUB.
+#[allow(dead_code)] // the composition reads this seam; the shadow needs no store
+pub fn voice_rooms_needs_core_db(_plan: &VoiceRoomsPlan) -> bool {
+    true
+}
+
 /// What [`start_gated`] needs.
 pub struct GatedStart<'a> {
     pub plan: &'a FeaturePlan,
@@ -2242,6 +2353,10 @@ pub struct GatedFeatures<X, D> {
     pub embeds: Option<Arc<EmbedRuntime>>,
     pub bump: Option<Arc<BumpRuntime>>,
     pub log_outbox: Option<Arc<crate::log_outbox::wiring::Handle>>,
+    /// The voice-room shadow runtime (W8-VR-B), present exactly when the voice rooms were planned
+    /// in `shadow` mode AND passed the preflight. Its tally is counts only.
+    #[allow(dead_code)] // read by the card that prints the shadow tally
+    pub voice_rooms: Option<Arc<crate::voice_rooms::runtime::VoiceRoomsFeature>>,
     /// Preflight lines and the line of a welcome that could not be built. No id, path or value.
     pub lines: Vec<String>,
 }
@@ -2344,6 +2459,7 @@ pub async fn start_gated<X: Send + Sync + 'static, D: Send + Sync + 'static>(
         embeds,
         bump,
         log_outbox,
+        voice_rooms: None,
         lines,
     }
 }
@@ -2727,6 +2843,13 @@ mod w8_statdocks_tests;
 
 #[cfg(test)]
 mod w8_log_routing_tests;
+
+// ---------------------------------------------------------------------------
+// W8-VR-B: the voice-room shadow runtime, composed from the gated plan.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod w8_voice_rooms_tests;
 
 #[cfg(test)]
 mod w3c_tests {
