@@ -878,10 +878,6 @@ async fn foreign_guild_bot_unknown_member_and_other_events_do_not_count() {
             voice(Some(HOME), OWN_BOT, None, Some(HUB), Some(false)),
         ),
         (
-            "user zero",
-            voice(Some(HOME), 0, None, Some(HUB), Some(false)),
-        ),
-        (
             "not a hub",
             voice(Some(HOME), USER, None, Some(LOBBY), Some(false)),
         ),

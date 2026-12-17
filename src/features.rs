@@ -1291,6 +1291,15 @@ pub fn preflight_requests(plan: &FeaturePlan) -> Vec<preflight::FeatureRequest> 
         request.roles.extend(bump.settings.role_id);
         requests.push(request);
     }
+    if let Some(voice) = &plan.voice_rooms {
+        // The shadow asks for the same rights as the live feature will: the preflight is the
+        // one gate, and the category is the one place it looks. No channel or role is named:
+        // the shadow reads events and writes nothing.
+        let mut request =
+            preflight::FeatureRequest::new(preflight::Feature::VoiceRooms, voice.settings.mode());
+        request.category = voice.settings.category_id();
+        requests.push(request);
+    }
     requests
 }
 
@@ -1391,6 +1400,15 @@ pub fn gate_plan(plan: &FeaturePlan, input: &preflight::PreflightInput) -> Gated
         if let Some(why) = not_ready(&report, preflight::Feature::Bump) {
             gated.bump = None;
             lines.push(stays_off("bump", &format!("preflight disabled ({why})")));
+        }
+    }
+    if gated.voice_rooms.is_some() {
+        if let Some(why) = not_ready(&report, preflight::Feature::VoiceRooms) {
+            gated.voice_rooms = None;
+            lines.push(stays_off(
+                "voice_rooms",
+                &format!("preflight disabled ({why})"),
+            ));
         }
     }
     Gated { plan: gated, lines }
@@ -2247,31 +2265,140 @@ pub struct VoiceRoomsOutcome {
     pub lines: Vec<String>,
 }
 
-/// Plans the voice-room feature (W8-VR-B). STUB: the card's tests come first.
+/// Plans the voice-room feature (W8-VR-B).
+///
+/// The rules are the composition rules of the card:
+/// * the mode key absent, blank or `off` -> the feature is absent and silent;
+/// * a word that is not a mode -> absent with one line naming the key (never the word);
+/// * `live` -> refused with a stable code, because this card builds the shadow only and the
+///   live path is a separate, separately gated card;
+/// * no usable home guild -> absent with the `home_guild_missing` code;
+/// * a refused setting -> absent with one line naming the key and a stable code, never the
+///   value;
+/// * a shadow with no category or no hub channel -> absent with the `not ready` code, so a
+///   started shadow always has somewhere to count.
+///
+/// Pure: it reads the settings through `lookup` and the guild through `config`, and it touches
+/// no file, no clock and no Discord.
 pub fn plan_voice_rooms(
-    _lookup: &dyn Fn(&str) -> Option<String>,
-    _config: &Config,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    config: &Config,
 ) -> VoiceRoomsOutcome {
-    VoiceRoomsOutcome::default()
+    use crate::voice_rooms::config as voice_config;
+    const NAME: &str = "voice_rooms";
+    let mut outcome = VoiceRoomsOutcome::default();
+    let raw = lookup(voice_config::KEY_MODE);
+    let word = raw.as_deref().map(str::trim).unwrap_or("");
+    if word.is_empty() {
+        // Absent: the feature was not asked for, so it says nothing at all.
+        return outcome;
+    }
+    match crate::settings::parse_mode(voice_config::KEY_MODE, Some(word)) {
+        // The shared parser returns Off for both a typo and an explicit off, so the raw word
+        // decides which one it is.
+        Ok(Mode::Off) if !word.eq_ignore_ascii_case("off") => {
+            outcome.lines.push(stays_off(
+                NAME,
+                &format!("{}: invalid_setting", voice_config::KEY_MODE),
+            ));
+            return outcome;
+        }
+        Ok(Mode::Off) => return outcome,
+        Ok(Mode::Live) => {
+            // The live path is a separate card with its own ports, store and owner gate. The
+            // code names the refusal, not the mode word, so the value never reaches the line.
+            outcome.lines.push(stays_off(
+                NAME,
+                &format!(
+                    "setting refused ({}: mode_not_supported)",
+                    voice_config::KEY_MODE
+                ),
+            ));
+            return outcome;
+        }
+        Ok(Mode::Shadow) => {}
+        Err(_) => {
+            outcome.lines.push(stays_off(
+                NAME,
+                &format!("{}: invalid_setting", voice_config::KEY_MODE),
+            ));
+            return outcome;
+        }
+    }
+    let home = match guild_filter(config.guild_id, &config.invalid_core_keys) {
+        GuildFilter::Only(guild) => Some(guild),
+        GuildFilter::Any | GuildFilter::Closed => None,
+    };
+    let Some(home_guild) = home.filter(|id| *id != 0) else {
+        outcome
+            .lines
+            .push(stays_off(NAME, "home guild missing (home_guild_missing)"));
+        return outcome;
+    };
+    let loaded = voice_config::load(|key| lookup(key), Some(home_guild));
+    if let Some(error) = loaded.error {
+        let code = match error.kind() {
+            voice_config::ConfigErrorKind::Unreadable => "invalid_setting",
+            voice_config::ConfigErrorKind::OutOfRange => "out_of_range",
+        };
+        outcome.lines.push(stays_off(
+            NAME,
+            &format!("setting refused ({}: {code})", error.key()),
+        ));
+        return outcome;
+    }
+    let settings = loaded.settings;
+    match settings.readiness() {
+        voice_config::Readiness::Ready => {}
+        voice_config::Readiness::Misconfigured(reason) => {
+            outcome
+                .lines
+                .push(stays_off(NAME, &format!("not ready ({})", reason.code())));
+            return outcome;
+        }
+        // The mode is Shadow here, so the settings are never `Off`; a settings value that says
+        // otherwise is refused rather than planned.
+        voice_config::Readiness::Off => {
+            outcome.lines.push(stays_off(
+                NAME,
+                &format!("{}: invalid_setting", voice_config::KEY_MODE),
+            ));
+            return outcome;
+        }
+    }
+    outcome.lines.push(format!(
+        "Feature voice_rooms planned: mode={}.",
+        mode_word(settings.mode())
+    ));
+    outcome.plan = Some(VoiceRoomsPlan {
+        settings,
+        home_guild,
+    });
+    outcome
 }
 
-/// Plans the voice-room feature into the plan. STUB.
+/// Plans the voice-room feature into the plan: the plan of the feature and its start-up lines.
 fn plan_voice_rooms_feature(
-    _plan: &mut FeaturePlan,
-    _lookup: &dyn Fn(&str) -> Option<String>,
-    _config: &Config,
+    plan: &mut FeaturePlan,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    config: &Config,
 ) {
+    let outcome = plan_voice_rooms(lookup, config);
+    plan.voice_rooms = outcome.plan;
+    plan.lines.extend(outcome.lines);
 }
 
-/// What the composed voice-room shadow is built on. The ports are never called in shadow.
+/// What the composed voice-room shadow is built on. The ports are handed to the runtime because
+/// it owns them, but in shadow the runtime never calls one of them.
 pub struct VoiceRoomsParts {
     pub ports: Arc<dyn crate::voice_rooms::runtime::RoomPorts>,
     pub alerts: Arc<dyn crate::voice_rooms::runtime::StaffAlerter>,
     pub clock: Arc<dyn crate::jobs::runner::Clock>,
+    /// The bot's own user id: its own voice events are ignored.
     pub bot_user_id: Option<u64>,
 }
 
-/// The composed voice-room shadow. STUB.
+/// The composed voice-room shadow: the one runtime the plan asked for.
 pub struct VoiceRoomsComposition {
     feature: Arc<crate::voice_rooms::runtime::VoiceRoomsFeature>,
 }
@@ -2286,7 +2413,7 @@ impl fmt::Debug for VoiceRoomsComposition {
 }
 
 impl VoiceRoomsComposition {
-    /// The shadow runtime.
+    /// The shadow runtime (its tally is `shadow_summary`: codes and counts).
     pub fn feature(&self) -> &Arc<crate::voice_rooms::runtime::VoiceRoomsFeature> {
         &self.feature
     }
@@ -2299,7 +2426,12 @@ impl VoiceRoomsComposition {
     }
 }
 
-/// The registry hook of the voice-room shadow. STUB: it handles nothing yet.
+/// The registry hook of the voice-room shadow.
+///
+/// The hook is the shadow-only face of the runtime: it hands the runtime voice-state updates
+/// and nothing else, it never passes a database, it registers no job kind and it ignores the
+/// end of the cache fill (the runtime's reconcile). The runtime's own shadow rules are the
+/// second layer; this hook does not rely on them to stay away from the store.
 pub struct VoiceRoomsHook {
     feature: Arc<crate::voice_rooms::runtime::VoiceRoomsFeature>,
 }
@@ -2312,20 +2444,68 @@ impl<X: Sync + 'static, D: Sync + 'static> Feature<X, D> for VoiceRoomsHook {
     fn enabled(&self) -> bool {
         <crate::voice_rooms::runtime::VoiceRoomsFeature as Feature<X, D>>::enabled(&self.feature)
     }
+
+    /// The shadow reads, writes and schedules nothing: it never needs the core database, so the
+    /// registry opens none, registers no job kind and starts no runner for it.
+    fn needs_core_db(&self) -> bool {
+        false
+    }
+
+    fn handle<'a>(
+        &'a self,
+        _ctx: &'a X,
+        event: &'a serenity::FullEvent,
+        _data: &'a D,
+        _guild: Option<u64>,
+        _core_db: Option<&'a tokio_rusqlite::Connection>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let serenity::FullEvent::VoiceStateUpdate { old, new } = event {
+                let facts = crate::voice_rooms::runtime::facts_from_voice(old.as_ref(), new);
+                // No database, whatever the registry offers: the shadow has no store.
+                let _ = self.feature.process(facts, None).await;
+            }
+        })
+    }
 }
 
-/// Composes the voice-room shadow from the gated plan. STUB: composes nothing.
+/// Composes the voice-room shadow from the gated plan (W8-VR-B).
+///
+/// `None` when the plan does not hold a shadow: a plan of any other mode, a plan whose settings
+/// are not ready, or a plan for a guild other than the settings' own composes nothing. Otherwise
+/// exactly one runtime is built from the existing `VoiceRoomsFeature`; no command is added and
+/// nothing is registered with the Discord client.
 pub fn compose_voice_rooms(
-    _plan: &VoiceRoomsPlan,
-    _parts: VoiceRoomsParts,
+    plan: &VoiceRoomsPlan,
+    parts: VoiceRoomsParts,
 ) -> Option<VoiceRoomsComposition> {
-    None
+    // Only a shadow runs here. A plan that somehow holds another mode composes nothing.
+    if plan.settings.mode() != Mode::Shadow || !plan.settings.is_active() {
+        return None;
+    }
+    if plan.home_guild == 0 || plan.settings.guild_id() != Some(plan.home_guild) {
+        return None;
+    }
+    let feature = crate::voice_rooms::runtime::VoiceRoomsFeature::new(
+        crate::voice_rooms::runtime::VoiceDeps {
+            settings: plan.settings.clone(),
+            ports: parts.ports,
+            alerts: parts.alerts,
+            clock: parts.clock,
+            bot_user_id: parts.bot_user_id,
+        },
+    );
+    Some(VoiceRoomsComposition {
+        feature: Arc::new(feature),
+    })
 }
 
-/// True when the voice-room shadow needs the core database. STUB.
-#[allow(dead_code)] // the composition reads this seam; the shadow needs no store
+/// True when the voice-room shadow needs the core database.
+///
+/// The shadow is a tally in memory: it reads no store and writes none, so it never does.
+#[allow(dead_code)] // the startup card reads this seam; the shadow needs no store
 pub fn voice_rooms_needs_core_db(_plan: &VoiceRoomsPlan) -> bool {
-    true
+    false
 }
 
 /// What [`start_gated`] needs.
@@ -2453,13 +2633,34 @@ pub async fn start_gated<X: Send + Sync + 'static, D: Send + Sync + 'static>(
             store: outbox_store,
         }));
     }
+    // The voice-room shadow (W8-VR-B): built only from the GATED plan, so a verdict that is not
+    // `ready` leaves no runtime and no registration. The ports are the real ones but the shadow
+    // never calls them; the hook needs no database and adds no command.
+    let voice_rooms = built_plan.voice_rooms.as_ref().and_then(|voice| {
+        let ports = Arc::new(crate::voice_rooms::runtime::SerenityRoomPorts {
+            http: request.http.clone(),
+            cache: request.cache.clone(),
+            staff_alert_channel: built_plan.staff_alert_channel,
+        });
+        let composed = compose_voice_rooms(
+            voice,
+            VoiceRoomsParts {
+                ports: ports.clone(),
+                alerts: ports,
+                clock: Arc::new(SystemClock),
+                bot_user_id: Some(request.bot_user_id).filter(|id| *id != 0),
+            },
+        )?;
+        features.push(Box::new(composed.hook()));
+        Some(composed.feature().clone())
+    });
     GatedFeatures {
         features,
         safeword,
         embeds,
         bump,
         log_outbox,
-        voice_rooms: None,
+        voice_rooms,
         lines,
     }
 }
