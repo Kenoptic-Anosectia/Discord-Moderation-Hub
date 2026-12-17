@@ -7,7 +7,8 @@ one board, self-stars and staff stars count, bot stars do not, edits change noth
 ## Rules the code enforces
 - `StarboardSettings::parse(lookup)`; errors are `SettingsError { key, kind }`, never a value.
 - `eligible(ChannelFacts, &settings)` refuses: unknown facts (fail closed), zero id, DM, ticket,
-  log-excluded, the board channel, and a configured excluded channel or parent category.
+  log-excluded, the board channel, and a configured excluded channel, category or (for a
+  thread) parent channel.
 - `count_stars(&[Reactor], author)`: distinct, non-bot, nonzero ids; the author counts. Memory
   grows with the number of distinct ids only.
 - `decide(event, row, &settings, facts)`: `Off` => `Ignore(ModeOff)`; ineligible => `Ignore`.
@@ -36,6 +37,63 @@ one board, self-stars and staff stars count, bot stars do not, edits change noth
 | `STARBOARD_EXCLUDED_CHANNEL_IDS` | empty | comma ids, max 200; one bad entry fails the key |
 
 A present but malformed value is an error even when the mode is off.
+
+## Excluding channels (STAR-EXCL)
+The owner keeps specific channels off the public board by listing their ids. Nothing else
+excludes a channel: there is no automatic rule based on age restriction, channel visibility,
+spoilers or message content.
+
+How to exclude a channel:
+- Set `STARBOARD_EXCLUDED_CHANNEL_IDS` to a comma-separated list of decimal Discord ids, for
+  example `123456789012345678, 234567890123456789`. Spaces around entries are fine.
+- An id may be a channel id or a category id. A category id excludes every channel in it.
+  A thread is excluded when its own id, its parent channel id or its parent channel's
+  category id is listed, so listing the parent channel or its category covers its threads.
+- At most 200 entries (201 is an error). Duplicates are merged. Each entry must be a nonzero
+  decimal number: `0`, empty entries (`100,,200`), signs, text and out-of-range numbers fail
+  the whole key. A bad value is an error, never an empty list, even when the mode is off.
+  An unset or blank value means nothing is excluded.
+- The value is read when settings are parsed at startup, so the bot must be restarted after
+  editing it (the wiring card owns the reading; this module only parses what it is given).
+
+Facts the wiring card must supply per message (`ChannelFacts`): `channel_id` (the thread id
+for a thread), `category_id` (the category of the channel; for a thread, of its parent
+channel), and `parent_channel_id` (`Some(parent)` only for a thread, else `None`). All three
+are checked against the list, and a zero in any of them is refused as `zero_id`. The older
+single `category_id` slot held either a parent channel or a category, so a thread in a plain
+channel inside an excluded category (or the reverse) could be admitted; the extra fact closes
+that gap. A caller that cannot resolve the parent facts must set `is_unknown` (fail closed).
+
+The wiring card must derive `is_log_excluded` from the specific channel's privacy scope,
+never from a server-wide setting, because a server-wide value would block every post.
+
+Already-tracked posts: cleanup for a post that was admitted earlier (source deleted, board
+post removed by staff) deliberately ignores the exclusion list (`tracked_facts` in
+`runtime.rs`), so adding a channel to the list later does not strand an existing board post.
+A regression test covers `SourceDeleted` on a `Posted` row after the channel is listed.
+
+Honest limits:
+- Exclusion is by id only. Nothing inspects message content, images, spoilers or the age
+  restriction of a channel.
+- A sensitive image in a channel that is not on the list can still reach the board once
+  enough members star it. Keeping it off requires the owner to add that channel id.
+- Adding a channel does not remove posts that are already on the board (no retroactive purge).
+- Changes take effect only after a restart.
+
+Open items, owner decisions, tracked on the held design card STAR-CTRL and not part of this
+change: per-member opt-out; a staff command to exclude a channel without editing config; a
+staff command to remove a post and block that message (staff deletion of the board post is
+already recorded as `RemovedByStaff` and never reposted); retroactive purge when a channel is
+newly excluded.
+
+Tests (STAR-EXCL): excluded by channel id; by category id; thread with an excluded parent
+channel; thread in a plain channel inside an excluded category; thread with both excluded;
+thread in plain surroundings admitted; zero parent id refused; empty list excludes nothing;
+malformed list is an error in every mode; runtime cleanup after the channel is listed. RED
+`48546cf` (2 of the new tests failed against the unchecked field), GREEN `9a14ca7`. Mutations,
+each caught: channel check removed (5 tests), category check removed (4), parent check removed
+(1), parent zero check removed (1), malformed entry skipped (5), runtime cleanup using the live
+list (1).
 
 ## Tests (61 in the module) and RED evidence
 Settings table, eligibility matrix, count_stars (incl. 1,000,000 hostile entries), a literal
