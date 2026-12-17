@@ -51,6 +51,8 @@ pub enum RuntimeError {
     /// Errors already converted through `StorageError` at startup cannot be
     /// reclassified here because `StorageError` erases the raw SQLite error code.
     StorageBusy,
+    /// The stored cycle is not yet due at the handler's clock reading.
+    NotYetDue { retry_in: i64 },
     /// The job queue refused the schedule.
     QueueRefused,
     /// The reminder could not be posted.
@@ -70,6 +72,7 @@ impl RuntimeError {
         match self {
             RuntimeError::CorruptState => "corrupt_state",
             RuntimeError::StorageBusy => "storage_busy",
+            RuntimeError::NotYetDue { .. } => "not_yet_due",
             RuntimeError::QueueRefused => "queue_refused",
             RuntimeError::SendFailed => "send_failed",
             RuntimeError::NotStaff => "not_staff",
@@ -732,18 +735,28 @@ impl Runtime<'_> {
             return Ok(false);
         }
         let state = self.load_state()?;
-        let ReminderStatus::Due { due_at } = stored_reminder_status(&state, now) else {
-            return Ok(false);
-        };
-        if state.cycle != payload.cycle || due_at != payload.due_at {
-            return Ok(false);
+        match stored_reminder_status(&state, now) {
+            ReminderStatus::Due { due_at } => {
+                if state.cycle != payload.cycle || due_at != payload.due_at {
+                    return Ok(false);
+                }
+                if !self.repo.mark_reminded(state.guild, state.cycle, due_at)? {
+                    return Ok(false);
+                }
+                let reminder = build_reminder(self.settings, state.cycle);
+                self.channel.send(&reminder).await?;
+                Ok(true)
+            }
+            ReminderStatus::NotYet { due_at } => {
+                if state.cycle != payload.cycle || due_at != payload.due_at {
+                    return Ok(false);
+                }
+                Err(RuntimeError::NotYetDue {
+                    retry_in: due_at.saturating_sub(now).max(1),
+                })
+            }
+            ReminderStatus::AlreadyReminded { .. } | ReminderStatus::NoCycle => Ok(false),
         }
-        if !self.repo.mark_reminded(state.guild, state.cycle, due_at)? {
-            return Ok(false);
-        }
-        let reminder = build_reminder(self.settings, state.cycle);
-        self.channel.send(&reminder).await?;
-        Ok(true)
     }
 
     /// True when a command may act for the guild it was invoked in.
@@ -1564,15 +1577,72 @@ mod tests {
         }
         {
             let mut rt = h.runtime();
-            assert!(!rt
-                .run_reminder(
+            assert_eq!(
+                rt.run_reminder(
                     NOW + INTERVAL as i64 - 1,
                     &job_for(1, NOW + INTERVAL as i64)
                 )
-                .await
-                .unwrap());
+                .await,
+                Err(RuntimeError::NotYetDue { retry_in: 1 })
+            );
         }
         assert!(h.channel.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn not_yet_due_computes_delay_and_code() {
+        let mut h = Harness::new("live");
+        {
+            let mut rt = h.runtime();
+            rt.observe(&success(100), NOW).unwrap();
+        }
+        let due = NOW + INTERVAL as i64;
+        let err = h
+            .runtime()
+            .run_reminder(due - 42, &job_for(1, due))
+            .await
+            .unwrap_err();
+        assert_eq!(err, RuntimeError::NotYetDue { retry_in: 42 });
+        assert_eq!(err.code(), "not_yet_due");
+    }
+
+    #[tokio::test]
+    async fn mismatched_or_marked_not_yet_returns_ok_false() {
+        let mut h = Harness::new("live");
+        {
+            let mut rt = h.runtime();
+            rt.observe(&success(100), NOW).unwrap();
+        }
+        let due = NOW + INTERVAL as i64;
+        assert!(!h
+            .runtime()
+            .run_reminder(due - 10, &job_for(2, due))
+            .await
+            .unwrap());
+        assert!(!h
+            .runtime()
+            .run_reminder(due - 10, &job_for(1, due + 1))
+            .await
+            .unwrap());
+        assert!(h.repo.mark_reminded(GUILD, 1, due).unwrap());
+        assert!(!h
+            .runtime()
+            .run_reminder(due - 10, &job_for(1, due))
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn malformed_payload_is_corrupt_state_not_stale() {
+        let mut h = Harness::new("live");
+        let bad_job = ReminderJob {
+            kind: KIND_REMINDER.into(),
+            payload_json: "not-json".into(),
+        };
+        assert_eq!(
+            h.runtime().run_reminder(NOW, &bad_job).await,
+            Err(RuntimeError::CorruptState)
+        );
     }
 
     #[tokio::test]

@@ -294,8 +294,10 @@ impl BumpRuntime {
 
     fn finish(&self, home: &mut Home, now: i64, action: Action, error: Option<RuntimeError>) {
         if let Some(error) = error {
-            home.alerts
-                .alert(self.alert_channel.unwrap_or(0), error.code());
+            if !matches!(error, RuntimeError::NotYetDue { .. }) {
+                home.alerts
+                    .alert(self.alert_channel.unwrap_or(0), error.code());
+            }
         }
         if error == Some(RuntimeError::QueueRefused)
             || (action == Action::Rearm && error.is_some() && home.retry.is_some())
@@ -352,7 +354,32 @@ impl BumpRuntime {
         })
         .await
         .map(|_| ())
-        .map_err(|err| runner::HandlerError::terminal(err.code()))
+        .map_err(|err| match err {
+            RuntimeError::StorageBusy => runner::HandlerError::retry_after(err.code(), 1),
+            RuntimeError::NotYetDue { retry_in } => {
+                runner::HandlerError::retry_after(err.code(), retry_in.max(1))
+            }
+            other => runner::HandlerError::terminal(other.code()),
+        })
+    }
+
+    fn observe_final_outcome(self: &Arc<Self>, outcome: runner::FinalOutcome) {
+        let runner::FinalOutcome::Failed { code } = outcome else {
+            return;
+        };
+        if code != RuntimeError::StorageBusy.code()
+            && code != RuntimeError::NotYetDue { retry_in: 0 }.code()
+        {
+            return;
+        }
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let mut home = runtime.home.lock().await;
+            home.alerts.alert(
+                runtime.alert_channel.unwrap_or(0),
+                "bump_reminder_retry_exhausted",
+            );
+        });
     }
 }
 
@@ -432,6 +459,13 @@ impl<X: Sync, D: Sync> Feature<X, D> for BumpHook {
             registry.register(kind, policy, move |job| {
                 let runtime = runtime.clone();
                 async move { runtime.dispatch_job(job).await }
+            })?;
+            let runtime = self.runtime.clone();
+            registry.observe_final(kind, move |outcome| {
+                let runtime = runtime.clone();
+                async move {
+                    runtime.observe_final_outcome(outcome);
+                }
             })?;
         }
         Ok(())
