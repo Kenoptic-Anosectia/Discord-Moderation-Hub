@@ -55,7 +55,8 @@ Three kinds of module appear in the table below, and the difference matters:
 | `role_menus::reactions` | SQLite + Discord | yes, when `REACTION_ROLES_MODE` is live |
 | `roles`, `jobs`, `storage` | role service, queue + runner, opener | yes (via `features`) |
 | `log_outbox`, `bump` | policy, SQLite, runtime, Serenity adapters | yes, conditional (`src/features.rs:1449-1471`, `src/features.rs:1516-1523`) |
-| `stats`, `activity`, `levels`, `moderation`, `starboard`, `voice_rooms`, `role_admin`, `role_menus` menus | mixed | no startup, command or event wiring for these features; `stats` has chart, query and command code |
+| `voice_rooms` | runtime hook, SQLite repository, Serenity ports | **shadow only**, when `VC_MODE=shadow` (W8-VR-B): counts hub joins; no rooms, no database, no `/vc`; live and the commands are unwired |
+| `stats`, `activity`, `levels`, `moderation`, `starboard`, `role_admin`, `role_menus` menus | mixed | no startup, command or event wiring for these features; `stats` has chart, query and command code |
 | `challenge_token`, `stats_history`, `ticket_retention` | policy only | no; declared at `src/main.rs:6`, `src/main.rs:35` and `src/main.rs:39`, respectively |
 | `alt_signal`, `mod_tools`, `permissions` | pure policy only (Wave 6) | no; declared at `src/main.rs:2`, `src/main.rs:19` and `src/main.rs:21`, respectively |
 | `role_memory` | pure policy + SQLite repository + restore preview (Wave 6) | no; declared at `src/main.rs:27`. The repository declares the `role_memory` table but the bot never migrates it |
@@ -383,6 +384,13 @@ logger's privacy guard said no, and a refused feature-lane event still reaches t
    and never writes to SQLite, and the legacy logging path and its message order are
    unchanged. `LOGROUTE_MODE=live` is refused with the code `mode_not_supported`; only
    `LOGROUTE_MODE=shadow` composes an observer.
+8. **Shadow only, not live:** the feature lane also hands voice-state updates to the voice-room
+   shadow hook (`src/features.rs:2435`, registered by `start_gated`, `src/features.rs:2639`).
+   With `VC_MODE=shadow` it counts that a human joined a hub channel in the home guild and
+   creates, moves, renames and deletes **nothing**: it needs no core database, registers no job
+   kind and adds no `/vc` command. The preflight is asked first (`src/features.rs:1294`), and a
+   verdict that is not `ready` drops only this feature (`src/features.rs:1405`).
+   `VC_MODE=live` is refused with the code `mode_not_supported`.
 
 ```mermaid
 flowchart TB
@@ -397,6 +405,7 @@ flowchart TB
   scope["log_event_guarded<br/>with_audit_scope and guarded_log<br/>exclude DM logging paths"]
   body["log_event_body<br/>event-specific handling"]
   obs["Logger routing observer<br/>SHADOW ONLY, no sender<br/>counts what the router would do"]
+  vcs["Voice-room shadow hook<br/>SHADOW ONLY, counts hub joins<br/>no room, no database"]
   send["Audit sends<br/>outbox fallback when active and eligible"]
   button["Ticket component handler<br/>opening refused by the hard gate"]
   drop["Skip the event in the logger"]
@@ -405,6 +414,7 @@ flowchart TB
   disp -->|"active features"| filt
   disp -->|"none active"| nofeat
   filt -->|"allowed"| feats
+  feats -->|"VC_MODE=shadow"| vcs
   filt -->|"refused"| nofeat
   route -->|"2. logger lane"| priv
   priv -->|"Allow, or interaction on Skip"| gate

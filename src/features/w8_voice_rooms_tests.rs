@@ -974,6 +974,29 @@ fn the_hook_needs_no_database_and_registers_no_job_kind() {
     assert!(!format!("{registry:?}").contains(crate::voice_rooms::runtime::KIND_CLEANUP));
 }
 
+// 20b. A database handed to the hook is never used: the shadow has no store, so an in-memory
+//      database offered with the event stays without a single table.
+#[tokio::test]
+async fn a_database_offered_to_the_hook_is_never_used() {
+    let recorder = Arc::new(Recorder::default());
+    let composed =
+        compose_voice_rooms(&valid_plan(), parts(&recorder, Some(OWN_BOT))).expect("composed");
+    let hook = composed.hook();
+    let db = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+    let event = human_hub_join(HOME, USER);
+    Feature::<(), ()>::handle(&hook, &(), &event, &(), Some(HOME), Some(&db)).await;
+    assert_eq!(
+        composed.feature().shadow_summary(),
+        vec![("would_create", 1)]
+    );
+    let tables: i64 = db
+        .call(|conn| conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0)))
+        .await
+        .unwrap();
+    assert_eq!(tables, 0, "the shadow created a table");
+    assert_eq!(recorder.calls(), Vec::<&str>::new());
+}
+
 // 21. The tally, the plan lines and every `Debug` form carry counts and fixed codes only.
 #[tokio::test]
 async fn the_tally_and_the_debug_forms_carry_counts_and_codes_only() {
