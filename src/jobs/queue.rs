@@ -572,24 +572,48 @@ pub fn fail_run(
     now: i64,
     policy: &RetryPolicy,
 ) -> Result<FailOutcome, QueueError> {
-    fail_after(conn, id, attempts, code, now, policy, 0, false).map(|(outcome, _)| outcome)
+    fail_after(
+        conn,
+        FailRequest {
+            id,
+            run_attempts: attempts,
+            code,
+            now,
+            policy,
+            min_delay_secs: 0,
+            track_uncertainty: false,
+        },
+    )
+    .map(|(outcome, _)| outcome)
 }
 
 pub(super) const CODE_OUTCOME_UNKNOWN: &str = "job_outcome_unknown";
 
+pub(super) struct FailRequest<'a> {
+    pub(super) id: i64,
+    pub(super) run_attempts: i64,
+    pub(super) code: &'a str,
+    pub(super) now: i64,
+    pub(super) policy: &'a RetryPolicy,
+    pub(super) min_delay_secs: i64,
+    pub(super) track_uncertainty: bool,
+}
+
 /// Like `fail_run`, but honors Retry-After and can preserve an unresolved effect.
 /// The second return value says whether exhaustion abandoned an uncertain job.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn fail_after(
     conn: &Connection,
-    id: i64,
-    run_attempts: i64,
-    code: &str,
-    now: i64,
-    policy: &RetryPolicy,
-    min_delay_secs: i64,
-    track_uncertainty: bool,
+    request: FailRequest<'_>,
 ) -> Result<(FailOutcome, bool), QueueError> {
+    let FailRequest {
+        id,
+        run_attempts,
+        code,
+        now,
+        policy,
+        min_delay_secs,
+        track_uncertainty,
+    } = request;
     policy.validate()?;
     check_time(now)?;
     let row = conn
@@ -1300,6 +1324,43 @@ mod tests {
     }
 
     // ---- retry / backoff ----
+
+    #[test]
+    fn fail_request_honors_retry_after() {
+        // The queue transition exercised by the flash rate-limit restart test.
+        let c = mem();
+        let now = 1_000;
+        let id = created(&c, "rerun", "rate_limit", now, now);
+        let claim = claim_due(&c, now, 1).unwrap();
+        let outcome = fail_after(
+            &c,
+            FailRequest {
+                id,
+                run_attempts: claim.claimed[0].attempts,
+                code: "delete_rate_limited",
+                now,
+                policy: &D,
+                min_delay_secs: 701,
+                track_uncertainty: true,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            (
+                FailOutcome::Retry {
+                    due_at: now + 701,
+                    attempts: 1,
+                },
+                false,
+            )
+        );
+        let row = get(&c, id).unwrap().unwrap();
+        assert_eq!(row.state, JobState::Pending);
+        assert_eq!(row.due_at, now + 701);
+        assert_eq!(row.last_error_code.as_deref(), Some("delete_rate_limited"));
+    }
 
     #[test]
     fn fail_retries_with_doubling_backoff_then_fails_at_max_attempts() {
