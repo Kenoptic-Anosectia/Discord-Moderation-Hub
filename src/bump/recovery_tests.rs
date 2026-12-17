@@ -169,6 +169,7 @@ struct Outbox {
     fail_send: AtomicBool,
     reminders: std::sync::Mutex<Vec<Sent>>,
     alerts: std::sync::Mutex<Vec<String>>,
+    fallback_alerts: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl ReminderChannel for Arc<Outbox> {
@@ -192,6 +193,10 @@ impl AlertPost for Arc<Outbox> {
     fn post(&self, _channel: u64, text: &str) {
         self.alerts.lock().unwrap().push(text.into());
     }
+}
+
+struct BumpStateRow {
+    reminded: i64,
 }
 
 struct Rig {
@@ -241,6 +246,7 @@ impl Rig {
             fail_send: AtomicBool::new(false),
             reminders: Default::default(),
             alerts: Default::default(),
+            fallback_alerts: Default::default(),
         });
         Self {
             dir,
@@ -282,6 +288,7 @@ impl Rig {
                 channel: Box::new(self.outbox.clone()),
                 clock: self.time.clone(),
                 alerts: Box::new(self.outbox.clone()),
+                fallback_alerts: Some(self.outbox.fallback_alerts.clone()),
             },
         )
         .unwrap()
@@ -344,13 +351,13 @@ impl Rig {
         queue::get(&self.inspect(), id).unwrap()
     }
 
-    fn row(&self) -> Option<(i64, i64, Option<i64>, Option<i64>, Option<String>)> {
+    fn row(&self) -> Option<BumpStateRow> {
         self.inspect()
-            .query_row(
-                "SELECT cycle, reminded, next_due_at, last_bump_at, last_bumper FROM bump_state",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
+            .query_row("SELECT reminded FROM bump_state", [], |r| {
+                Ok(BumpStateRow {
+                    reminded: r.get(0)?,
+                })
+            })
             .ok()
     }
 
@@ -366,6 +373,10 @@ impl Rig {
 
     fn alerts(&self) -> Vec<String> {
         self.outbox.alerts.lock().unwrap().clone()
+    }
+
+    fn fallback_alerts(&self) -> Vec<String> {
+        self.outbox.fallback_alerts.lock().unwrap().clone()
     }
 
     fn has_alert(&self, code: &str) -> bool {
@@ -396,18 +407,25 @@ impl Rig {
     async fn drive_to_terminal(&self, runtime: &Arc<BumpRuntime>, id: i64, max_rounds: usize) {
         for _ in 0..max_rounds {
             self.settle(id).await;
-            if self.job(id).is_some_and(|j| j.state.is_terminal()) {
+            let Some(current) = self.job(id) else {
+                panic!("job {id} disappeared before reaching terminal");
+            };
+            if current.state.is_terminal() {
                 return;
             }
+            let before_attempts = current.attempts;
             self.time.advance(300);
             runtime.retry_signal.notify_one();
-            let claimed = wait_for(
-                || self.job(id).is_some_and(|j| j.state != JobState::Pending),
+            let progressed = wait_for(
+                || {
+                    self.job(id)
+                        .is_some_and(|j| j.attempts > before_attempts || j.state.is_terminal())
+                },
                 10,
             )
             .await;
             assert!(
-                claimed,
+                progressed,
                 "timed out waiting for runner to reclaim job {id}: {:?}",
                 self.job(id)
             );
@@ -526,7 +544,11 @@ async fn r1_busy_mark_is_retried_by_the_runner_and_posts_once() {
         jobs[0].attempts, 2,
         "two claims: the busy one and the retry"
     );
-    assert_eq!(rig.row().unwrap().1, 1, "the cycle is marked (persisted)");
+    assert_eq!(
+        rig.row().unwrap().reminded,
+        1,
+        "the cycle is marked (persisted)"
+    );
     assert!(
         !rig.has_alert("bump_reminder_retry_exhausted"),
         "Done with previous_error is not exhaustion"
@@ -793,7 +815,7 @@ async fn r8_an_early_wake_stops_at_the_attempt_limit() {
         "one best-effort staff alert"
     );
     assert!(!rig.has_alert("not_yet_due"));
-    assert_eq!(row.unwrap().1, 0, "the debt stays in the row");
+    assert_eq!(row.unwrap().reminded, 0, "the debt stays in the row");
 
     *rig.time.bump_freeze.lock().unwrap() = None;
     let rearm = runtime
@@ -821,7 +843,11 @@ async fn r8_an_early_wake_stops_at_the_attempt_limit() {
         1,
         "recovered exactly once after the re-arm"
     );
-    assert_eq!(rig.row().unwrap().1, 1, "cycle marked after explicit rearm");
+    assert_eq!(
+        rig.row().unwrap().reminded,
+        1,
+        "cycle marked after explicit rearm"
+    );
 
     let repeat_rearm = runtime
         .operate(Action::Rearm, |rt, now| rt.rearm(now))
@@ -888,7 +914,7 @@ async fn r9_wake_path_contention_stops_at_the_attempt_limit() {
         1,
         "one best-effort staff alert"
     );
-    assert_eq!(row.unwrap().1, 0, "the debt stays in the row");
+    assert_eq!(row.unwrap().reminded, 0, "the debt stays in the row");
 
     let rearm = runtime
         .operate(Action::Rearm, |rt, now| rt.rearm(now))
@@ -915,7 +941,11 @@ async fn r9_wake_path_contention_stops_at_the_attempt_limit() {
         1,
         "recovered exactly once after the re-arm"
     );
-    assert_eq!(rig.row().unwrap().1, 1, "cycle marked after explicit rearm");
+    assert_eq!(
+        rig.row().unwrap().reminded,
+        1,
+        "cycle marked after explicit rearm"
+    );
 
     let repeat_rearm = runtime
         .operate(Action::Rearm, |rt, now| rt.rearm(now))
@@ -948,12 +978,20 @@ async fn exhaustion_without_alert_channel_uses_redacted_fallback() {
     *rig.time.bump_freeze.lock().unwrap() = Some(due - 1);
     rig.time.set(due);
     rig.drive_to_terminal(&runtime, job_id, 8).await;
+    assert!(
+        wait_for(|| !rig.fallback_alerts().is_empty(), 5).await,
+        "redacted fallback alert was not produced"
+    );
     registry.stop().await;
 
     let jobs = rig.jobs();
     assert_eq!(jobs[0].state, JobState::Failed);
     assert_eq!(jobs[0].last_error_code.as_deref(), Some("not_yet_due"));
     assert!(rig.alerts().is_empty(), "no channel means no Discord post");
+    assert_eq!(
+        rig.fallback_alerts(),
+        vec!["Bump operation failed (bump_reminder_retry_exhausted).".to_string()]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -999,7 +1037,7 @@ async fn guard_failed_send_stays_marked_and_terminal_in_one_attempt() {
     assert_eq!(job.attempts, 1, "send_failed must not be retried");
     assert_eq!(job.last_error_code.as_deref(), Some("send_failed"));
     assert_eq!(
-        rig.row().unwrap().1,
+        rig.row().unwrap().reminded,
         1,
         "cycle stays marked after failed send"
     );

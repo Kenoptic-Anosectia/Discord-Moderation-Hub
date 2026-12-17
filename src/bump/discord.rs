@@ -35,14 +35,24 @@ impl UnixClock for AlertClock {
     }
 }
 
-struct BumpPost(Box<dyn AlertPost>);
+struct BumpPost {
+    inner: Box<dyn AlertPost>,
+    #[cfg(test)]
+    fallback: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+}
+
 impl AlertPost for BumpPost {
     fn post(&self, channel_id: u64, text: &str) {
         let code = text.strip_prefix("welcome alert: ").unwrap_or("unknown");
         if channel_id == 0 {
-            eprintln!("Bump operation failed ({code}).");
+            let line = format!("Bump operation failed ({code}).");
+            eprintln!("{line}");
+            #[cfg(test)]
+            if let Some(fallback) = &self.fallback {
+                fallback.lock().unwrap().push(line);
+            }
         } else {
-            self.0.post(channel_id, &format!("bump alert: {code}"));
+            self.inner.post(channel_id, &format!("bump alert: {code}"));
         }
     }
 }
@@ -164,6 +174,8 @@ struct Ports {
     channel: Box<dyn ReminderChannel>,
     clock: Arc<dyn Clock>,
     alerts: Box<dyn AlertPost>,
+    #[cfg(test)]
+    fallback_alerts: Option<Arc<std::sync::Mutex<Vec<String>>>>,
 }
 
 pub struct BumpRuntime {
@@ -193,6 +205,8 @@ pub fn build(plan: &FeaturePlan, store: StoreSpec, http: Arc<s::Http>) -> Option
             channel: Box::new(channel),
             clock: Arc::new(SystemUnixClock),
             alerts: Box::new(SerenityBumpAlert(http)),
+            #[cfg(test)]
+            fallback_alerts: None,
         },
     )
 }
@@ -215,7 +229,11 @@ impl BumpRuntime {
                 store: None,
                 alerts: FloodControlledAlerter::new(
                     AlertClock(ports.clock.clone()),
-                    BumpPost(ports.alerts),
+                    BumpPost {
+                        inner: ports.alerts,
+                        #[cfg(test)]
+                        fallback: ports.fallback_alerts,
+                    },
                 ),
                 retry: None,
             })),
@@ -368,7 +386,7 @@ impl BumpRuntime {
             return;
         };
         if code != RuntimeError::StorageBusy.code()
-            && code != RuntimeError::NotYetDue { retry_in: 0 }.code()
+            && code != (RuntimeError::NotYetDue { retry_in: 0 }).code()
         {
             return;
         }
@@ -800,6 +818,7 @@ mod tests {
                     channel: Box::new(self.outbox.clone()),
                     clock: self.clock.clone(),
                     alerts: Box::new(self.outbox.clone()),
+                    fallback_alerts: None,
                 },
             )
             .unwrap()

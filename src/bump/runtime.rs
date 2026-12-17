@@ -1636,6 +1636,7 @@ mod tests {
     async fn malformed_payload_is_corrupt_state_not_stale() {
         let mut h = Harness::new("live");
         let bad_job = ReminderJob {
+            id: 1,
             kind: KIND_REMINDER.into(),
             payload_json: "not-json".into(),
         };
