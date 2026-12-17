@@ -406,6 +406,9 @@ fn other_keys() -> Vec<(&'static str, &'static str)> {
 }
 
 const VOICE_BITS: u64 = preflight::MANAGE_CHANNELS | preflight::MOVE_MEMBERS | preflight::CONNECT;
+
+/// A stable refusal code and the change to the ready facts that causes it.
+type Breaker = (&'static str, fn(&mut preflight::PreflightInput));
 const FLASH_BITS: u64 = preflight::MANAGE_MESSAGES;
 const BUMP_BITS: u64 = preflight::VIEW_CHANNEL | preflight::READ_MESSAGE_HISTORY;
 
@@ -462,7 +465,7 @@ fn an_absent_or_non_ready_verdict_drops_only_the_voice_room_feature() {
     );
 
     // Not ready, each way.
-    let cases: [(&str, fn(&mut preflight::PreflightInput)); 6] = [
+    let cases: [Breaker; 6] = [
         ("missing_manage_channels", |i| {
             i.category_permissions = vec![preflight::PermissionLookup::known(
                 CATEGORY,
