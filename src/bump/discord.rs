@@ -35,14 +35,24 @@ impl UnixClock for AlertClock {
     }
 }
 
-struct BumpPost(Box<dyn AlertPost>);
+struct BumpPost {
+    inner: Box<dyn AlertPost>,
+    #[cfg(test)]
+    fallback: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+}
+
 impl AlertPost for BumpPost {
     fn post(&self, channel_id: u64, text: &str) {
         let code = text.strip_prefix("welcome alert: ").unwrap_or("unknown");
         if channel_id == 0 {
-            eprintln!("Bump operation failed ({code}).");
+            let line = format!("Bump operation failed ({code}).");
+            eprintln!("{line}");
+            #[cfg(test)]
+            if let Some(fallback) = &self.fallback {
+                fallback.lock().unwrap().push(line);
+            }
         } else {
-            self.0.post(channel_id, &format!("bump alert: {code}"));
+            self.inner.post(channel_id, &format!("bump alert: {code}"));
         }
     }
 }
@@ -164,6 +174,8 @@ struct Ports {
     channel: Box<dyn ReminderChannel>,
     clock: Arc<dyn Clock>,
     alerts: Box<dyn AlertPost>,
+    #[cfg(test)]
+    fallback_alerts: Option<Arc<std::sync::Mutex<Vec<String>>>>,
 }
 
 pub struct BumpRuntime {
@@ -193,6 +205,8 @@ pub fn build(plan: &FeaturePlan, store: StoreSpec, http: Arc<s::Http>) -> Option
             channel: Box::new(channel),
             clock: Arc::new(SystemUnixClock),
             alerts: Box::new(SerenityBumpAlert(http)),
+            #[cfg(test)]
+            fallback_alerts: None,
         },
     )
 }
@@ -215,7 +229,11 @@ impl BumpRuntime {
                 store: None,
                 alerts: FloodControlledAlerter::new(
                     AlertClock(ports.clock.clone()),
-                    BumpPost(ports.alerts),
+                    BumpPost {
+                        inner: ports.alerts,
+                        #[cfg(test)]
+                        fallback: ports.fallback_alerts,
+                    },
                 ),
                 retry: None,
             })),
@@ -294,8 +312,10 @@ impl BumpRuntime {
 
     fn finish(&self, home: &mut Home, now: i64, action: Action, error: Option<RuntimeError>) {
         if let Some(error) = error {
-            home.alerts
-                .alert(self.alert_channel.unwrap_or(0), error.code());
+            if !matches!(error, RuntimeError::NotYetDue { .. }) {
+                home.alerts
+                    .alert(self.alert_channel.unwrap_or(0), error.code());
+            }
         }
         if error == Some(RuntimeError::QueueRefused)
             || (action == Action::Rearm && error.is_some() && home.retry.is_some())
@@ -352,7 +372,32 @@ impl BumpRuntime {
         })
         .await
         .map(|_| ())
-        .map_err(|err| runner::HandlerError::terminal(err.code()))
+        .map_err(|err| match err {
+            RuntimeError::StorageBusy => runner::HandlerError::retry_after(err.code(), 1),
+            RuntimeError::NotYetDue { retry_in } => {
+                runner::HandlerError::retry_after(err.code(), retry_in.max(1))
+            }
+            other => runner::HandlerError::terminal(other.code()),
+        })
+    }
+
+    fn observe_final_outcome(self: &Arc<Self>, outcome: runner::FinalOutcome) {
+        let runner::FinalOutcome::Failed { code } = outcome else {
+            return;
+        };
+        if code != RuntimeError::StorageBusy.code()
+            && code != (RuntimeError::NotYetDue { retry_in: 0 }).code()
+        {
+            return;
+        }
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let mut home = runtime.home.lock().await;
+            home.alerts.alert(
+                runtime.alert_channel.unwrap_or(0),
+                "bump_reminder_retry_exhausted",
+            );
+        });
     }
 }
 
@@ -432,6 +477,13 @@ impl<X: Sync, D: Sync> Feature<X, D> for BumpHook {
             registry.register(kind, policy, move |job| {
                 let runtime = runtime.clone();
                 async move { runtime.dispatch_job(job).await }
+            })?;
+            let runtime = self.runtime.clone();
+            registry.observe_final(kind, move |outcome| {
+                let runtime = runtime.clone();
+                async move {
+                    runtime.observe_final_outcome(outcome);
+                }
             })?;
         }
         Ok(())
@@ -766,6 +818,7 @@ mod tests {
                     channel: Box::new(self.outbox.clone()),
                     clock: self.clock.clone(),
                     alerts: Box::new(self.outbox.clone()),
+                    fallback_alerts: None,
                 },
             )
             .unwrap()
@@ -1327,3 +1380,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "recovery_tests.rs"]
+mod recovery_tests;
