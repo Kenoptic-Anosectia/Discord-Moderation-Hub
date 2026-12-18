@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 4 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 5 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -48,7 +48,7 @@ exist in code yet; card D adds their codes once their storage cards land.
 | Stats/levels opt-out | opt-out record (no table yet) | to be named by card D | planned |
 | Profile | draft, published, notice record | to be named by card D | planned |
 | Data-request records | codes, journal, deletion record | to be named by card C | planned |
-| Deletion journal | two files outside the database (policy 8.5) | named by card C | planned |
+| Deletion journal | two files outside the database (policy 8.6) | named by card C | planned |
 
 `starboard` stays `not_stored` until the starboard storage change adds the author column.
 
@@ -62,13 +62,13 @@ exist in code yet; card D adds their codes once their storage cards land.
 | Levels | delete XP and left-retention rows; nothing restored on rejoin | no |
 | Role memory | delete; roles are not restored on rejoin | no |
 | Safeword | delete the member's state | no |
-| Voice rooms | delete own deputy rows; owned rooms closed or moved first | no |
+| Voice rooms | delete own deputy rows; owned rooms: external first (note) | no |
 | Moderation cases | kept: `critical_record` | yes |
 | Tickets | kept: `critical_record` | yes |
 | Ticket archives | kept: `critical_record` | yes |
 | Verification | active ban: kept, `ban_evidence`; otherwise delete | yes |
 | Audit queue | manual item: owner check, see note; reported `unresolved` | no |
-| Starboard posts | kept: `shared_history`; named posts removed | no |
+| Starboard posts | kept: `shared_history`; named posts removed, local first | no |
 | Starboard opt-out | delete the opt-out record | no |
 | Stats/levels opt-out | kept (policy section 12); scope unchanged | no |
 | Profile | delete draft, published copy and notice record at once | no (never) |
@@ -82,13 +82,20 @@ Notes:
   records which. The shared queue is never wiped. Until the owner records the check the store
   is `unresolved`, never "no data" or zero. Delivered entries become staff log posts in
   Discord (section 5).
-- Voice rooms: a room the member still owns is closed or handed over under the voice-room rules
-  before its owner row goes. Other members' rows are never deleted by this request. Closing
-  or handing over the Discord channel is an external step (policy 8.3).
-- Starboard posts: removing a named post first marks its row removed (a local step, policy
-  8.2), so it is never posted again, then deletes the board message (an external step,
-  policy 8.3, which can end `uncertain` and is reconciled). The row of a kept post keeps the
-  author id; for the GDPR reviewer whether that id should be cleared on erasure. Named posts
+- Voice rooms, order **external first** (policy 8.4). The member's own deputy rows are a
+  plain local step. For a room the member still owns, the bot first closes or hands over
+  the Discord channel under the voice-room rules (an external step with its own intent).
+  The owner row is deleted, as a local step, only after the outcome is `done` or
+  `already_absent` and a lookup shows the room closed or handed over. While the call is
+  `failed` or `uncertain`, the owner row stays, the room is not reported closed, and the
+  step is reconciled by lookup; after the retry limit the owner records the outcome, and the
+  owner row goes only if the owner records the room closed or handed over. Other members'
+  rows are never deleted by this request.
+- Starboard posts, order **local first** (policy 8.4): removing a named post first marks its
+  row removed (a local step, policy 8.2), so it is never posted again, then deletes the
+  board message (an external step, which can end `uncertain` and is reconciled). The row of
+  a kept post keeps the author id; for the GDPR reviewer whether that id should be cleared
+  on erasure. Named posts
   can be removed in two ways: a post-removal request on its own at any time, or a post list
   confirmed inside an erasure request (policy 2.1 rule 2). Only listed posts the member
   authored are removed; every other post stays `shared_history`.
@@ -167,13 +174,16 @@ refused, not copied.
 
 - **Backups.** A deletion leaves a database backup only when that backup rotates out. The
   deletion journal is kept in two copies outside the database and outside every backup set
-  (policy 8.5), so a restore does not roll it back. At every start the bot compares each
-  database's high-water mark with the journal and applies again every local deletion the
-  database has not seen (policy 8.4). Discord calls are not repeated because of a restore;
-  only their local half is. If the journal is missing, broken, behind the database, or
-  already pruned past the restored backup, the bot does not start. The deletion record
-  retention must cover the longest backup retention. For the GDPR reviewer: whether this is
-  enough.
+  (policy 8.6), so a restore does not roll it back. Each database carries the installation
+  id and a high-water mark below which every entry is settled for it (policy 8.3). At every
+  start the bot replays every entry above the mark, finishes intents whose outcome is
+  missing, and applies again every local deletion the database has not seen (policy 8.5).
+  Discord calls are not repeated because of a restore; only their local half is. If the
+  journal is missing for a bound database (even with mark zero), broken, behind the
+  database, or already pruned past the restored backup, the bot does not start. It also
+  does not start while a database holds data with no journal and no binding, until the
+  owner's first-enable step (policy 8.5). The deletion record retention must cover the
+  longest backup retention. For the GDPR reviewer: whether this is enough.
 - **Discord copies.** Board posts, staff log channel posts and ticket channels live in Discord,
   not in these tables. They are a manual item in the request, never reported as zero. For the
   GDPR reviewer.
