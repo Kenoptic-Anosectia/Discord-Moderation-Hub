@@ -53,6 +53,9 @@ pub enum RuntimeError {
     StorageBusy,
     /// The stored cycle is not yet due at the handler's clock reading.
     NotYetDue { retry_in: i64 },
+    /// An older owed cycle is due but a newer genuine confirmation was admitted and is not
+    /// persisted yet. The newer confirmation has priority, so the older wake waits.
+    ConfirmationPending { retry_in: i64 },
     /// The job queue refused the schedule.
     QueueRefused,
     /// The reminder could not be posted.
@@ -73,6 +76,7 @@ impl RuntimeError {
             RuntimeError::CorruptState => "corrupt_state",
             RuntimeError::StorageBusy => "storage_busy",
             RuntimeError::NotYetDue { .. } => "not_yet_due",
+            RuntimeError::ConfirmationPending { .. } => "confirmation_pending",
             RuntimeError::QueueRefused => "queue_refused",
             RuntimeError::SendFailed => "send_failed",
             RuntimeError::NotStaff => "not_staff",
@@ -400,6 +404,42 @@ pub enum CommandOutcome {
     },
 }
 
+/// What one attempt to apply a validated confirmation did to the stored row.
+///
+/// A `Result` alone cannot say whether the row changed: the row write and the wake-up
+/// scheduling are two steps, and the second may fail after the first has committed. The
+/// owner needs the difference, because only a committed row discharges a retained candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmOutcome {
+    /// The row was committed (a new cycle started). `schedule` is the result of the wake-up
+    /// scheduling that followed; an `Err` there is schedule debt, not a lost confirmation.
+    Written {
+        /// What the runtime observed.
+        observation: Observation,
+        /// The scheduling result after the commit.
+        schedule: Result<(), RuntimeError>,
+    },
+    /// The row was not changed: disabled, shadow, ignored, or already seen. For an already
+    /// seen message `schedule` carries the result of repairing the current cycle's wake-up.
+    NotWritten {
+        /// What the runtime observed.
+        observation: Observation,
+        /// The repair result for the current cycle's wake-up.
+        schedule: Result<(), RuntimeError>,
+    },
+}
+
+/// What a reset did, with the commit separated from the scheduling that follows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetReport {
+    /// The command outcome as `reset` reports it when everything worked.
+    pub outcome: CommandOutcome,
+    /// True when the new cycle was written to the row.
+    pub committed: bool,
+    /// The wake-up scheduling result after the commit. `Err` means committed but unscheduled.
+    pub schedule: Result<(), RuntimeError>,
+}
+
 /// The runtime's view of the world: the configuration, the stored state and the two
 /// outbound traits.
 ///
@@ -549,36 +589,111 @@ impl Runtime<'_> {
     /// In shadow mode the decision is still made and reported, but nothing is
     /// written and no job is scheduled: a shadow run must not arm a real reminder.
     pub fn observe(&mut self, facts: &MessageFacts, now: i64) -> Result<Observation, RuntimeError> {
+        match self.confirm(facts, now)? {
+            ConfirmOutcome::Written {
+                observation,
+                schedule,
+            }
+            | ConfirmOutcome::NotWritten {
+                observation,
+                schedule,
+            } => schedule.map(|()| observation),
+        }
+    }
+
+    /// The stateless part of the decision, before any row is read.
+    ///
+    /// `None` means `facts` is a genuine confirmation as far as the message alone can tell
+    /// (the feature is live, the channel, guild, author, bot flag, webhook flag, id and
+    /// success marker all hold). Whether the id is already covered by the stored watermark
+    /// still depends on the row. `Some` is the observation of traffic that must never occupy a
+    /// retained slot, spend a retry budget or move a watermark.
+    pub fn screen(&self, facts: &MessageFacts) -> Option<Observation> {
         if !self.is_enabled() {
-            return Ok(Observation::Disabled);
+            return Some(Observation::Disabled);
         }
         if !self.channel_allowed(facts) {
-            return Ok(Observation::Ignored(IgnoreCode::WrongChannel));
+            return Some(Observation::Ignored(IgnoreCode::WrongChannel));
+        }
+        // No row is consulted: an empty state never reports `AlreadySeen`.
+        match policy::decide(facts, &self.config, &policy::State::default(), 0) {
+            Decision::Confirmed(_) => None,
+            ignored @ Decision::Ignored(_) => Some(Observation::Ignored(IgnoreCode::from_policy(
+                ignore_reason(&ignored),
+            ))),
+        }
+    }
+
+    /// The least a retained candidate needs: the identity the policy checks, a success marker
+    /// and nothing else. The message body and embed text never stay in memory.
+    pub fn minimal_facts(&self, facts: &MessageFacts) -> MessageFacts {
+        MessageFacts {
+            message_id: facts.message_id,
+            guild_id: facts.guild_id,
+            channel_id: facts.channel_id,
+            author_id: facts.author_id,
+            author_is_bot: facts.author_is_bot,
+            is_webhook: facts.is_webhook,
+            content: self.config.success_marker().to_string(),
+            embeds_text: String::new(),
+            interaction_name: None,
+        }
+    }
+
+    /// Apply one validated confirmation observed at `observed_at` and report what changed.
+    ///
+    /// `observed_at` fixes the cycle start and the deadline; it is never compared with the
+    /// stored time (a clock that stepped back must not discard a genuinely newer message).
+    /// `Err` is returned only for a failure BEFORE the row commit: nothing was written, so a
+    /// retained candidate stays owed. Once the row has committed, a scheduling failure is part
+    /// of the `Ok` outcome as schedule debt.
+    pub fn confirm(
+        &mut self,
+        facts: &MessageFacts,
+        observed_at: i64,
+    ) -> Result<ConfirmOutcome, RuntimeError> {
+        let not_written = |observation| ConfirmOutcome::NotWritten {
+            observation,
+            schedule: Ok(()),
+        };
+        if !self.is_enabled() {
+            return Ok(not_written(Observation::Disabled));
+        }
+        if !self.channel_allowed(facts) {
+            return Ok(not_written(Observation::Ignored(IgnoreCode::WrongChannel)));
         }
         let current = self.load_state()?;
         let policy_state = current.to_policy();
-        let (decision, next_state) = policy::observe(facts, &self.config, &policy_state, now);
+        let (decision, next_state) =
+            policy::observe(facts, &self.config, &policy_state, observed_at);
         let Decision::Confirmed(confirmation) = decision else {
             // A redelivered confirmation re-runs the idempotent schedule for the
             // current cycle: a queue that refused the schedule left the cycle with
             // no job, and the dedupe key makes a second schedule harmless.
+            let mut observation =
+                Observation::Ignored(IgnoreCode::from_policy(ignore_reason(&decision)));
+            let mut schedule = Ok(());
             if let Decision::Ignored(IgnoreReason::AlreadySeen) = decision {
-                if let Some(repaired) = self.repair_schedule(&current)? {
-                    return Ok(repaired);
+                match self.repair_schedule(&current) {
+                    Ok(Some(repaired)) => observation = repaired,
+                    Ok(None) => {}
+                    Err(error) => schedule = Err(error),
                 }
             }
-            return Ok(Observation::Ignored(IgnoreCode::from_policy(
-                ignore_reason(&decision),
-            )));
+            return Ok(ConfirmOutcome::NotWritten {
+                observation,
+                schedule,
+            });
         };
         let cycle = current.cycle + 1;
+        let observation = Observation::Confirmed {
+            message_id: confirmation.message_id,
+            next_due: confirmation.next_due,
+            cycle,
+        };
         if self.is_shadow() {
             // Shadow writes nothing and schedules nothing.
-            return Ok(Observation::Confirmed {
-                message_id: confirmation.message_id,
-                next_due: confirmation.next_due,
-                cycle,
-            });
+            return Ok(not_written(observation));
         }
         let next = BumpState::from_policy(
             self.config.guild_id(),
@@ -587,11 +702,11 @@ impl Runtime<'_> {
             Some(confirmation.next_due),
         );
         self.repo.save(&next)?;
-        self.schedule_for(&next, confirmation.next_due)?;
-        Ok(Observation::Confirmed {
-            message_id: confirmation.message_id,
-            next_due: confirmation.next_due,
-            cycle,
+        // From here the row is committed whatever the scheduling does.
+        let schedule = self.schedule_for(&next, confirmation.next_due).map(|_| ());
+        Ok(ConfirmOutcome::Written {
+            observation,
+            schedule,
         })
     }
 
@@ -759,6 +874,29 @@ impl Runtime<'_> {
         }
     }
 
+    /// True when this wake would claim the send for the stored row right now: the payload is
+    /// well formed and for this guild, and the stored cycle, due time and unmarked row match
+    /// it at a clock reading that has reached the due time.
+    ///
+    /// It only reads. The owner asks it before `run_reminder` so that an admitted newer
+    /// confirmation can be resolved first; a wake that would not send anyway (stale, marked,
+    /// early) never waits for a candidate.
+    pub fn wake_owes_send(&self, now: i64, job: &ReminderJob) -> Result<bool, RuntimeError> {
+        if !self.is_enabled() || self.is_shadow() || job.kind != KIND_REMINDER {
+            return Ok(false);
+        }
+        let payload = parse_reminder_payload(&job.payload_json)?;
+        if payload.guild != self.config.guild_id() {
+            return Ok(false);
+        }
+        let state = self.load_state()?;
+        Ok(matches!(
+            stored_reminder_status(&state, now),
+            ReminderStatus::Due { due_at }
+                if state.cycle == payload.cycle && due_at == payload.due_at
+        ))
+    }
+
     /// True when a command may act for the guild it was invoked in.
     ///
     /// The commands are registered globally, so they can be invoked from ANY guild
@@ -815,23 +953,49 @@ impl Runtime<'_> {
         guild_id: Option<u64>,
         now: i64,
     ) -> Result<CommandOutcome, RuntimeError> {
+        let report = self.reset_absorbing(staff, guild_id, now, None)?;
+        report.schedule?;
+        Ok(report.outcome)
+    }
+
+    /// `/bump reset` with the commit and the scheduling reported separately, and with the
+    /// message id of an admitted, not yet persisted confirmation absorbed into the watermark.
+    ///
+    /// The new cycle, its time and due, and `max(stored watermark, absorb)` are written by one
+    /// row save, so a superseded candidate can never confirm later. A denial, a disabled or
+    /// shadow runtime, or a failed save writes nothing and `committed` is false. `Err` is
+    /// returned only when the row could not be read or saved; a scheduling failure after the
+    /// save is `committed: true` with `schedule: Err(..)`.
+    pub fn reset_absorbing(
+        &mut self,
+        staff: StaffCheck,
+        guild_id: Option<u64>,
+        now: i64,
+        absorb: Option<u64>,
+    ) -> Result<ResetReport, RuntimeError> {
+        let refused = |outcome| ResetReport {
+            outcome,
+            committed: false,
+            schedule: Ok(()),
+        };
         if !self.is_enabled() {
-            return Ok(CommandOutcome::Disabled {
+            return Ok(refused(CommandOutcome::Disabled {
                 reply: "The bump feature is off.".to_string(),
-            });
+            }));
         }
         if !self.allows_command_from(guild_id) {
-            return Ok(CommandOutcome::WrongGuild {
+            return Ok(refused(CommandOutcome::WrongGuild {
                 reply: command_reply_wrong_guild(),
-            });
+            }));
         }
         if staff != StaffCheck::Staff {
-            return Ok(CommandOutcome::NotStaff {
+            return Ok(refused(CommandOutcome::NotStaff {
                 reply: reset_reply_not_staff(),
-            });
+            }));
         }
         let current = self.load_state()?;
-        let reset_state = current.to_policy().reset(now);
+        let mut reset_state = current.to_policy().reset(now);
+        reset_state.last_message_id = reset_state.last_message_id.max(absorb);
         let cycle = current.cycle + 1;
         let next_due = now.saturating_add(self.config.interval_secs() as i64);
         let mut next =
@@ -841,14 +1005,18 @@ impl Runtime<'_> {
         next.reminded = false;
         if self.is_shadow() {
             // Shadow changes nothing, so the reply says so.
-            return Ok(CommandOutcome::Done {
+            return Ok(refused(CommandOutcome::Done {
                 reply: reset_reply_shadow(next.cycle, next_due),
-            });
+            }));
         }
         self.repo.save(&next)?;
-        self.schedule_for(&next, next_due)?;
-        Ok(CommandOutcome::Done {
-            reply: reset_reply_done(&next),
+        let schedule = self.schedule_for(&next, next_due).map(|_| ());
+        Ok(ResetReport {
+            outcome: CommandOutcome::Done {
+                reply: reset_reply_done(&next),
+            },
+            committed: true,
+            schedule,
         })
     }
 
