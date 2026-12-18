@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 16 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 17 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -92,7 +92,8 @@ Notes:
   empty. Each room the member still owns is handled on its own: the bot first
   closes that Discord channel under the voice-room rules (an external step with its own
   intent). A data request never picks a new owner; the room may instead pass to another
-  member under the existing voice-room rules before the close. The lookup then decides the
+  member under the existing voice-room rules, but only before the checkpoint. The lookup
+  then decides the
   local step for that room (3.4): **closed** (channel gone) deletes the room's row, and the
   schema trigger `voice_rooms_delete_deputies` deletes its deputy rows, correct only because
   the channel no longer exists; **handed over** (the live row names another owner) changes
@@ -113,10 +114,19 @@ Notes:
   database write lock only when no unsettled row names the member; a row that scan finds is
   raised to the owner, never closed automatically. Every restored database
   without its step entry is checked, including a backup taken after the checkpoint while
-  a transfer or close was still racing the scan; only a database from after coverage is
+  a close was still racing the scan; only a database from after coverage is
   exempt. An erasure with voice rooms in scope is Completed only once coverage is done. The
   former owner never regains owner controls in the meantime, and other deputies (for
   example B) are kept.
+- Voice rooms while the erasure is open (policy 8.4, open voice-room scope): from the
+  checkpoint until the database holds the coverage step entry, every row naming the member
+  (owner or deputy) is quarantined, worked out from the journal at every start before any
+  handler runs, so a restore cannot lift it. Nobody can use, transfer, claim or clean up
+  that room through the bot, and the member cannot create or claim a room. This holds even
+  with no coverage intent yet, after a lost confirmation and after a withdrawal until a
+  `stopped` coverage. A quarantined row present at start-up may be stale from a restore:
+  it is closed automatically only if its channel is gone; otherwise the owner records
+  `owner_set`, `still_owned` or `closed`. Nothing closes another member's room by guesswork.
 - Starboard posts, order **local first** (policy 8.4): removing a named post first marks its
   row removed (a local step, policy 8.2), so it is never posted again, then deletes the
   board message (an external step, which can end `uncertain` and is reconciled). The row of
@@ -208,7 +218,8 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   the step entry of the `room_coverage` step that ends a `room_scope` checkpoint, replay
   checks the owner token of every restored
   `voice_rooms` row, never to delete by it, and stops the bot when a row naming the member
-  is not settled by a later entry for its channel (policy 8.4, 8.6).
+  is not settled by a later entry for its channel (policy 8.4, 8.6). Until that coverage
+  step entry is in the database, rows naming the member are quarantined (3.1).
 - Every `subject` step, the `room_scope` checkpoint and the `room_coverage` step are
   journaled even when the live set
   is empty (`already_absent`), so a backup from before the request is still covered.
@@ -244,7 +255,8 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   acts only on the rows its intent's selector names (3.4): a closed voice room by channel id
   (a handed-over room is never deleted by replay; an older backup that still shows the
   member as a room owner, from before voice-room coverage ended, stops the bot through
-  the `room_scope` and `room_coverage` entries), an
+  the `room_scope` and `room_coverage` entries; while that erasure is still open, its rows
+  are quarantined instead, 3.1), an
   audit-queue entry by row id and keyed digest, never by scanning for the member.
   Discord calls are not repeated because of a restore; only their local half is. If the
   journal is missing for a bound database (even with mark zero), broken, behind the

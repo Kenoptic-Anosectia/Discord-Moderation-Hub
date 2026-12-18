@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 16 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 17 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -634,7 +634,8 @@ external step has a fixed order, named per store in inventory section 3.1:
 - **External first** (voice rooms the member still owns). The external intent is written and
   flushed, and the bot closes the room channel under the voice-room rules. The bot never
   picks a new owner in a data request; the room may instead pass to another member under
-  the existing voice-room rules (`/vc transfer` or a claim) before the close happens. Each
+  the existing voice-room rules (`/vc transfer` or a claim), but only before the erasure's
+  `room_scope` checkpoint; after it the quarantine below refuses that. Each
   room is handled on its own, and the lookup decides which local step (8.2) follows:
   - **Closed** (the channel no longer exists in Discord): a local step with a `room_closed`
     selector (8.6) deletes that room's row. The existing schema trigger
@@ -651,8 +652,9 @@ external step has a fixed order, named per store in inventory section 3.1:
     local intent (the closed room) and none for the other, so no replay can touch the
     uncertain room's row.
 - **Voice-room coverage step (the end boundary).** The `room_scope` checkpoint marks where
-  voice-room handling starts, not where it ends: the live set can change after it (an
-  ordinary `/vc transfer`, a claim, a channel deleted in Discord, or a new room). So
+  voice-room handling starts, not where it ends: the live set can still change after it (a
+  channel deleted in Discord, a close by this erasure, or a restore), even though the
+  quarantine below refuses transfers, claims and new rooms for the member. So
   voice-room handling of an erasure ends with one more local intent with a `room_coverage`
   selector (8.6): the subject token, the home server id, the `room_scope` sequence number,
   an end code (`complete`, or `stopped` when a withdrawal or refusal ends voice-room
@@ -681,6 +683,45 @@ external step has a fixed order, named per store in inventory section 3.1:
   - A `stopped` coverage records the rooms kept after a withdrawal or refusal; the rest of
     the request follows section 6.1. An erasure with voice rooms in scope is not Completed
     (6.1) until its coverage step has outcome `done`.
+- **Open voice-room scope (quarantine).** A member's voice-room scope is *open* on a
+  database from the moment its `room_scope` intent is flushed until that database holds the
+  erasure's `room_coverage` step entry. This holds whatever state the request is in:
+  confirmed, `intake_incomplete` after a lost confirmation (8.9 rule 7), or withdrawn or
+  refused before coverage. The open scopes are worked out from the journal at every start
+  (8.5) and kept in memory, never stored in a database, so no restore can remove one. While
+  a scope is open:
+  - Every `voice_rooms` row whose owner token matches the subject, and every deputy row
+    whose member token matches, is quarantined. The voice-room module does not read it as
+    ownership or deputyship for anyone: no owner or deputy command, transfer, claim or panel
+    for it, and no empty-room cleanup or reconcile that deletes its channel or row
+    (`VOICE-ROOMS-RUNTIME.md`, Cleanup and Reconcile). The row and its deputy rows stay
+    unchanged; other deputies (B in the example below) are kept. Only the data-request steps
+    of this section and the owner's `room_resolved` act on it.
+  - The member cannot create or claim a room in that home server.
+  - Every voice-room write that changes ownership checks the open scopes inside its own
+    write transaction. The subject is added when the `room_scope` intent is flushed, before
+    the checkpoint's transaction takes the write lock, so a transfer either committed
+    before the checkpoint (the row names the new owner) or is refused.
+  - **Rows found at start-up.** At every start, after replay and before any handler, the
+    bot lists the quarantined owner rows (channel ids, in memory only). Such a row may be
+    stale from a restore while the live room belongs to someone else, and the bot cannot
+    tell, so the erasure never closes it automatically while the channel exists. If the
+    lookup finds the channel gone, `room_closed` applies as usual, because Discord never
+    reuses a channel id. Otherwise the room is raised to the owner, who records
+    `room_resolved`: `owner_set` (the row then names someone else and leaves quarantine),
+    `closed`, or `still_owned` (the per-room close above then goes on). A row whose latest
+    journal entry is already `still_owned` needs no new resolution. A restart during an open
+    erasure therefore needs the owner for each room the member still owns; that is the cost
+    of not knowing whether a restore happened.
+  - A lost confirmation leaves the scope open: new per-room closes wait for the fresh
+    confirmation, and the quarantine stays. The owner can resolve a start-up row at any
+    time without it, because `room_resolved` records a fact about the room and deletes none
+    of the member's data. A withdrawal or refusal ends the scope only through a `stopped`
+    coverage (above); a start-up row can be listed as kept only after `still_owned`. An
+    uncertain transfer is settled by the row the database holds: a row that still names the
+    member stays quarantined and is handled as above.
+  - When the coverage step entry commits, the scope closes and the quarantine of that
+    subject ends for that database.
 
 **Voice rooms after a restore.** The journal never holds a user id, so replay cannot rebuild
 a new owner's ownership. Replay therefore never deletes or rewrites the row of a handed-over
@@ -702,17 +743,26 @@ room and never removes a deputy row for it. Two cases stop the bot before it con
 The second check does not depend on any per-room intent or deputy row, and it does not
 trust the checkpoint's own step entry: the `room_scope` entry starts the check, and only the
 `room_coverage` step entry ends it for a database. Example: A owns room R; the checkpoint
-commits; a backup is taken; A then transfers R to C under the ordinary rules; the scan finds
-nothing and coverage commits. That backup holds the checkpoint's step entry and R owned by A
-but not the coverage step entry, so restoring it stops the bot; nothing is deleted and
-other deputies are kept until the owner resolves R. Both entries are in the journal whatever
+commits; a backup is taken; the erasure closes R (a `room_closed` entry for R) and coverage
+commits. Restoring that backup replays `room_closed` for R and the check passes. Had a row
+naming A in that backup no later entry for its channel (for example a row the live
+database lost through a change outside the bot's rules), restoring it would stop the bot;
+nothing is deleted by guesswork and other deputies are kept until the owner resolves that
+room. Both entries are in the journal whatever
 the backup holds. A database that holds the coverage step entry is from after it; a row
 naming the member there was created after voice-room handling ended, and the check does not
 apply to it. A backup restored while the erasure is still open (checkpoint step entry
-present, no coverage intent yet) does not stop the bot: the erasure goes on, and its
-coverage transaction scans the restored rows under the write lock, so a restored row naming
-the member that the erasure has not settled is raised to the owner (above) before coverage
-can commit. That a restore also
+present, no coverage intent yet) does not stop the bot, but the open-scope quarantine
+(above) applies before any handler runs: a restored row naming the member is never read as
+ownership, nothing closes it automatically while its channel exists, and it is raised to
+the owner. Example: A owns R; the checkpoint commits; a backup is taken; the bot crashes
+before the coverage intent; the backup is restored. A transfer of R to C after the
+checkpoint is refused (above), but the live room may still not match the restored row (for
+example a room changed by hand in Discord, or a transfer whose Discord result was
+uncertain). At
+start R/A is quarantined, so neither A nor anyone else can use R's controls and no cleanup
+deletes it, until the owner records `owner_set` (C), `still_owned` or `closed`. That a
+restore also
 reverts ordinary voice-room changes of other members is ordinary restore staleness (below).
 
 Nothing is deleted by guesswork in either case. While the bot is stopped nothing reads the
@@ -802,6 +852,10 @@ order:
   bot (below), and nothing is deleted or rewritten for it. The `room_scope` check runs for
   every checkpoint in the whole retained journal whose `room_coverage` intent exists and
   whose coverage step entry the database lacks, not only for entries above M;
+- for the database holding `voice_rooms`, after the entries above: the open voice-room
+  scopes (8.4) are built from the whole retained journal, one for every `room_scope`
+  intent whose `room_coverage` step entry that database still lacks, and the quarantined
+  rows found at start-up are listed; nothing is deleted or changed for them;
 - for the request-journal database, a request entry whose fact is not stored with that
   sequence: write it from the entry (8.2, request entries). A `response_intent` with no
   final outcome goes to the lookup or the owner (8.2); the response is never resent.
@@ -835,6 +889,8 @@ restored; only their local halves are replayed, from their own intents.
   `subject` selector for a store that needs a row selector;
 - a restored voice-room owner row cannot be reconciled from the journal (8.4) and no
   `room_resolved` entry for that room is applied (`dsr_room_owner_unresolved`);
+- the open voice-room scopes (8.4) cannot be built, or the voice-room feature is on and
+  cannot apply their quarantine (`dsr_room_scope_unenforced`);
 - the route key (8.8) is missing or unreadable while any sealed route record exists;
 - the tail witness (8.6) is missing or unreadable while any database is bound or the
   journal holds any entry after `genesis`, or it names a different installation id;
@@ -913,7 +969,9 @@ that already happened.
     intent for it, replay computes the owner token of each restored `voice_rooms` row of
     that home server, only as a check and never to select rows for deletion, reads the
     whole journal (entries after the checkpoint included), and stops the bot for a row
-    naming the subject that no later voice-room entry for its channel settles (8.4). The
+    naming the subject that no later voice-room entry for its channel settles (8.4). Until
+    the database holds the matching `room_coverage` step entry, the scope is open there and
+    the rows naming the subject are quarantined (8.4). The
     member's deputy rows are covered by the `subject` step.
   - `room_coverage`: the subject token, the home server id, the `room_scope` sequence
     number, the end code and, for `stopped`, the kept channel ids (8.4); no user id. On a
@@ -1256,6 +1314,7 @@ Appended to every notice:
 | Deletion journal outside the database, two copies, start-up reconciliation (8) | C |
 | High-water mark per database, installation binding, owner first-enable step (8.3, 8.5) | C |
 | Discord steps with intent, lookup-before-retry and `uncertain` outcome (8.4) | F |
+| Voice-room quarantine of an open scope: no use, cleanup or transfer of those rows (8.4) | F |
 | Request entries in the journal and the sealed route record (8.2, 8.8) | C |
 | Intake fault row, `receipt_unsettled`, route-record limit (8.8, 8.9) | C, G |
 | Intake and verified response contacts, `contact_unverified` hold (8.8) | C, G |
@@ -1392,6 +1451,12 @@ range. The list below names each of them and every other judgement in this contr
     automatically; any restored database without its step entry, including a backup taken
     after the checkpoint, is checked and stops the bot for an unsettled row; the erasure is
     Completed only once coverage is `done`; it is kept for the deletion record retention.
+51. Open voice-room scope quarantine (8.4, 8.5, inventory 3.1): from the `room_scope`
+    intent until coverage, the member's owner and deputy rows are not used by anyone, not
+    cleaned up and not transferred, and the member cannot create or claim a room, whatever
+    the request's state (including a lost confirmation or a withdrawal before coverage);
+    rows found at start-up are closed automatically only if the channel is gone, otherwise
+    the owner resolves them; another member's room can stay frozen until then.
 
 ## 12. Open decisions for Ava
 
@@ -1446,6 +1511,10 @@ range. The list below names each of them and every other judgement in this contr
   write lock, rows found by its scan raised to the owner rather than closed, the kept
   channel ids journaled for a `stopped` coverage, and that an erasure with voice rooms in
   scope is not Completed until coverage is `done`.
+- Confirm the open-scope quarantine (8.4): the member loses voice-room controls and cannot
+  create a room from the checkpoint until coverage, and a restart during an open erasure
+  raises each room the member still owns to the owner (`still_owned`, `owner_set` or
+  `closed`) unless its channel is gone.
 
 ## 13. Out of scope
 
