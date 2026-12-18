@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 26 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 27 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -337,9 +337,12 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   that limit, so no send is in flight when the contact is deleted (policy 8.2). The limit
   does not depend on the bot running: a separate scheduled route sweep removes each record
   by its deadline, read from a content-free expiry marker, without the key or the journal.
-  If neither the sweep nor the bot can run, or a copy cannot be written, removal is late;
-  the delay is journaled and raised to the owner. For the GDPR reviewer (policy 8.8, review
-  item 60), including storage snapshots of the route files. If
+  If neither the sweep nor the bot can run, or a copy cannot be written, removal is late.
+  Each removal is journaled with its time and actor; the marker is deleted only after that
+  evidence is durable, so a crash or failed log write after deletion still leaves a trace,
+  journaled with time bounds or as unknown (never a guessed time) and raised to the owner,
+  as is any late removal. For the GDPR reviewer (policy 8.8, review item 60), including
+  storage snapshots of the route files. If
   that record is missing, the response is held and never sent to a guessed contact (policy
   8.8). A request the bot could not record keeps its original receipt time through an
   intake fault row or the owner's evidence check; when a claimed earlier attempt can be
