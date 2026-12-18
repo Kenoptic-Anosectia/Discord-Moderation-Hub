@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 7 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 8 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -197,9 +197,10 @@ The answer is due within **one calendar month** of receipt. The older fixed 30-d
 retired (`DSR_DEADLINE_DAYS`, card B).
 
 - Receipt is the first moment the request reaches the bot or the owner mailbox through any
-  route in section 3. The clock is never restarted by identity checks, confirmations or a move
-  to another route. A request the bot could not record, and said so at once, has not
-  reached the bot (8.8, for the GDPR reviewer).
+  route in section 3: for the bot routes, the time Discord gives the member's message or
+  interaction; for email, the time the email reached the mailbox. It is never the time the
+  request was recorded. The clock is never restarted by identity checks, confirmations, a
+  move to another route, or a failure to record the request (8.9).
 - All dates are UTC calendar dates.
 - Due date: the same day number in the next month. If that month is shorter, the last day of
   that month.
@@ -225,8 +226,14 @@ date, so 31 January plus 3 months is 30 April, not 28 April.
 Reminder and status: the reminder is due from 00:00:00 UTC on the date
 `DSR_REMINDER_DAYS_BEFORE` days before the due date. Exactly at the due second the request is
 still "reminder due"; one second later it is overdue. A receipt time in the future is blocked
-as a clock fault. Completed and refused requests are never overdue. Approaching and overdue
-requests, including answers that could not be delivered, are raised to the owner.
+as a clock fault.
+
+**Answered** means the request is Completed or Refused and its final response has a final
+delivery outcome: `delivered`, or `not_deliverable` (8.2, 8.8). Completed and Refused are the
+final states of the work; on their own they do not mean answered. A request not answered by
+the due second is overdue. That includes a closed request whose response is `not_delivered`,
+`uncertain` or held (8.8). A progress response (6.1) does not answer a request. Approaching
+and overdue requests are raised to the owner.
 
 ### 4.2 Extension (for the GDPR reviewer)
 
@@ -277,6 +284,7 @@ are inclusive. "Card" is the card that reads and registers the key.
 | `DSR_JOURNAL_KEY_FILE` | unset | [OWNER TO SUPPLY] | new | C |
 | `DSR_JOURNAL_WITNESS_FILE` | unset | [OWNER TO SUPPLY] | new | C |
 | `DSR_ROUTE_KEY_FILE` | unset | [OWNER TO SUPPLY] | new | C |
+| `DSR_ROUTE_RECORD_MAX_DAYS` | 90 | 30 to 365 | new | C |
 | `DSR_EXTERNAL_STEP_MAX_ATTEMPTS` | 3 | 1 to 10 | new | F |
 | `DSR_OWNER_MAILBOX` | unset | [OWNER TO SUPPLY] | new | H |
 | `DSR_APPEALS_INVITE` | unset | [OWNER TO SUPPLY] | new | G, H |
@@ -289,6 +297,8 @@ are inclusive. "Card" is the card that reads and registers the key.
 - The reminder range ends at 27 so the reminder always starts after receipt, even in February.
 - `DSR_DELETION_RECORD_RETENTION_DAYS` must not be shorter than the longest backup retention
   in use, so a restored backup can still have deletions applied again (8.5, inventory 5).
+- `DSR_ROUTE_RECORD_MAX_DAYS` must not be longer than `DSR_JOURNAL_RETENTION_DAYS`; a bad
+  pair is a configuration error and the feature does not start (8.8).
 - The two journal directories must be on different storage, outside the database directory
   and every database backup set (8.6). The token key file is also outside the database
   directory and every backup set, and so is the route key file (8.8), kept apart from the
@@ -395,8 +405,9 @@ reviewer). Entry kinds:
   `out_of_scope`). Not final: `failed`, `uncertain`. A later outcome for the same intent
   replaces an earlier non-final one.
 - `request_received`: written when any request is received, before the member is told it
-  was received. It holds the request kind, the route kind (bot DM, appeals server, email or
-  manual) and the receipt time (UTC). It never holds the contact itself (8.8).
+  was received, or later from a fault row (8.9). It holds the request kind, the route kind
+  (bot DM, appeals server, email or manual) and the receipt time (UTC, 4.1), never the time
+  it was written. It never holds the contact itself (8.8).
 - `request_completed` (the request record): written when an erasure, opt-out or post-removal
   request becomes Completed. It holds the received and completed times (UTC) and the names
   of the stores handled with one final outcome each (deleted, kept with reason code).
@@ -463,7 +474,7 @@ The final response (6.1, or the refusal) is sent once, in this order: the closin
 (`request_completed` or `request_refused`) and its transaction; `response_intent`; one send
 through the contact in the sealed route record (8.8); `response_outcome`. `delivered` and
 `not_deliverable` are final. `not_delivered` and `uncertain` are not final and go to the
-owner.
+owner; they cannot stay open past the route-record limit (8.8, outstanding response).
 
 | Crash or restore point | Survives | Reconciliation (8.5) |
 | --- | --- | --- |
@@ -683,10 +694,10 @@ attachment names, confirmations or copies. No id, text or per-member count appea
 
 Journal entries never hold a contact, so a restored database could otherwise leave a request
 with no way to answer it. For each request the bot therefore keeps a **sealed route record**:
-the request id, the route kind and the contact needed to answer. The contact is the Discord
-user id for the bot-DM and appeals-server routes, the email address for the email route, and
-the contact the owner verified for the manual route (2.1 B). It holds nothing else: no
-message text, no reason, no reference code.
+the request id, the route kind, the receipt time (4.1) and the contact needed to answer. The
+contact is the Discord user id for the bot-DM and appeals-server routes, the email address
+for the email route, and the contact the owner verified for the manual route (2.1 B). It
+holds nothing else: no message text, no reason, no reference code.
 
 - **Sealed.** Authenticated encryption under `DSR_ROUTE_KEY_FILE` [OWNER TO SUPPLY], a key
   apart from the token key and the reference-code key, outside the database directory and
@@ -696,39 +707,93 @@ message text, no reason, no reference code.
 - **Where.** One file per request in a `routes` subdirectory of both journal directories
   (8.6), so a database restore never removes or rolls it back. It counts as written only
   when flushed to both copies.
-- **Order at receipt.** Sealed route record on both copies, then `request_received`, then
-  the request row (8.2), then any reply to the member. If either of the first two writes
-  fails, the member is told at once, through the route used, that the request could not be
-  recorded and to try again, and the failure is raised to the owner with a coarse code. A
-  route record with no `request_received` entry (a crash between the two) is deleted at
-  start-up; no reply was sent for it. For an email the owner records it again with the time
-  the email reached the mailbox (4.1). For the bot routes this narrows 4.1: a request the
-  bot could not record, and said so at once, is treated as not received by the bot. For the
-  GDPR reviewer.
+- **Order at receipt.** Sealed route record on both copies, then `request_received` (with
+  the receipt time of 4.1), then the request row (8.2), then the reply to the member. If
+  either of the first two writes fails, section 8.9 applies: the request has still been
+  received. A route record with no `request_received` entry (a crash between the two) is
+  never discarded: at the next start the bot writes `request_received` with the receipt
+  time held in the record, and raises the request to the owner because no reply was sent.
 - **Request id.** Every response to the member quotes the request id (random, not the
   reference code), so a delivery can be checked without reading content (8.2).
 - **Deleted.** From both copies once the request is closed and its `response_outcome` is
   final (`delivered` or `not_deliverable`) and settled (8.3). After that a restore needs no
-  contact: the journal already records that the response was handled. The record is never
-  kept longer than `DSR_JOURNAL_RETENTION_DAYS` after the request closes. An erasure request
-  does not delete its own route record before its response is final, because the record is
-  needed to send it. For the GDPR reviewer: keeping a contact outside the database until the
-  response is final.
+  contact: the journal already records how the response ended. An erasure request does not
+  delete its own route record before its response is final, because the record is needed
+  to send it. The record is never kept longer than `DSR_ROUTE_RECORD_MAX_DAYS` after the
+  request closes (proposed 90; never more than `DSR_JOURNAL_RETENTION_DAYS`). For the GDPR
+  reviewer: keeping a contact outside the database until the response is final.
+- **Outstanding response.** A closed request whose response is `not_delivered`,
+  `uncertain` or held (below) is not answered (4.1). It is raised to the owner at once and
+  again `DSR_REMINDER_DAYS_BEFORE` days before the route-record limit. The owner resolves
+  it by a check (8.2) or by recording `not_deliverable` with a reason code. If it is still
+  not final at the limit, the bot writes `response_outcome` `not_deliverable` with reason
+  code `route_expired`, raises it to the owner, and only then deletes the route record. It
+  is never recorded as `delivered`. The request stays Completed or Refused and its request
+  journal entry shows that the response was not delivered; the member can still ask for the
+  status by route 1 or 2, or open a new request.
 - **Missing or unreadable record** (a fault: it must exist from receipt to the final
   delivery outcome; checked at start-up and before each send). The response for that
-  request is held as `route_unavailable` and raised to the owner; the request keeps its
-  clock and counts as overdue as usual. The response is never sent to a guessed, remembered
-  or reconstructed contact, and the bot does not reach out to anyone to find the member. It
-  is released only (1) when the owner re-establishes the contact through the route 3 checks
-  (section 3), for example from the original email for that request in the owner mailbox,
-  and records it as a manual attestation; or (2) when the member contacts the bot again,
-  passes route 1 or 2, and the keyed token of their user id matches the request's subject
-  token.
+  request is held as `route_unavailable` and raised to the owner; it is an outstanding
+  response (above) and the request is overdue after its due date (4.1). The response is
+  never sent to a guessed, remembered or reconstructed contact, and the bot does not reach
+  out to anyone to find the member. It is released only (1) when the owner re-establishes
+  the contact through the route 3 checks (section 3), for example from the original email
+  for that request in the owner mailbox, and records it as a manual attestation; or (2) when
+  the member contacts the bot again, passes route 1 or 2, and the keyed token of their user
+  id matches the request's subject token.
+
+### 8.9 A request the bot could not record
+
+A request that reached the bot has been received, even if the bot could not record it. A
+recording failure never moves the receipt time later, is never described to the member as
+"not received", and never asks the member to send the request again.
+
+1. **Fault row.** If the sealed route record or `request_received` cannot be written, the
+   bot writes an intake fault row in the request-journal database: a request id, the route
+   kind, the receipt time and, for the bot routes, the Discord user id needed to answer.
+   Nothing else. The member gets one reply: the request arrived on {date} UTC, its request
+   id, recording is delayed, the date is kept and there is no need to send it again. The
+   fault is raised to the owner with a coarse code.
+2. **Moving it.** When the journal can be written again, the bot writes the sealed route
+   record and `request_received` with the original receipt time, then stores the request row
+   and deletes the fault row in one transaction. The clock has run from the original receipt
+   the whole time. A fault row is kept no longer than that and reaches backups only until
+   they rotate out (for the GDPR reviewer).
+3. **Nothing writable.** If the fault row cannot be written either, nothing durable exists.
+   The reply still states the arrival date and a request id and asks the member to keep it.
+   The bot logs a coarse `intake_unrecorded` event with its time and no id (8.7).
+4. **Recovering a lost intake.** This covers rule 3, a crash before anything was written,
+   and a restore that removed a fault row. When the member contacts again and says an
+   earlier attempt reached the bot, the new request is marked `receipt_unsettled`. The owner
+   checks the evidence: the bot's earlier reply quoting the request id in its DM channel
+   (looked up by the bot in `live`), the request id or date the member quotes, and the times
+   of `intake_unrecorded` events, intake faults or a crash in the logs. The owner records,
+   as an attestation, the earliest receipt time the evidence supports; if it only narrows
+   the time to a range, the start of the range is used. If no evidence supports an earlier
+   attempt, the owner records that and the new contact is the receipt.
+5. **Completion gate.** While a request is `receipt_unsettled`, its due date is provisional,
+   computed from the earliest date the member states, and it cannot become Completed until
+   the owner records the receipt time. Work on the request goes on as usual meanwhile.
+6. **Email.** For the email route the mailbox already holds the evidence. The owner records
+   the request with the time the email reached the mailbox, whatever happened to recording.
+
+| Crash or failure point | What exists | Receipt time kept by |
+| --- | --- | --- |
+| Before any write, no reply | nothing (the member may see an error) | rule 4 |
+| Route record written, `request_received` not | route record | next start (8.8) |
+| `request_received` written, row not | the entry | replay applies it (8.2) |
+| Row written, reply not sent | entry and row | open request; the member can ask status |
+| Journal write fails | fault row | rule 2 |
+| Journal and fault-row writes fail | the reply and the log time | rule 4 |
+| Backup restored before the fault row moved | the reply and the log time | rule 4 |
+
+For the GDPR reviewer: the fault row holding a Discord user id inside the database for a
+short time, and the evidence the owner relies on in rule 4.
 
 ## 9. Private messages (DMs)
 
-Three kinds of notice. Each carries a reference code and the contact details. Each is one attempt
-most: no retry, no other channel tried, no message to another account, and no notice to
+Three kinds of notice. Each carries a reference code and the contact details. Each is sent
+at most once: no retry, no other channel tried, no message to another account, and no notice to
 existing members in bulk at launch (they can ask for a code privately instead).
 
 | Notice | When | Notes |
@@ -803,6 +868,7 @@ Appended to every notice:
 | High-water mark per database, installation binding, owner first-enable step (8.3, 8.5) | C |
 | Discord steps with intent, lookup-before-retry and `uncertain` outcome (8.4) | F |
 | Request entries in the journal and the sealed route record (8.2, 8.8) | C |
+| Intake fault row, `receipt_unsettled`, route-record limit (8.8, 8.9) | C, G |
 | Typed per-store scope and hold facts, including profile and starboard stores | D |
 | Copy package with reviewed fields per store | E |
 | Holds apply to every store today; only holdable stores from now on | F |
@@ -882,11 +948,16 @@ range. The list below names each of them and every other judgement in this contr
 39. Receipt, completion, refusal and delivery written to the journal before the request
     journal (8.2); a final response with no final delivery result is checked, not resent.
 40. The sealed route record (8.8): a contact kept, encrypted, outside the database and its
-    backups from receipt until the final response is delivered or found undeliverable;
-    who may open it; and `DSR_ROUTE_KEY_FILE`.
-41. A request the bot could not record treated as not received when the member is told at
-    once (4.1, 8.8); and a response held as `route_unavailable`, released only through
-    route 3 or a new contact from the member, never to a guessed contact.
+    backups from receipt until the final response is delivered or found undeliverable, at
+    most `DSR_ROUTE_RECORD_MAX_DAYS` (proposed 90, range 30 to 365) after closing; who may
+    open it; and `DSR_ROUTE_KEY_FILE`.
+41. A response held as `route_unavailable`, released only through route 3 or a new contact
+    from the member, never to a guessed contact (8.8).
+42. A request the bot could not record (8.9): receipt kept from Discord's or the mailbox's
+    time, the intake fault row holding a Discord user id in the database for a short time,
+    the owner's evidence check for a lost intake, and the `receipt_unsettled` gate.
+43. "Answered" (4.1): a closed request whose response is not delivered stays overdue; at
+    the route-record limit the response is closed as `not_deliverable` (`route_expired`).
 
 ## 12. Open decisions for Ava
 
@@ -912,8 +983,12 @@ range. The list below names each of them and every other judgement in this contr
   either journal copy (8.6), and decide the recovery step if the witness shows that entries
   were lost from both copies; until then the bot stays stopped.
 - Supply the route key file location, and confirm the sealed route record (8.8): a contact
-  kept outside the database until the final response is handled, and the hold of a
-  response whose record is missing.
+  kept outside the database until the final response is handled or the route-record limit,
+  and the hold of a response whose record is missing.
+- Confirm the handling of a request the bot could not record (8.9): the fault row, the
+  owner's evidence check, and that completion waits for the receipt time to be settled.
+- Confirm that a response still undelivered at the route-record limit is closed as
+  `not_deliverable` (`route_expired`) and its contact deleted (8.8).
 
 ## 13. Out of scope
 

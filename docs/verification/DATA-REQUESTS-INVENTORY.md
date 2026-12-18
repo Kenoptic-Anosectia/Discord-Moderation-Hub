@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 7 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 8 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -47,7 +47,7 @@ exist in code yet; card D adds their codes once their storage cards land.
 | Starboard opt-out | `starboard_opt_outs.user` | to be named by card D | planned |
 | Stats/levels opt-out | opt-out record (no table yet) | to be named by card D | planned |
 | Profile | draft, published, notice record | to be named by card D | planned |
-| Data-request records | codes, journal, deletion record | to be named by card C | planned |
+| Data-request records | codes, journal, deletion record, intake fault rows | card C | planned |
 | Deletion journal | two files outside the database (policy 8.6) | named by card C | planned |
 | Sealed route records | one file per request, both journal copies (policy 8.8) | card C | planned |
 
@@ -74,7 +74,7 @@ exist in code yet; card D adds their codes once their storage cards land.
 | Stats/levels opt-out | kept (policy section 12); scope unchanged | no |
 | Profile | delete draft, published copy and notice record at once | no (never) |
 | Data-request records | kept for their own retention settings | no |
-| Sealed route records | kept until the final response is handled, then deleted (policy 8.8) | no |
+| Sealed route records | kept until the response is final or the limit (policy 8.8) | no |
 
 Notes:
 
@@ -193,9 +193,13 @@ refused, not copied.
   backup that predates the request or its delivery result is rebuilt from them without
   sending the response twice (policy 8.2). The journal holds no contact; the contact needed
   to answer is kept, encrypted, in a sealed route record beside the journal copies until the
-  response is handled. If that record is missing, the response is held and never sent to a
-  guessed contact (policy 8.8). The deletion record retention must cover the
-  longest backup retention. For the GDPR reviewer: whether this is enough.
+  response is final, and at most `DSR_ROUTE_RECORD_MAX_DAYS` after the request closes; a
+  response still undelivered then is closed as `not_deliverable` and the owner is told. If
+  that record is missing, the response is held and never sent to a guessed contact (policy
+  8.8). A request the bot could not record keeps its original receipt time through an
+  intake fault row or the owner's evidence check (policy 8.9). The deletion record
+  retention must cover the longest backup retention. For the GDPR reviewer: whether this
+  is enough.
 - **Discord copies.** Board posts, staff log channel posts and ticket channels live in Discord,
   not in these tables. They are a manual item in the request, never reported as zero. For the
   GDPR reviewer.
