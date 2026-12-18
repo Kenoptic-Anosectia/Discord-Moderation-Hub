@@ -502,4 +502,27 @@ mod tests {
         assert_eq!(voice, 0);
         assert_eq!(kept, 1);
     }
+
+    #[test]
+    fn intervening_malformed_row_insertion_returns_stale_without_writes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let mut repo = Repository::new(&mut conn);
+        repo.migrate().unwrap();
+        drop(repo);
+        conn.execute(
+            "INSERT INTO voice_sessions VALUES ('42','1','9',0,100,'0:100:2')",
+            [],
+        )
+        .unwrap();
+
+        let err = Repository::new(&mut conn)
+            .commit(TEST_GUILD, &voice_delta(1, 100), &[], &[])
+            .unwrap_err();
+        assert_eq!(err, RepoError::Stale);
+        assert_eq!(voice_total(&conn), 0);
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM voice_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 1);
+    }
 }
