@@ -38,40 +38,80 @@ section 11. The privacy notice must not quote these values until that review is 
 
 | Request | Member for self | Owner for a member | Staff | Bot account |
 | --- | --- | --- | --- | --- |
-| Copy my data | yes | yes | no | refused |
-| Delete my non-critical data | yes (see 2.1) | yes | no | refused |
+| Copy my data | yes | yes, manual route (2.1 B) | no | refused |
+| Delete my non-critical data | yes (2.1 A) | yes, manual route (2.1 B) | no | refused |
 | Stats/levels opt-out | yes | yes | no | refused |
-| Stats/levels opt-in | yes | yes today (see 12) | no | refused |
+| Stats/levels opt-in | yes | unchanged today; open (2.2) | no | refused |
 | Starboard opt-out | yes | yes, may record | no | refused |
 | Starboard opt-in | yes | never | never | refused |
-| Remove a specific starboard post | yes, if author | yes | no | refused |
+| Remove a specific starboard post | yes, if author | yes, manual route (2.1 B) | no | refused |
 
 - "Owner" means the configured server owner. An unknown owner status is refused.
+- "Owner for a member" means the owner records a request that the member, or a person with
+  authority to act for them, made through the manual route (2.1 B). The owner does not open
+  a copy or erasure request on their own initiative.
 - Staff get no delegated data-request powers. Starboard staff controls (exclude, remove and
   block) are moderation tools in the starboard cards, not data requests.
-- Nobody can opt a member in on their behalf (starboard decision D5). Whether the same applies
-  to stats/levels is open (section 12).
-- A request made for another person, for example by a representative, goes to the owner's
-  manual check (route 3). For the GDPR reviewer: what evidence of authority is needed.
+- A request made for another person, for example by a representative, always uses the
+  manual route (2.1 B). For the GDPR reviewer: what evidence of authority is needed.
 - Starboard opt-out and opt-in stay guild-only `/starboard` commands. A departed member's
   starboard choices are handled through the erasure and per-post removal requests here.
 
-### 2.1 Erasure flow
+### 2.1 Opening and confirming a request
 
-1. The member opens the request for themselves and confirms it in a private interaction. The
-   bot stores that confirmation separately; it is never turned into an owner event.
-2. The profile step runs as soon as identity is confirmed and the member confirms: no hold can
-   apply to the profile store, and members can already delete a profile without staff.
-3. Every other step waits for the owner to release the plan in the restricted operator
-   surface, after checking holds, scope and plan version. The owner cannot release a deletion
-   of critical records through this path.
-4. At execution the bot checks holds and identity again, works store by store, records a
+Nothing is copied or deleted until two things are confirmed: who is asking (section 3) and
+the exact scope, confirmed by the member or by a person with authority to act for them.
+There are two ways to give those confirmations. Both keep the original receipt time.
+
+**A. Self route (identity routes 1 and 2).** The member opens the request and confirms the
+scope in a private interaction from the confirmed Discord account. The bot stores this as a
+self-confirmation, separately; it is never turned into an owner event.
+
+**B. Manual route (identity route 3, or a representative).** For a person who cannot use
+Discord or a reference code, and for every request made on someone else's behalf. No Discord
+access is needed.
+
+1. The owner checks identity by hand (section 3, route 3). For a representative, the owner
+   also checks the authority to act. If either check fails, nothing is copied or deleted.
+2. The owner sends the requester, through the same contact used for the identity check, a
+   short scope summary: request kind, store categories affected, and what will be kept and
+   why. It contains no data content and no case details.
+3. The requester confirms that summary in writing. The owner does not act on their own
+   reading of an earlier message.
+4. The owner records a manual attestation in the restricted operator surface: route 3, the
+   identity-check date and outcome, the evidence category (never copies of evidence), the
+   authority-check outcome for a representative, the scope summary version and the date of
+   the written confirmation. It is stored as its own confirmation kind
+   (`manual_attestation`), separate from self-confirmations and from the later owner release.
+   Only the owner can record it; staff never can.
+5. From here the manual attestation stands in for the private-interaction confirmation of
+   route A. Every later check is the same. For the GDPR reviewer: the scope summary and
+   written confirmation step, and copy delivery to a representative.
+
+**Then, for both routes:**
+
+1. The profile step runs as soon as identity and scope are confirmed (route A or B): no hold
+   can apply to the profile store, and members can already delete a profile without staff.
+2. Every other step waits for the owner to release the plan in the restricted operator
+   surface, after checking holds, scope and plan version. The release is a separate recorded
+   act, even when the same owner recorded a manual attestation. The owner cannot release a
+   deletion of critical records through this path.
+3. At execution the bot checks holds and identity again, works store by store, records a
    checkpoint per store, stops on conflicting facts and resumes without repeating finished
    steps. It reports what was deleted, kept and unresolved, and never marks partial work done.
 
 Request states stay as today: Received, Verified, InProgress, Completed; any open state can
 become Refused. Completed and Refused are final. One open request per account, home server and
 kind; a repeat joins the open request and keeps its receipt time.
+
+### 2.2 Opting in on someone else's behalf
+
+- **Starboard: never.** Nobody can opt a member back in to the starboard on their behalf
+  (starboard decision D5). Only the member can, with `/starboard`.
+- **Stats/levels: unchanged, awaiting Ava's decision.** Today's code lets the owner record a
+  stats/levels opt-in for a member. Cards B to I keep that behaviour exactly as it is: they do
+  not extend it (no staff, no new route, no bulk use) and do not remove it until Ava decides
+  (section 12; proposal: forbid it, as for starboard).
 
 ## 3. Identity routes, in order
 
@@ -89,8 +129,9 @@ not available to the person.
    authenticates the account; no code is needed. Joining the appeals server is not an appeal.
 3. **Owner's manual check (last resort).** The person emails the owner, who checks identity by
    hand before anything is released or deleted. The owner records the date, the route and the
-   outcome, not copies of evidence. Never ask for passwords, Discord tokens or identity
-   documents by ordinary email. For the GDPR reviewer: what evidence is proportionate.
+   outcome, not copies of evidence. Scope is then confirmed as in section 2.1 B. Never ask
+   for passwords, Discord tokens or identity documents by ordinary email. For the GDPR
+   reviewer: what evidence is proportionate.
 
 Rules for every route:
 
@@ -225,6 +266,9 @@ the first match decides each store.
 - Opt-out requests change only activity and levels within the chosen scope; other stores are
   `out_of_scope`. The stats/levels opt-out flag is not deleted by erasure (see section 12).
 - A store with no rows is still listed as a no-op. That is not proof no data ever existed.
+- A manual item (the audit queue, Discord copies) stays `unresolved` until the owner records
+  the check. The request cannot be marked Completed while an item is `unresolved` without a
+  recorded reason that the member is told.
 
 ## 7. Holds
 
@@ -335,6 +379,7 @@ Appended to every notice:
 | --- | --- |
 | Fixed-day clock (`DSR_DEADLINE_DAYS`) becomes the calendar-month rule; reminder 1 to 27 | B |
 | A member may open and confirm their own erasure; owner release stays separate | B |
+| Manual attestation as its own confirmation kind (2.1 B); stats/levels opt-in unchanged | B |
 | Reference codes, request journal and deletion record do not exist | C |
 | Typed per-store scope and hold facts, including profile and starboard stores | D |
 | Copy package with reviewed fields per store | E |
@@ -349,33 +394,53 @@ The profile and starboard steps can only be built after their own storage cards 
 
 ## 11. Values for the GDPR reviewer to check
 
+Every row of the tables in sections 4.3 and 5 is part of this review, with its default and
+range. The list below names each of them and every other judgement in this contract.
+
 1. Calendar-month rule: UTC dates, end-of-day due time, no move for weekends or holidays.
 2. Clock start at receipt and its relation to identity-proof delays.
 3. Extension conditions, the two-month limit counted from receipt, and the member message.
 4. Route 1 by email: that a code alone never releases or deletes anything.
 5. Route 3: what evidence is proportionate for a manual identity check.
-6. Requests made on another person's behalf: evidence of authority.
-7. Keeping moderation cases, tickets and ticket archives as critical records on erasure.
-8. Keeping verification records during an active ban.
-9. Starboard posts kept as shared history on erasure. "Shared history" is not one of the
-   listed erasure exceptions; check that per-post removal is easy and the notice is clear.
-10. Erasing the starboard opt-out record, and telling the member future messages may be
+6. Requests made on another person's behalf: evidence of authority, and copy delivery to a
+   representative.
+7. The manual route (2.1 B): scope summary sent to the verified contact, written
+   confirmation, and the manual attestation record.
+8. Owner opt-in on a member's behalf for stats/levels, kept unchanged until Ava decides (2.2).
+9. Reminder `DSR_REMINDER_DAYS_BEFORE`: 7 days before the due date (range 1 to 27).
+10. Confirmation limits: 5 failed confirmations (range 1 to 20) per 15-minute window (range 5
+    to 1,440 minutes), and a confirmation lifetime of 10 minutes (range 2 to 60).
+11. Copy rebuild cooldown `DSR_COPY_REBUILD_COOLDOWN_HOURS`: 24 hours (range 1 to 168).
+12. Prepared copy staging `DSR_EXPORT_STAGING_HOURS`: 24 hours (range 1 to 72).
+13. Copy cap `DSR_EXPORT_MAX_ROWS_PER_STORE`: 100,000 rows per store (range 100 to
+    10,000,000); a truncated store is completed by the owner by the original due date.
+14. Opt-out default scope `DSR_OPT_OUT_DEFAULT_SCOPE`: both (stats and levels).
+15. The audit queue as a manual item for copy and erasure (inventory section 3).
+16. Keeping moderation cases, tickets and ticket archives as critical records on erasure.
+17. Keeping verification records during an active ban.
+18. Starboard posts kept as shared history on erasure. "Shared history" is not one of the
+    listed erasure exceptions; check that per-post removal is easy and the notice is clear.
+19. Erasing the starboard opt-out record, and telling the member future messages may be
     starred again if they stay in or rejoin the server.
-11. Keeping the stats/levels opt-out flag after erasure.
-12. Profile retention of 90 days after leaving, and whether a ban should shorten it.
-13. The holdable store list and the hold review interval.
-14. Deletion record fields, the keyed token, and 365 days retention.
-15. Request journal retention of 365 days after closing.
-16. Code lifetime 90 days and confirmation lifetime 10 minutes.
-17. Deletions reaching backups only when they rotate out, with replay after a restore.
-18. Copies of data outside the database (board posts, staff log posts, ticket channels).
-19. The draft notice wording in section 9.1.
+20. Keeping the stats/levels opt-out flag after erasure, and what its copy contains.
+21. Profile retention of 90 days after leaving, and whether a ban should shorten it.
+22. The holdable store list and the hold review interval.
+23. Deletion record fields, the keyed token, and `DSR_DELETION_RECORD_RETENTION_DAYS` of 365
+    days (range 30 to 1,095).
+24. Request journal retention `DSR_JOURNAL_RETENTION_DAYS` of 365 days after closing (range
+    30 to 1,095).
+25. Code lifetime `DSR_CODE_LIFETIME_DAYS` of 90 days (range 7 to 365).
+26. Deletions reaching backups only when they rotate out, with replay after a restore.
+27. Copies of data outside the database (board posts, staff log posts, ticket channels).
+28. The draft notice wording in section 9.1.
 
 ## 12. Open decisions for Ava
 
-- Owner opt-in on a member's behalf for stats/levels: today's code allows it; starboard
-  forbids it. Proposal: forbid it for stats/levels too.
+- Owner opt-in on a member's behalf for stats/levels: today's code allows it and cards B to I
+  keep it unchanged (2.2); starboard forbids it. Proposal: forbid it for stats/levels too.
 - Whether erasure should also delete the stats/levels opt-out flag, as it does for starboard.
+- Confirm that the owner acts for a member only on a request from the member or a person with
+  authority, through the manual route (2.1 B), and the scope summary step it uses.
 - Confirm the holdable store list (section 7) and that profile deletion runs without owner
   release (section 2.1).
 - Supply the owner mailbox, appeals invite and appeals server id when ready.

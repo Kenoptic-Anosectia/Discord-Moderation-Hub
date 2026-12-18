@@ -45,6 +45,7 @@ exist in code yet; card D adds their codes once their storage cards land.
 | Audit queue | none (`log_outbox`) | `audit_log_queue`: not_stored | today |
 | Starboard posts | `starboard_rows.author` | `starboard`: not_stored | planned |
 | Starboard opt-out | `starboard_opt_outs.user` | to be named by card D | planned |
+| Stats/levels opt-out | opt-out record (no table yet) | to be named by card D | planned |
 | Profile | draft, published, notice record | to be named by card D | planned |
 | Data-request records | codes, journal, deletion record | to be named by card C | planned |
 
@@ -65,14 +66,21 @@ exist in code yet; card D adds their codes once their storage cards land.
 | Tickets | kept: `critical_record` | yes |
 | Ticket archives | kept: `critical_record` | yes |
 | Verification | active ban: kept, `ban_evidence`; otherwise delete | yes |
-| Audit queue | not searched; entries leave the queue when delivered | no |
+| Audit queue | manual item: owner check, see note; reported `unresolved` | no |
 | Starboard posts | kept: `shared_history`; named posts removed | no |
 | Starboard opt-out | delete the opt-out record | no |
+| Stats/levels opt-out | kept (policy section 12); scope unchanged | no |
 | Profile | delete draft, published copy and notice record at once | no (never) |
 | Data-request records | kept for their own retention settings | no |
 
 Notes:
 
+- Audit queue (`log_outbox`): it has no member column and its payloads are not searched by
+  the bot. It is a manual item in every erasure: the owner checks undelivered entries for the
+  member and removes only entries about that member, or lets them drain on delivery and
+  records which. The shared queue is never wiped. Until the owner records the check the store
+  is `unresolved`, never "no data" or zero. Delivered entries become staff log posts in
+  Discord (section 5).
 - Voice rooms: a room the member still owns is closed or handed over under the voice-room rules
   before its owner row goes. Other members' rows are never deleted by this request.
 - Starboard posts: removing a named post deletes the board message and marks its row removed,
@@ -115,13 +123,20 @@ refused, not copied.
 | Tickets | opened and closed dates, category, status | transcript (see below) |
 | Ticket archives | owner-reviewed extract on request | other members' messages |
 | Verification | owner-reviewed explanation | verification evidence |
+| Audit queue | manual item: owner-reviewed extract of own entries | other members, staff |
 | Starboard posts | own tracked posts: date, state, board link | other members |
 | Starboard opt-out | opt-out date | none |
+| Stats/levels opt-out | current scope (stats, levels, both) and dates once stored | who set it |
 | Profile | draft, published copy, notice versions seen | none |
 | Data-request records | own requests: dates, routes, outcomes | codes, digests, keys |
 
 - Mixed records (tickets, archives, verification) need an owner-reviewed extract. A count is
   never sent as the copy.
+- Audit queue: the manifest lists it as a manual item. The owner adds an extract of the
+  member's own data from undelivered entries, with other people's data removed, or marks it
+  `unresolved` with the reason. It is never reported as empty because nothing was searched.
+- Stats/levels opt-out: the record is kept after an erasure, so a later copy still lists it.
+  The copy says whether it is in force and its scope; it never names staff.
 - A profile copy goes to that member only. The owner can look at data if truly needed but does
   not get a copy each time.
 - Over `DSR_EXPORT_MAX_ROWS_PER_STORE` the store is marked truncated; the owner sends the rest
