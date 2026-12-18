@@ -2065,6 +2065,10 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[path = "storage/voice_probe_tests.rs"]
+mod voice_probe_tests;
+
 /// Read-only probe tests. Every database is a synthetic file in a disposable directory; no
 /// real store is opened. Fixtures use raw SQL so no call here goes through the core runner.
 #[cfg(test)]
