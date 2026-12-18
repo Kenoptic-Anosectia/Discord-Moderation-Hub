@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 25 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 26 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -329,12 +329,17 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   one, recorded in the journal and applied before use. Verifying a contact is a separate act
   before the scope confirmation and never stands in for it; a scope confirmation lost in a
   restore is asked for again. An unverified email address is never answered with request
-  details (policy section 3, 8.8). The record is kept at most `DSR_ROUTE_RECORD_MAX_DAYS`
+  details (policy section 3, 8.8). The record is due for removal `DSR_ROUTE_RECORD_MAX_DAYS`
   after the request closes; a response still undelivered then is closed as
   `not_deliverable`, or `delivery_unknown` when an attempt's result is unknown (never
   claimed as not delivered), and the owner is told. One send runs at a time per request,
   each with a hard time limit, and none starts in the last `DSR_SEND_CUTOFF_HOURS` before
-  that limit, so no send is in flight when the contact is deleted (policy 8.2). If
+  that limit, so no send is in flight when the contact is deleted (policy 8.2). The limit
+  does not depend on the bot running: a separate scheduled route sweep removes each record
+  by its deadline, read from a content-free expiry marker, without the key or the journal.
+  If neither the sweep nor the bot can run, or a copy cannot be written, removal is late;
+  the delay is journaled and raised to the owner. For the GDPR reviewer (policy 8.8, review
+  item 60), including storage snapshots of the route files. If
   that record is missing, the response is held and never sent to a guessed contact (policy
   8.8). A request the bot could not record keeps its original receipt time through an
   intake fault row or the owner's evidence check; when a claimed earlier attempt can be

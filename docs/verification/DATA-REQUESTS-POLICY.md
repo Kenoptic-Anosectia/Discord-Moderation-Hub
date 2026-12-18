@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 25 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 26 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -316,6 +316,7 @@ are inclusive. "Card" is the card that reads and registers the key.
 | `DSR_SEND_TIMEOUT_SECONDS` | 30 | 5 to 120 | new | C |
 | `DSR_SEND_SETTLE_SECONDS` | 60 | 10 to 600 | new | C |
 | `DSR_SEND_CUTOFF_HOURS` | 24 | 1 to 168 | new | C |
+| `DSR_ROUTE_SWEEP_INTERVAL_MINUTES` | 60 | 5 to 720 | new | C |
 | `DSR_OWNER_MAILBOX` | unset | [OWNER TO SUPPLY] | new | H |
 | `DSR_APPEALS_INVITE` | unset | [OWNER TO SUPPLY] | new | G, H |
 | `DSR_APPEALS_GUILD_ID` | unset | [OWNER TO SUPPLY] | new | G |
@@ -332,6 +333,10 @@ are inclusive. "Card" is the card that reads and registers the key.
 - `DSR_SEND_CUTOFF_HOURS` in seconds must exceed `DSR_SEND_TIMEOUT_SECONDS` plus
   `DSR_SEND_SETTLE_SECONDS` and be shorter than `DSR_ROUTE_RECORD_MAX_DAYS`. The ranges
   above always meet this; a bad set is a configuration error (8.2 delivery attempts).
+- `DSR_ROUTE_SWEEP_INTERVAL_MINUTES` in seconds, plus `DSR_SEND_TIMEOUT_SECONDS` and
+  `DSR_SEND_SETTLE_SECONDS`, must be below `DSR_SEND_CUTOFF_HOURS` in seconds, so the route
+  sweep (8.8) never removes a record that a send could still use. The ranges do not ensure
+  this; a bad set is a configuration error. Defaults: 3,690 seconds against 86,400.
 - The two journal directories must be on different storage, outside the database directory
   and every database backup set (8.6). The token key file is also outside the database
   directory and every backup set, and so is the route key file (8.8), kept apart from the
@@ -607,6 +612,7 @@ change the mark. Then the mark is raised if it can move (8.3).
 | `hold_lifted` | owner lifts that placement | hold ended; releases stay invalidated |
 | `response_intent` | just before the final response is sent | delivery pending |
 | `response_outcome` | after the send, or by the owner | the delivery result |
+| `route_record_deleted` | a route record is removed (8.8) | time, `bot` or `sweep`, lateness |
 
 The final response uses this order: its disposition entry and transaction; `response_intent`;
 one send through the verified response contact (8.8); `response_outcome`. Identify each
@@ -662,8 +668,9 @@ and withdrawal response. They are organizer-1 proposals for Ava and GDPR review 
    `DSR_SEND_CUTOFF_HOURS` (proposed 24). The cutoff is far longer than the send limit plus
    the settle wait, so while the bot runs no attempt is in flight at the route-record limit.
    A response not yet sent at the cutoff is not attempted; a withdrawal response that misses
-   the cutoff is raised to the owner. The DM lookup is a read, not a send, and may run until
-   the limit.
+   the cutoff is raised to the owner. The DM lookup is a read, not a send, and may run while
+   the record exists: until the limit, or until the route sweep removes it after the cutoff
+   (8.8, expiry); after that the attempt stays `uncertain`.
 5. **At the route-record limit** (8.8), under J, each owed response that is not final gets
    one final outcome: `not_deliverable` (`route_expired`) if no attempt started or every
    attempt is `not_delivered`; otherwise `delivery_unknown` (`route_expired`). An attempt
@@ -673,7 +680,10 @@ and withdrawal response. They are organizer-1 proposals for Ava and GDPR review 
    appended as soon as J is free or at the next start. It can be computed from the journal
    alone, and no send is possible meanwhile (no contact, cutoff passed). If the bot was
    stopped at the limit, start-up reconciliation (8.5) writes the same outcomes before any
-   handler runs and before connecting, without a lookup, then deletes the record. A final
+   handler runs and before connecting, without a lookup, then deletes the record if the
+   route sweep has not already removed it. The record's removal never waits for the bot
+   (8.8, expiry when the bot is not running); these outcomes are still written at the limit
+   or at the next start, from the journal alone. A final
    outcome is never changed later and never triggers a send; an attempt outcome appended
    after it is kept as history only.
 
@@ -1064,7 +1074,9 @@ apply every entry above M, in order:
   proof that all stops were recorded: start with new destructive work paused under 8.10
   rule 9. A `response_intent` with no outcome is `uncertain` and goes to the lookup or the
   owner (8.2); the response is never resent. A response whose route-record limit has passed
-  gets its final outcome now (8.2 delivery attempts rule 5) and its record is deleted.
+  gets its final outcome now (8.2 delivery attempts rule 5) and its record is deleted if
+  still present. Expiry markers are rewritten from the journal and the route sweep's
+  removals are journaled before any handler runs (8.8, expiry when the bot is not running).
 
 Then M is raised (8.3). Every replayed or rolled-forward change acts only on the rows its
 intent's selector names (8.6), never on a wider set. Replay and rolling forward finish before
@@ -1377,9 +1389,11 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
   below if within the original limit, or record `route_expired` without sending. A restore
   does not reconstruct a deleted contact. An erasure request does not delete its own
   route record before its owed responses are final, except at the route-record limit.
-  Never keep the record beyond `DSR_ROUTE_RECORD_MAX_DAYS` from the original closure
-  (proposed 90; never more than `DSR_JOURNAL_RETENTION_DAYS`). For the GDPR reviewer:
-  keeping a contact outside the database until the response is final.
+  The limit is `DSR_ROUTE_RECORD_MAX_DAYS` from the original closure (proposed 90; never
+  more than `DSR_JOURNAL_RETENTION_DAYS`). How it is enforced, including while the bot is
+  stopped, and its stated outage exception are under "Expiry when the bot is not running"
+  below. For the GDPR reviewer: keeping a contact outside the database until the response
+  is final.
 - **No verified response contact.** A response (receipt reply, scope summary, progress,
   refusal or final response) for a request with no usable verified response contact is held
   as `contact_unverified` and raised to the owner. It is never sent to the intake contact.
@@ -1393,12 +1407,74 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
   only when no attempt is `uncertain`. No send starts after the send cutoff (8.2 delivery
   attempts rule 4). If it is still not final at the limit, the bot writes the final outcome
   of rule 5 (`not_deliverable` or `delivery_unknown`, reason `route_expired`), raises it to
-  the owner, and then deletes the route record (never later than the limit). It is never
+  the owner, and then deletes the route record if the route sweep has not already removed
+  it (timing and the outage exception: expiry rules below). It is never
   recorded as `delivered`, and an unknown attempt is never recorded as not delivered. The
   request keeps its disposition (Completed, Refused or Withdrawn) and its journal shows the
   outcome. The member can still ask for status by route 1 or 2, or open a new request.
+- **Expiry when the bot is not running.** The bot deletes nothing while it is stopped, so
+  the limit is enforced by the marker and the sweep below. These rules are organizer-1
+  proposals for Ava and GDPR review item 60.
+  1. **Expiry marker.** Before a request's first disposition entry is appended (8.2), the
+     bot fixes its closure time T and writes a plain marker file beside the record on both
+     copies. It holds the request id and the deadline (T plus `DSR_ROUTE_RECORD_MAX_DAYS`)
+     and nothing else: no contact, kind or subject token. The disposition is appended only
+     after both markers are flushed, and carries the same T. If it is then not appended
+     (8.10 rule 8a), the bot removes the markers again. At every start, before any
+     handler, the bot rewrites the markers from the journal: none for an open request, the
+     first disposition's deadline for a closed one. A superseding withdrawal never moves
+     the deadline. A record written again for a closed request (missing record, later
+     withdrawal) gets a marker with the original deadline before it is used, and none is
+     written again after the send cutoff. A record deleted early because its responses are
+     final loses its marker after the record. A record with no `request_received` entry
+     (order at receipt) has no marker. If the bot stops between the markers and the append
+     and stays stopped past that deadline, the sweep removes the record of a request that
+     is still open; at start that is the missing-record fault below, never a reason to
+     guess a contact.
+  2. **Route sweep.** A separate small program that the host's task scheduler starts every
+     `DSR_ROUTE_SWEEP_INTERVAL_MINUTES` (proposed 60), whether or not the bot runs. Its
+     only inputs are the two `routes` directories; it uses no key, database, journal,
+     witness or lock. For each marker whose deadline falls before its next scheduled run
+     (now plus one interval) it deletes the record on that copy and then the marker, so a
+     failed deletion is found again next run. Each run appends to a plain `sweep-log` on
+     each copy (request id, removal time, copy, hours after the deadline; no contact) and
+     rewrites a `sweep-heartbeat` file. It never opens a record. The scheduler entry is
+     [OWNER TO SUPPLY]; card C builds the program and its tests.
+  3. **With the bot running.** The bot keeps its own removal at the limit (8.2 delivery
+     attempts rule 5). By the settings constraint (section 5) the sweep removes a record
+     only after its send cutoff, when no send can use it. A record gone after its cutoff
+     is an expected removal, not a fault; rule 5 outcomes are still written at the limit.
+     The bot and the sweep may both delete one file; a file already gone counts as removed.
+  4. **Evidence.** The bot journals each removal as `route_record_deleted` (request id,
+     time, `bot` or `sweep`, hours after the deadline; no contact): its own at once, the
+     sweep's when it next holds J or at the next start, before any handler. It then trims
+     the journaled lines from each `sweep-log`. A removal after the deadline is raised to
+     the owner.
+  5. **Sweep health.** At start and once a day the bot checks both heartbeats. One older
+     than two intervals, or missing, raises `dsr_route_sweep_stale` to the owner.
+     Proposal: `DSR_MODE=live` does not start without a fresh heartbeat on both copies.
+     Start-up reconciliation (8.5) runs in every mode and removes expired records itself.
+  6. **Failures.** A copy that cannot be reached or written is retried at every sweep run
+     and every bot start; the other copy is removed regardless. Neither the bot nor the
+     sweep opens a record after its deadline. A copy still present after its deadline
+     raises `dsr_route_delete_failed` to the owner. The sweep is idempotent, so a crash
+     part-way is repaired by the next run. Host time is UTC: a clock set back delays
+     removal; a clock set forward removes early, and the response is closed under rule 5.
+  7. **What is and is not guaranteed.** While the sweep runs at least once per interval,
+     each copy is removed no later than its deadline, whether or not the bot runs. If the
+     host is down, or the sweep and the bot are both stopped or failing, or a copy's
+     storage cannot be written, nothing removes the record. It is then removed at the
+     first run of the sweep or the bot that can reach that copy, and the delay is journaled
+     (item 4). This outage exception is stated, not hidden: for Ava and the GDPR reviewer
+     (item 60). The route key is shared by all records and is not deleted per request;
+     removal means deleting the file on both copies. A storage snapshot or file backup of
+     the `routes` directories kept past the limit keeps a readable copy while the key
+     exists; the owner excludes them or keeps them no longer than the limit [OWNER TO
+     SUPPLY]. Ordinary deletion may leave encrypted blocks on disk until overwritten; for
+     the GDPR reviewer.
 - **Missing or unreadable record** (a fault: it must exist from receipt to the final
-  delivery outcome; checked at start-up and before each send). The response for that
+  delivery outcome, or until its removal under the expiry rules above; checked at start-up
+  and before each send). The response for that
   request is held as `route_unavailable` and raised to the owner; it is an outstanding
   response (above) and the request is overdue after its due date (4.1). The response is
   never sent to a guessed, remembered or reconstructed contact, and the bot does not reach
@@ -1506,7 +1582,9 @@ step can slip in between them. Locks are always taken in one fixed order, so two
 never wait for each other forever.
 
 The bot runs as one process and is the only writer while it runs; the offline operator
-commands (8.4, 8.5) run only while the bot is stopped. Three kinds of lock are used:
+commands (8.4, 8.5) run only while the bot is stopped. The route sweep (8.8) is not an
+operator command: it takes no lock, touches only expired route files and their markers, and
+may run while the bot runs. Three kinds of lock are used:
 
 | Lock | What it is | What it guards |
 | --- | --- | --- |
@@ -1830,6 +1908,7 @@ Appended to every notice:
 | Scope gate held by voice-room writers and controls (8.10 rules 4 to 6) | F |
 | Request entries in the journal and the sealed route record (8.2, 8.8) | C |
 | Intake fault row, `receipt_unsettled`, route-record limit (8.8, 8.9) | C, G |
+| Expiry markers, route sweep, sweep health, `route_record_deleted` (8.8) | C |
 | Intake and verified response contacts, `contact_unverified` hold (8.8) | C, G |
 | Typed per-store scope and hold facts, including profile and starboard stores | D |
 | Copy package with reviewed fields per store | E |
@@ -1913,8 +1992,8 @@ range. The list below names each of them and every other judgement in this contr
     journal (8.2); a final response with no final delivery result is checked, not resent.
 40. The sealed route record (8.8): a contact kept, encrypted, outside the database and its
     backups from receipt until the final response is delivered or found undeliverable, at
-    most `DSR_ROUTE_RECORD_MAX_DAYS` (proposed 90, range 30 to 365) after closing; who may
-    open it; and `DSR_ROUTE_KEY_FILE`.
+    most `DSR_ROUTE_RECORD_MAX_DAYS` (proposed 90, range 30 to 365) after closing, enforced
+    as in item 60; who may open it; and `DSR_ROUTE_KEY_FILE`.
 41. A response held as `route_unavailable`, released only through route 3 or a new contact
     from the member, never to a guessed contact (8.8).
 42. A request the bot could not record (8.9): receipt kept from Discord's or the mailbox's
@@ -2013,6 +2092,13 @@ range. The list below names each of them and every other judgement in this contr
     `delivery_unknown` for an unresolved attempt; sending a withdrawal update while an
     earlier reply's delivery is unknown, with wording that names the replaced reply; and
     that a response not sent by the cutoff is not attempted. The contact limit is unchanged.
+60. Route-record expiry outside the bot (8.8): the content-free expiry marker; a separate
+    route sweep every `DSR_ROUTE_SWEEP_INTERVAL_MINUTES` (60) that removes each record by
+    its deadline whether or not the bot runs; the `route_record_deleted` evidence; `live`
+    needing a fresh sweep heartbeat; and the stated outage exception: when neither the
+    sweep nor the bot can run, or a copy cannot be written, removal is late and the delay
+    is journaled. Also storage snapshots of the `routes` directories, the shared route key
+    and encrypted blocks left on disk after deletion.
 
 ## 12. Open decisions for Ava
 
@@ -2094,6 +2180,10 @@ range. The list below names each of them and every other judgement in this contr
 - Confirm the delivery-attempt rules (8.2, GDPR review item 59): the three send settings,
   that a withdrawal update is sent even when an earlier reply's delivery is unknown, and
   that no send starts in the last `DSR_SEND_CUTOFF_HOURS` before the route-record limit.
+- Confirm the route-record expiry rules (8.8, GDPR review item 60): a separate scheduled
+  route sweep (supply the scheduler entry), its interval, that `live` needs a fresh sweep
+  heartbeat, and the outage exception when neither the sweep nor the bot can run. Confirm
+  that no storage snapshot keeps the `routes` directories longer than the limit.
 
 ## 13. Out of scope
 
