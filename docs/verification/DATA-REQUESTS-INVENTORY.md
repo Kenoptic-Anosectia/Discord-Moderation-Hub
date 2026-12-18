@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 15 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 16 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -103,12 +103,18 @@ Notes:
 - Voice rooms after restoring a backup from before a handover: the journal holds no user id,
   so replay cannot rebuild the new ownership and never deletes or rewrites that row or any
   of its deputy rows. A restored row that still names the former owner, or a restored row
-  naming the member from a backup older than the `room_scope` checkpoint that no later
+  naming the member from a backup without the coverage step entry (3.4) that no later
   voice-room entry for its channel settles, stops the bot until the owner resolves it
   offline: `owner_set` (the current owner read by hand from the server and written to the
   database only), `still_owned` (the erasure has not yet closed it) or `closed`, recorded as
   `room_resolved` (policy 8.4, 8.5). The checkpoint triggers this even when the member had
-  already passed every room on before the erasure, so that no per-room intent exists. The
+  already passed every room on before the erasure, so that no per-room intent exists.
+- Voice-room handling ends with a coverage step (`room_coverage`, 3.4), committed under the
+  database write lock only when no unsettled row names the member; a row that scan finds is
+  raised to the owner, never closed automatically. Every restored database
+  without its step entry is checked, including a backup taken after the checkpoint while
+  a transfer or close was still racing the scan; only a database from after coverage is
+  exempt. An erasure with voice rooms in scope is Completed only once coverage is done. The
   former owner never regains owner controls in the meantime, and other deputies (for
   example B) are kept.
 - Starboard posts, order **local first** (policy 8.4): removing a named post first marks its
@@ -187,6 +193,7 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
 | Voice room deputies (`voice_room_deputies`) | `subject` | the member's own deputy rows |
 | Voice room owner, closed | `room_closed`: channel id | that row and its deputies, if member's |
 | Voice room owner, handed over | `room_handover`: channel id | nothing; stop if former owner |
+| Voice room coverage (`voice_rooms`) | `room_coverage`: token | nothing; stop if unsettled row |
 | Audit queue (`log_outbox`) | `queue_entry`: row id, keyed digest | that entry, if digest matches |
 | Starboard posts (`starboard_rows`) | `post`: post id | that post, if the member's |
 | Starboard opt-out, verification, profile | `subject` | the subject's rows |
@@ -197,11 +204,13 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
 - A selector that matches nothing is `already_absent`. Replay never widens a selector.
 - One intent per audit-queue entry and per owned room, so an uncertain room or an entry the
   owner did not select is never covered by another step's intent.
-- The voice-room selectors hold keyed owner tokens, never a user id. On a database older
-  than a `room_scope` checkpoint, replay checks the owner token of every restored
+- The voice-room selectors hold keyed owner tokens, never a user id. On a database without
+  the step entry of the `room_coverage` step that ends a `room_scope` checkpoint, replay
+  checks the owner token of every restored
   `voice_rooms` row, never to delete by it, and stops the bot when a row naming the member
   is not settled by a later entry for its channel (policy 8.4, 8.6).
-- Every `subject` step and the `room_scope` checkpoint are journaled even when the live set
+- Every `subject` step, the `room_scope` checkpoint and the `room_coverage` step are
+  journaled even when the live set
   is empty (`already_absent`), so a backup from before the request is still covered.
 - For the GDPR reviewer: keeping these ids and the keyed digest for the deletion record
   retention.
@@ -234,7 +243,8 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   intent need a fresh confirmation after a restore (policy 8.2, 8.5). Each replayed step
   acts only on the rows its intent's selector names (3.4): a closed voice room by channel id
   (a handed-over room is never deleted by replay; an older backup that still shows the
-  member as a room owner stops the bot through the `room_scope` checkpoint), an
+  member as a room owner, from before voice-room coverage ended, stops the bot through
+  the `room_scope` and `room_coverage` entries), an
   audit-queue entry by row id and keyed digest, never by scanning for the member.
   Discord calls are not repeated because of a restore; only their local half is. If the
   journal is missing for a bound database (even with mark zero), broken, behind the
