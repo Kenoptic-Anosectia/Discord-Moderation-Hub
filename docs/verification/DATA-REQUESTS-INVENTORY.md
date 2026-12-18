@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 6 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 7 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -49,6 +49,7 @@ exist in code yet; card D adds their codes once their storage cards land.
 | Profile | draft, published, notice record | to be named by card D | planned |
 | Data-request records | codes, journal, deletion record | to be named by card C | planned |
 | Deletion journal | two files outside the database (policy 8.6) | named by card C | planned |
+| Sealed route records | one file per request, both journal copies (policy 8.8) | card C | planned |
 
 `starboard` stays `not_stored` until the starboard storage change adds the author column.
 
@@ -73,6 +74,7 @@ exist in code yet; card D adds their codes once their storage cards land.
 | Stats/levels opt-out | kept (policy section 12); scope unchanged | no |
 | Profile | delete draft, published copy and notice record at once | no (never) |
 | Data-request records | kept for their own retention settings | no |
+| Sealed route records | kept until the final response is handled, then deleted (policy 8.8) | no |
 
 Notes:
 
@@ -185,9 +187,14 @@ refused, not copied.
   owner's first-enable step (policy 8.5). A separate tail witness on a third storage
   records the journal's last entry, so losing the same trailing entries from both copies
   also stops the bot, even for a restored database with mark zero; losing them from all
-  three locations together cannot be detected (policy 8.6). A request's completion is
-  journaled first and written into the request journal from that entry, so a crash or a
-  restore cannot skip it (policy 8.2). The deletion record retention must cover the
+  three locations together cannot be detected (policy 8.6). Receipt, completion, refusal
+  and the final response's delivery are journaled first and written into the request
+  journal from those entries, so a crash or a restore cannot skip them, and a restored
+  backup that predates the request or its delivery result is rebuilt from them without
+  sending the response twice (policy 8.2). The journal holds no contact; the contact needed
+  to answer is kept, encrypted, in a sealed route record beside the journal copies until the
+  response is handled. If that record is missing, the response is held and never sent to a
+  guessed contact (policy 8.8). The deletion record retention must cover the
   longest backup retention. For the GDPR reviewer: whether this is enough.
 - **Discord copies.** Board posts, staff log channel posts and ticket channels live in Discord,
   not in these tables. They are a manual item in the request, never reported as zero. For the

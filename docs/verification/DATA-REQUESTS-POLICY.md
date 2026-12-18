@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 6 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 7 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -198,7 +198,8 @@ retired (`DSR_DEADLINE_DAYS`, card B).
 
 - Receipt is the first moment the request reaches the bot or the owner mailbox through any
   route in section 3. The clock is never restarted by identity checks, confirmations or a move
-  to another route.
+  to another route. A request the bot could not record, and said so at once, has not
+  reached the bot (8.8, for the GDPR reviewer).
 - All dates are UTC calendar dates.
 - Due date: the same day number in the next month. If that month is shorter, the last day of
   that month.
@@ -275,6 +276,7 @@ are inclusive. "Card" is the card that reads and registers the key.
 | `DSR_DELETION_JOURNAL_MIRROR_DIR` | unset | [OWNER TO SUPPLY] | new | C |
 | `DSR_JOURNAL_KEY_FILE` | unset | [OWNER TO SUPPLY] | new | C |
 | `DSR_JOURNAL_WITNESS_FILE` | unset | [OWNER TO SUPPLY] | new | C |
+| `DSR_ROUTE_KEY_FILE` | unset | [OWNER TO SUPPLY] | new | C |
 | `DSR_EXTERNAL_STEP_MAX_ATTEMPTS` | 3 | 1 to 10 | new | F |
 | `DSR_OWNER_MAILBOX` | unset | [OWNER TO SUPPLY] | new | H |
 | `DSR_APPEALS_INVITE` | unset | [OWNER TO SUPPLY] | new | G, H |
@@ -289,9 +291,9 @@ are inclusive. "Card" is the card that reads and registers the key.
   in use, so a restored backup can still have deletions applied again (8.5, inventory 5).
 - The two journal directories must be on different storage, outside the database directory
   and every database backup set (8.6). The token key file is also outside the database
-  directory and every backup set. The tail witness file is on a third storage, apart from
-  both journal copies, and is never restored from a backup. Never invent a path; they stay
-  [OWNER TO SUPPLY].
+  directory and every backup set, and so is the route key file (8.8), kept apart from the
+  token key. The tail witness file is on a third storage, apart from both journal copies,
+  and is never restored from a backup. Never invent a path; they stay [OWNER TO SUPPLY].
 - Without `DSR_OWNER_MAILBOX`, `live` sends no notices. Without the appeals invite or server
   id, the appeals route is off and its sentence is left out; a placeholder is never shown.
 - Never invent an address, invite or server id. Profile retention after leaving (90 days) is
@@ -346,10 +348,12 @@ One rule for copy and erasure alike:
   not final either (section 8.4); it is reconciled or the owner records the final outcome.
 - The request record (section 8.1) is written only at Completed and lists final outcomes
   only. It is written to the journal first; the request becomes Completed in the request
-  journal from that entry (8.2, request completion), so a crash cannot skip it. Journal
-  entries are written earlier, at each destructive step, so a deletion done
-  while other items are still `unresolved` is durably recorded outside the database. They
-  never mark the request or any other item as done.
+  journal from that entry (8.2, request entries), so a crash cannot skip it. Receipt,
+  refusal and the final response's delivery are journaled the same way; the response's
+  contact is kept only in the sealed route record (8.8). Journal entries are written
+  earlier, at each destructive step, so a deletion done while other items are still
+  `unresolved` is durably recorded outside the database. They never mark the request or
+  any other item as done.
 
 ## 7. Holds
 
@@ -390,15 +394,25 @@ reviewer). Entry kinds:
   `already_absent`, or `abandoned` with a reason code (for example `legal_hold`,
   `out_of_scope`). Not final: `failed`, `uncertain`. A later outcome for the same intent
   replaces an earlier non-final one.
+- `request_received`: written when any request is received, before the member is told it
+  was received. It holds the request kind, the route kind (bot DM, appeals server, email or
+  manual) and the receipt time (UTC). It never holds the contact itself (8.8).
 - `request_completed` (the request record): written when an erasure, opt-out or post-removal
   request becomes Completed. It holds the received and completed times (UTC) and the names
-  of the stores handled with one final outcome each (deleted, kept with reason code). Its
-  target is the request-journal database (named by card C); it is settled as in 8.3.
+  of the stores handled with one final outcome each (deleted, kept with reason code).
+- `request_refused`: written when a request becomes Refused, with the times and a coarse
+  reason code only.
+- `response_intent` and `response_outcome`: written before and after the final response is
+  sent (8.2, request entries). The outcome is a code: `delivered`, `not_delivered`,
+  `uncertain`, or `not_deliverable` (recorded by the owner).
 - `anchor`: left by pruning (8.6).
 
+The `request_*` and `response_*` entries are request entries. Their target is the
+request-journal database (named by card C); they are settled as in 8.3.
+
 No entry holds content: no profile text, no messages, no counts, no free text, no reference
-code. Entries stay valid if the request stays open or is later Refused: the deletion
-happened.
+code, no contact or address. Entries stay valid if the request stays open or is later
+Refused: the deletion happened.
 
 ### 8.2 Local steps (a store in a database the bot owns)
 
@@ -432,28 +446,47 @@ An owner's removal of audit-queue entries is made through the restricted operato
 is a local step too. Same-transaction atomicity is claimed only for changes inside one local
 database, never for anything outside it.
 
-**Request completion** follows the same pattern, with the journal as the authority:
+**Request entries** follow the same pattern, with the journal as the authority. Each one is
+written to the journal first (both copies and the tail witness, 8.6). Then one transaction on
+the request-journal database applies it and stores its sequence N; that transaction does not
+change the mark. Then the mark is raised if it can move (8.3).
 
-1. When every in-scope item has a final outcome (6.1), write `request_completed` N to the
-   journal (both copies and the tail witness, 8.6).
-2. In one transaction on the request-journal database: set the request Completed and store
-   N with the received and completed times and the per-store outcomes from entry N. This
-   transaction does not change the mark.
-3. Raise that database's mark if it can move (8.3).
-4. Send the final response (6.1) and record the delivery result.
+| Entry | Written | Applied to the request journal as |
+| --- | --- | --- |
+| `request_received` | at receipt, before any reply (8.8) | open request: kind, route kind, time |
+| `request_completed` | every in-scope item is final (6.1) | Completed, times, per-store outcomes |
+| `request_refused` | the request is refused | Refused, times, reason code |
+| `response_intent` | just before the final response is sent | delivery pending |
+| `response_outcome` | after the send, or by the owner | the delivery result |
+
+The final response (6.1, or the refusal) is sent once, in this order: the closing entry
+(`request_completed` or `request_refused`) and its transaction; `response_intent`; one send
+through the contact in the sealed route record (8.8); `response_outcome`. `delivered` and
+`not_deliverable` are final. `not_delivered` and `uncertain` are not final and go to the
+owner.
 
 | Crash or restore point | Survives | Reconciliation (8.5) |
 | --- | --- | --- |
-| After entry N, before commit | entry N | write Completed from N; list response for owner |
-| After commit, before mark | entry, Completed row | raise the mark; then row 3 |
-| After commit, before delivery result | entry, Completed row | list response for owner |
-| Backup from before commit restored | entry N | as the first row |
+| After a request entry, before its transaction | the entry | apply it from the entry |
+| After the transaction, before the mark | entry and row | raise the mark |
+| After `response_intent`, before the outcome | the intent | lookup (below); else owner |
+| Backup from before the request restored | every entry | rebuild the row from them |
+| Backup from before the delivery result restored | `response_outcome` | write it; never resend |
 
-Replay never decides completion again: entry N was written only after every item was final,
-so it writes what N says. If the restored database predates the request, replay creates a
-content-free request row from N alone. A final response without a recorded delivery result
-is never sent again automatically; it is listed for the owner, who checks and sends it
-through the request's route.
+Replay never decides receipt, completion or delivery again: it writes what the entries say.
+If the restored database predates the request, replay rebuilds a content-free request row
+from its entries, with its original receipt time, so the clock and overdue status are
+unchanged. A rebuilt request that is still open is raised to the owner: details the journal
+does not hold (confirmations, plan) are asked for again under the same receipt time, and
+steps the journal shows as done are not run again. The contact for any response still owed
+comes only from the sealed route record (8.8), never from the journal.
+
+A final response with `response_intent` but no final outcome is never sent again
+automatically. In `live` the bot first looks in its own DM channel with the recipient for a
+message quoting the request id; if found it writes `delivered`. Otherwise, and for every
+email or manual route, it is listed for the owner, who checks (for example the mailbox's
+sent items) and records the outcome as an attestation. The owner sends again only after
+that check shows it was not delivered.
 
 ### 8.3 What the high-water mark means
 
@@ -461,12 +494,13 @@ Each database stores its installation id and its high-water mark M: the highest 
 number such that every journal entry up to and including it is **settled** for that database.
 An entry is settled for a database when either:
 
-- it is not a local intent or request record for that database (an entry for another
-  database, an external intent, an outcome, `genesis` or `anchor`); or
+- it is not a local intent or request entry for that database (an entry for another
+  database, an external intent, an intent's `outcome`, `genesis` or `anchor`); or
 - it is a local intent for that database with a final outcome in the journal, and, unless the
   outcome is `abandoned`, the database holds its step entry; or
-- it is a request record and this is the request-journal database, which holds that request
-  as Completed with sequence N. A request record is never settled there merely by existing.
+- it is a request entry (8.1) and this is the request-journal database, which holds the fact
+  it records (open request, Completed, Refused, delivery pending or delivery result) with
+  sequence N. A request entry is never settled there merely by existing.
 
 So M only moves forward over a contiguous run of settled entries. If intent 7 is still open
 while intents 8 and 9 for the same database are done, M stays at 6 until 7 settles. Every
@@ -477,7 +511,8 @@ the database last saw (sequence and digest of the journal's last entry), used in
 
 External intents do not hold back any mark. Open external intents (no final outcome) are
 found by scanning the whole retained journal, not only the part above a mark. Pruning never
-removes an open intent or any entry of a request that is still open.
+removes an open intent or any entry of a request that is still open or whose final response
+has no final outcome.
 
 ### 8.4 External and manual steps
 
@@ -541,8 +576,9 @@ order:
   older backup): apply the change again and write the step entry;
 - a local intent with no outcome and no step entry: check again (8.2), then run or abandon;
 - a local intent with outcome `abandoned`: nothing to apply;
-- for the request-journal database, a request record whose request is not stored as
-  Completed with that sequence: write it from the entry (8.2, request completion).
+- for the request-journal database, a request entry whose fact is not stored with that
+  sequence: write it from the entry (8.2, request entries). A `response_intent` with no
+  final outcome goes to the lookup or the owner (8.2); the response is never resent.
 
 Then M is raised (8.3). Open external intents found in the whole journal go to the lookup in
 8.4, but only in `live`; in `off` and `shadow` they are listed for the owner and no Discord
@@ -561,6 +597,7 @@ their local halves are replayed, from their own intents.
 - a database's mark, or any step entry in it, is above the journal's last sequence number;
 - a database's mark (zero if unbound) is below the anchor: entries it never saw were pruned;
 - the token key (8.6) is missing or unreadable while the journal has entries;
+- the route key (8.8) is missing or unreadable while any sealed route record exists;
 - the tail witness (8.6) is missing or unreadable while any database is bound or the
   journal holds any entry after `genesis`, or it names a different installation id;
 - the witness's sequence is above the journal's last sequence, or the journal entry at that
@@ -616,19 +653,23 @@ that already happened.
   matches. It needs only the key and the restored rows, never a mapping that an erasure has
   removed. A named starboard post is found by its post id.
 - A feature that deletes a journaled store (data requests in `live`, profile deletion) is
-  not enabled while any of the four settings is unset. A configuration gap stops the
-  feature, not one member's request; the request waits and its clock keeps running.
+  not enabled while any of these settings is unset: the two journal directories, the token
+  key, the tail witness and, for data requests, the route key (8.8). A configuration gap
+  stops the feature, not one member's request; the request waits and its clock keeps
+  running.
 - Entries are kept for `DSR_DELETION_RECORD_RETENTION_DAYS` (proposed 365), counted from the
   later of their write and the request closing, and then pruned. Pruning never removes an
-  open intent or an entry of an open request, and leaves an anchor entry (last pruned
-  sequence and digest) so the chain still checks. The value must not be shorter than the
-  longest backup retention in use. A later erasure request never deletes journal entries.
+  open intent or an entry of a request that is open or still owes a final delivery outcome
+  (8.3), and leaves an anchor entry (last pruned sequence and digest) so the chain still
+  checks. The value must not be shorter than the longest backup retention in use. A later
+  erasure request never deletes journal entries.
   For the GDPR reviewer: the period, the post id, and whether a keyed token is enough.
 
 ### 8.7 Request journal and logs
 
-**Request journal.** The restricted, owner-only record of each request: request id, route,
-receipt, due, reminder and decision times, confirmations, approving operator, plan version,
+**Request journal.** The restricted, owner-only record of each request: request id, route
+kind (the contact itself is only in the sealed route record, 8.8), receipt, due, reminder
+and decision times, confirmations, approving operator, plan version,
 per-store outcome, delivery result and any extension. Kept while the request is open and for
 `DSR_JOURNAL_RETENTION_DAYS` (proposed 365) after it closes. Reads are logged. For the GDPR
 reviewer: the period.
@@ -637,6 +678,52 @@ Ordinary logs hold only coarse event names, stable outcome codes and service tot
 never hold ids, codes or digests, addresses, message text, per-member counts, reasons,
 attachment names, confirmations or copies. No id, text or per-member count appears in any
 `Debug` or `Display` output.
+
+### 8.8 Sealed route record (how a response reaches the member)
+
+Journal entries never hold a contact, so a restored database could otherwise leave a request
+with no way to answer it. For each request the bot therefore keeps a **sealed route record**:
+the request id, the route kind and the contact needed to answer. The contact is the Discord
+user id for the bot-DM and appeals-server routes, the email address for the email route, and
+the contact the owner verified for the manual route (2.1 B). It holds nothing else: no
+message text, no reason, no reference code.
+
+- **Sealed.** Authenticated encryption under `DSR_ROUTE_KEY_FILE` [OWNER TO SUPPLY], a key
+  apart from the token key and the reference-code key, outside the database directory and
+  every backup set. Only the bot process and the owner on the host can open it. Each opening
+  is logged in the request journal by request id and a coarse reason. The contact never
+  appears in logs, `Debug` or `Display`.
+- **Where.** One file per request in a `routes` subdirectory of both journal directories
+  (8.6), so a database restore never removes or rolls it back. It counts as written only
+  when flushed to both copies.
+- **Order at receipt.** Sealed route record on both copies, then `request_received`, then
+  the request row (8.2), then any reply to the member. If either of the first two writes
+  fails, the member is told at once, through the route used, that the request could not be
+  recorded and to try again, and the failure is raised to the owner with a coarse code. A
+  route record with no `request_received` entry (a crash between the two) is deleted at
+  start-up; no reply was sent for it. For an email the owner records it again with the time
+  the email reached the mailbox (4.1). For the bot routes this narrows 4.1: a request the
+  bot could not record, and said so at once, is treated as not received by the bot. For the
+  GDPR reviewer.
+- **Request id.** Every response to the member quotes the request id (random, not the
+  reference code), so a delivery can be checked without reading content (8.2).
+- **Deleted.** From both copies once the request is closed and its `response_outcome` is
+  final (`delivered` or `not_deliverable`) and settled (8.3). After that a restore needs no
+  contact: the journal already records that the response was handled. The record is never
+  kept longer than `DSR_JOURNAL_RETENTION_DAYS` after the request closes. An erasure request
+  does not delete its own route record before its response is final, because the record is
+  needed to send it. For the GDPR reviewer: keeping a contact outside the database until the
+  response is final.
+- **Missing or unreadable record** (a fault: it must exist from receipt to the final
+  delivery outcome; checked at start-up and before each send). The response for that
+  request is held as `route_unavailable` and raised to the owner; the request keeps its
+  clock and counts as overdue as usual. The response is never sent to a guessed, remembered
+  or reconstructed contact, and the bot does not reach out to anyone to find the member. It
+  is released only (1) when the owner re-establishes the contact through the route 3 checks
+  (section 3), for example from the original email for that request in the owner mailbox,
+  and records it as a manual attestation; or (2) when the member contacts the bot again,
+  passes route 1 or 2, and the keyed token of their user id matches the request's subject
+  token.
 
 ## 9. Private messages (DMs)
 
@@ -715,6 +802,7 @@ Appended to every notice:
 | Deletion journal outside the database, two copies, start-up reconciliation (8) | C |
 | High-water mark per database, installation binding, owner first-enable step (8.3, 8.5) | C |
 | Discord steps with intent, lookup-before-retry and `uncertain` outcome (8.4) | F |
+| Request entries in the journal and the sealed route record (8.2, 8.8) | C |
 | Typed per-store scope and hold facts, including profile and starboard stores | D |
 | Copy package with reviewed fields per store | E |
 | Holds apply to every store today; only holdable stores from now on | F |
@@ -791,8 +879,14 @@ range. The list below names each of them and every other judgement in this contr
 38. The tail witness `DSR_JOURNAL_WITNESS_FILE` on a third storage (8.6), the fail-closed
     checks that use it (8.5), and the stated limit: loss of the same trailing entries from
     both copies and the witness together cannot be detected.
-39. Request completion written to the journal before the request journal, and a final
-    response with no recorded delivery result listed for the owner, not resent (8.2).
+39. Receipt, completion, refusal and delivery written to the journal before the request
+    journal (8.2); a final response with no final delivery result is checked, not resent.
+40. The sealed route record (8.8): a contact kept, encrypted, outside the database and its
+    backups from receipt until the final response is delivered or found undeliverable;
+    who may open it; and `DSR_ROUTE_KEY_FILE`.
+41. A request the bot could not record treated as not received when the member is told at
+    once (4.1, 8.8); and a response held as `route_unavailable`, released only through
+    route 3 or a new contact from the member, never to a guessed contact.
 
 ## 12. Open decisions for Ava
 
@@ -817,6 +911,9 @@ range. The list below names each of them and every other judgement in this contr
 - Supply the tail witness location on storage that shares no disk, volume or snapshot with
   either journal copy (8.6), and decide the recovery step if the witness shows that entries
   were lost from both copies; until then the bot stays stopped.
+- Supply the route key file location, and confirm the sealed route record (8.8): a contact
+  kept outside the database until the final response is handled, and the hold of a
+  response whose record is missing.
 
 ## 13. Out of scope
 
