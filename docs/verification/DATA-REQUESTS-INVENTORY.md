@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 24 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 25 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -295,6 +295,8 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   after recovery. Keep the closure and store outcomes as history; do not undo work. Hold
   new ordinary final sends during recovery. The withdrawal response replaces an unsent
   ordinary response or updates a delivered reply, with separate delivery keys (policy 8.2).
+  It is sent only after any ordinary attempt has ended and been checked, and it names the
+  reply it replaces in case that reply's delivery is unknown.
   Do not prune request or journal rows during the pause or while a stop is pending. Reconcile
   earlier intents as above. Resume only after the owner reconciles the source records without
   gaps and applies all verified stops; if evidence is missing, stay paused. Resumed work
@@ -329,7 +331,10 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   restore is asked for again. An unverified email address is never answered with request
   details (policy section 3, 8.8). The record is kept at most `DSR_ROUTE_RECORD_MAX_DAYS`
   after the request closes; a response still undelivered then is closed as
-  `not_deliverable` and the owner is told. If
+  `not_deliverable`, or `delivery_unknown` when an attempt's result is unknown (never
+  claimed as not delivered), and the owner is told. One send runs at a time per request,
+  each with a hard time limit, and none starts in the last `DSR_SEND_CUTOFF_HOURS` before
+  that limit, so no send is in flight when the contact is deleted (policy 8.2). If
   that record is missing, the response is held and never sent to a guessed contact (policy
   8.8). A request the bot could not record keeps its original receipt time through an
   intake fault row or the owner's evidence check; when a claimed earlier attempt can be

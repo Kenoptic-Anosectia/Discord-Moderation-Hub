@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 24 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 25 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -251,11 +251,13 @@ Reminder and status: the reminder is due from 00:00:00 UTC on the date
 still "reminder due"; one second later it is overdue. A receipt time in the future is blocked
 as a clock fault.
 
-**Answered** means the request is Completed or Refused and its final response has a final
-delivery outcome: `delivered`, or `not_deliverable` (8.2, 8.8). Completed and Refused are the
-final states of the work; on their own they do not mean answered. A request not answered by
-the due second is overdue. That includes a closed request whose response is `not_delivered`,
-`uncertain` or held (8.8). A progress response (6.1) does not answer a request. Approaching
+**Answered** means the request is Completed or Refused and its final response has the
+delivery outcome `delivered` or `not_deliverable` (8.2, 8.8). The outcome `delivery_unknown`
+is final but is not "answered": it records that the bot does not know (8.2). Completed and
+Refused are the final states of the work; on their own they do not mean answered. A request
+not answered by the due second is overdue. That includes a closed request whose response is
+`not_delivered`, `uncertain` or held (8.8). A progress response (6.1) does not answer a
+request. Approaching
 and overdue requests are raised to the owner.
 
 ### 4.2 Extension (for the GDPR reviewer)
@@ -311,6 +313,9 @@ are inclusive. "Card" is the card that reads and registers the key.
 | `DSR_EXTERNAL_STEP_MAX_ATTEMPTS` | 3 | 1 to 10 | new | F |
 | `DSR_LOCK_WAIT_SECONDS` | 5 | 1 to 60 | new | C |
 | `DSR_JOURNAL_APPEND_RETRIES` | 3 | 1 to 10 | new | C |
+| `DSR_SEND_TIMEOUT_SECONDS` | 30 | 5 to 120 | new | C |
+| `DSR_SEND_SETTLE_SECONDS` | 60 | 10 to 600 | new | C |
+| `DSR_SEND_CUTOFF_HOURS` | 24 | 1 to 168 | new | C |
 | `DSR_OWNER_MAILBOX` | unset | [OWNER TO SUPPLY] | new | H |
 | `DSR_APPEALS_INVITE` | unset | [OWNER TO SUPPLY] | new | G, H |
 | `DSR_APPEALS_GUILD_ID` | unset | [OWNER TO SUPPLY] | new | G |
@@ -324,6 +329,9 @@ are inclusive. "Card" is the card that reads and registers the key.
   in use, so a restored backup can still have deletions applied again (8.5, inventory 5).
 - `DSR_ROUTE_RECORD_MAX_DAYS` must not be longer than `DSR_JOURNAL_RETENTION_DAYS`; a bad
   pair is a configuration error and the feature does not start (8.8).
+- `DSR_SEND_CUTOFF_HOURS` in seconds must exceed `DSR_SEND_TIMEOUT_SECONDS` plus
+  `DSR_SEND_SETTLE_SECONDS` and be shorter than `DSR_ROUTE_RECORD_MAX_DAYS`. The ranges
+  above always meet this; a bad set is a configuration error (8.2 delivery attempts).
 - The two journal directories must be on different storage, outside the database directory
   and every database backup set (8.6). The token key file is also outside the database
   directory and every backup set, and so is the route key file (8.8), kept apart from the
@@ -478,9 +486,10 @@ GDPR reviewer). Entry kinds:
   store, with time and a reason code. Placement carries the next review date. A lift names
   the active placement's sequence. These entries carry no evidence, contact or user id.
 - `response_intent` and `response_outcome`: keyed by request id and disposition sequence
-  (8.2), before and after a final send. The outcome is a code: `delivered`, `not_delivered`,
-  `uncertain`, or `not_deliverable` with a coarse reason (recorded by the owner or by
-  the bot under the supersession or route-expiry rules).
+  (8.2) plus an attempt number, before and after each send attempt. The outcome is a code:
+  `delivered`, `not_delivered`, `uncertain`, or, as the response's final result,
+  `not_deliverable` or `delivery_unknown` with a coarse reason (recorded by the owner or
+  by the bot under the supersession, send-cutoff or route-expiry rules, 8.2).
 - `anchor`: left by pruning (8.6).
 - `room_resolved`: the owner's offline resolution of a voice room that replay could not
   reconcile (8.4). It holds the channel id, the former owner token, the outcome code
@@ -610,20 +619,69 @@ If a closure is superseded before its response intent, omit that ordinary respon
 intent exists, admit the actual ordinary send separately under J through rule 9, including
 any permitted owner retry. Check for supersession again. Once admitted, a live attempt may
 finish, but a crash never authorises starting it again. Settle a superseded, unstarted send
-as `not_deliverable` (`superseded`); if in flight or uncertain, settle its outcome before the
-withdrawal response, without retrying the ordinary send. The withdrawal response is owed even
-if the old reply was delivered. An old response's outcome cannot settle the new one.
-With no usable verified response contact nothing is sent. Section 8.8 still governs the
-route-record limit; no contact is guessed and a superseding stop does not extend the limit.
-`delivered` and `not_deliverable` are final. `not_delivered` and `uncertain` are not final
-and go to the owner; they cannot stay open past the route-record limit (8.8, outstanding
-response).
+as `not_deliverable` (`superseded`); if in flight or uncertain, settle it under "Delivery
+attempts" below before the withdrawal response, without retrying the ordinary send. The
+withdrawal response is owed even if the old reply was delivered. An old response's outcome
+cannot settle the new one. With no usable verified response contact nothing is sent.
+Section 8.8 still governs the route-record limit; no contact is guessed and a superseding
+stop does not extend the limit.
+
+**Outcome codes.** Per attempt: `delivered` (Discord or the mailbox confirmed the message),
+`not_delivered` (refused, so known not to exist; for example DMs closed) or `uncertain`
+(timeout, lost connection, unknown error, or no outcome after a crash). Per response, final:
+`delivered`; `not_deliverable` (no attempt was started, or every attempt is
+`not_delivered`); `delivery_unknown` (an attempt is `uncertain` and no check resolved it).
+`not_delivered` and `uncertain` are not final and go to the owner; they cannot stay open past
+the route-record limit (8.8, outstanding response). A response is never recorded as
+`not_deliverable` while any of its attempts is `uncertain` or has no outcome.
+
+**Delivery attempts.** These rules apply to every send of a response: ordinary, owner retry
+and withdrawal response. They are organizer-1 proposals for Ava and GDPR review item 59.
+
+1. **One send slot per request**, held in memory. Under J the bot checks that the slot is
+   free, that the send cutoff (rule 4) has not passed and, for an ordinary send, rule 9
+   admission and no superseding withdrawal. It then appends `response_intent` with the next
+   attempt number, marks the slot busy and releases J before the call.
+2. **Hard send limit.** A bot send ends after at most `DSR_SEND_TIMEOUT_SECONDS` (proposed
+   30). At that limit the call is cancelled and never retried. Under J the bot appends the
+   attempt's outcome and only then frees the slot; a J timeout while doing so keeps the slot
+   busy and retries only that append (8.10 rule 8e). A crash ends the call with the process,
+   so after a restart no attempt is running; an intent with no outcome is `uncertain`.
+   Nothing is resent automatically.
+3. **Order before the withdrawal response.** The withdrawal response waits for the slot.
+   If the superseded attempt is `uncertain`, the bot waits `DSR_SEND_SETTLE_SECONDS`
+   (proposed 60) after that attempt ended, then runs the DM lookup below once. Found:
+   `delivered`. Not found: it stays `uncertain` and goes to the owner. The withdrawal
+   response is then sent anyway. It quotes the superseded delivery key and says that it
+   replaces any earlier reply with that key. No ordinary attempt is started or still running
+   once the withdrawal response is admitted. Whether Discord shows an `uncertain` message
+   later is not known to the bot; the wording above keeps the member's view correct in
+   either order. For an owner-sent (email) response the owner is the sender and records the
+   ordinary attempt's outcome, `uncertain` if unknown, before sending the update.
+4. **Send cutoff.** No send of any kind is admitted after the route-record limit minus
+   `DSR_SEND_CUTOFF_HOURS` (proposed 24). The cutoff is far longer than the send limit plus
+   the settle wait, so while the bot runs no attempt is in flight at the route-record limit.
+   A response not yet sent at the cutoff is not attempted; a withdrawal response that misses
+   the cutoff is raised to the owner. The DM lookup is a read, not a send, and may run until
+   the limit.
+5. **At the route-record limit** (8.8), under J, each owed response that is not final gets
+   one final outcome: `not_deliverable` (`route_expired`) if no attempt started or every
+   attempt is `not_delivered`; otherwise `delivery_unknown` (`route_expired`). An attempt
+   whose slot is still busy then is already cancelled (rule 2) and counts as `uncertain`.
+   The route record is deleted after that append. The contact limit never waits for J: if
+   the append cannot be made by the limit, the record is deleted anyway and the outcome is
+   appended as soon as J is free or at the next start. It can be computed from the journal
+   alone, and no send is possible meanwhile (no contact, cutoff passed). If the bot was
+   stopped at the limit, start-up reconciliation (8.5) writes the same outcomes before any
+   handler runs and before connecting, without a lookup, then deletes the record. A final
+   outcome is never changed later and never triggers a send; an attempt outcome appended
+   after it is kept as history only.
 
 | Crash or restore point | Survives | Reconciliation (8.5) |
 | --- | --- | --- |
 | After a request entry, before its transaction | the entry | apply it from the entry |
 | After the transaction, before the mark | entry and row | raise the mark |
-| After `response_intent`, before the outcome | the intent | lookup (below); else owner |
+| After `response_intent`, before the outcome | the intent | `uncertain`; lookup, else owner |
 | Backup from before the request restored | every entry | rebuild the row from them |
 | Backup from before the delivery result restored | `response_outcome` | write it; never resend |
 | Backup with old consent but before a stop | withdrawal or placement | apply; no new intent |
@@ -650,7 +708,8 @@ automatically. In `live` the bot first looks in its own DM channel with the reci
 message quoting the delivery key; if found it writes `delivered`. Otherwise, and for every
 response not sent by bot DM, it is listed for the owner, who checks (for example the mailbox's
 sent items) and records the outcome as an attestation. The owner sends again only after
-that check shows it was not delivered and the disposition has not been superseded.
+that check shows it was not delivered and the disposition has not been superseded, and
+only through the send slot before the cutoff (delivery attempts rules 1 and 4).
 
 ### 8.3 What the high-water mark means
 
@@ -1003,8 +1062,9 @@ apply every entry above M, in order:
   accepting any new intent. Apply withdrawals and hold placements and lifts even if an
   old confirmation or release survived. Even a verified journal with no stop is not
   proof that all stops were recorded: start with new destructive work paused under 8.10
-  rule 9. A `response_intent` with no final outcome goes to the lookup or the owner (8.2);
-  the response is never resent.
+  rule 9. A `response_intent` with no outcome is `uncertain` and goes to the lookup or the
+  owner (8.2); the response is never resent. A response whose route-record limit has passed
+  gets its final outcome now (8.2 delivery attempts rule 5) and its record is deleted.
 
 Then M is raised (8.3). Every replayed or rolled-forward change acts only on the rows its
 intent's selector names (8.6), never on a wider set. Replay and rolling forward finish before
@@ -1311,7 +1371,8 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
   Final responses also quote the disposition sequence so delivery checks cannot confuse
   an earlier closing reply with a withdrawal update (8.2).
 - **Deleted.** From both copies once the request is closed and all owed delivery outcomes
-  are final (`delivered` or `not_deliverable`) and settled (8.3). A later withdrawal can
+  are final (`delivered`, `not_deliverable` or `delivery_unknown`) and settled (8.3). A
+  later withdrawal can
   create an update after removal of the record; use fresh contact verification as
   below if within the original limit, or record `route_expired` without sending. A restore
   does not reconstruct a deleted contact. An erasure request does not delete its own
@@ -1328,12 +1389,14 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
 - **Outstanding response.** A closed request whose response is `not_delivered`,
   `uncertain` or held (here or below) is not answered (4.1). It is raised to the owner at once and
   again `DSR_REMINDER_DAYS_BEFORE` days before the route-record limit. The owner resolves
-  it by a check (8.2) or by recording `not_deliverable` with a reason code. If it is still
-  not final at the limit, the bot writes `response_outcome` `not_deliverable` with reason
-  code `route_expired`, raises it to the owner, and only then deletes the route record. It
-  is never recorded as `delivered`. The request keeps its disposition (Completed, Refused
-  or Withdrawn) and its journal shows that the response was not delivered. The member can
-  still ask for status by route 1 or 2, or open a new request.
+  it by a check (8.2) or by recording a final outcome with a reason code; `not_deliverable`
+  only when no attempt is `uncertain`. No send starts after the send cutoff (8.2 delivery
+  attempts rule 4). If it is still not final at the limit, the bot writes the final outcome
+  of rule 5 (`not_deliverable` or `delivery_unknown`, reason `route_expired`), raises it to
+  the owner, and then deletes the route record (never later than the limit). It is never
+  recorded as `delivered`, and an unknown attempt is never recorded as not delivered. The
+  request keeps its disposition (Completed, Refused or Withdrawn) and its journal shows the
+  outcome. The member can still ask for status by route 1 or 2, or open a new request.
 - **Missing or unreadable record** (a fault: it must exist from receipt to the final
   delivery outcome; checked at start-up and before each send). The response for that
   request is held as `route_unavailable` and raised to the owner; it is an outstanding
@@ -1858,7 +1921,8 @@ range. The list below names each of them and every other judgement in this contr
     time, the intake fault row holding a Discord user id in the database for a short time,
     the owner's evidence check for a lost intake, and the `receipt_unsettled` gate.
 43. "Answered" (4.1): a closed request whose response is not delivered stays overdue; at
-    the route-record limit the response is closed as `not_deliverable` (`route_expired`).
+    the route-record limit the response is closed as `not_deliverable` or, if an attempt's
+    result is unknown, `delivery_unknown` (`route_expired`, 8.2).
 44. A recovered intake (8.9 rules 4 and 7): the stated kind and home server id kept in the
     route record and fault row; the request held as `intake_incomplete` until a fresh
     confirmation; the member's stated date used as receipt when a claimed earlier attempt
@@ -1943,6 +2007,12 @@ range. The list below names each of them and every other judgement in this contr
 58. Withdrawal at or after closure (8.2, 8.10 rule 9): review superseding a retained
     closure without reversing work, the separate delivery key and possible update,
     retained history, the pruning pause and the unchanged contact limit.
+59. Delivery attempts (8.2, 8.8): one send at a time per request with a hard limit
+    `DSR_SEND_TIMEOUT_SECONDS` (30), a settle wait `DSR_SEND_SETTLE_SECONDS` (60) and a send
+    cutoff `DSR_SEND_CUTOFF_HOURS` (24) before the route-record limit; the final outcome
+    `delivery_unknown` for an unresolved attempt; sending a withdrawal update while an
+    earlier reply's delivery is unknown, with wording that names the replaced reply; and
+    that a response not sent by the cutoff is not attempted. The contact limit is unchanged.
 
 ## 12. Open decisions for Ava
 
@@ -1976,7 +2046,8 @@ range. The list below names each of them and every other judgement in this contr
   the member's stated date as receipt, and that a recovered request is held as
   `intake_incomplete` until it is confirmed again (8.9 rules 4 and 7).
 - Confirm that a response still undelivered at the route-record limit is closed as
-  `not_deliverable` (`route_expired`) and its contact deleted (8.8).
+  `not_deliverable`, or `delivery_unknown` if an attempt's result is unknown
+  (`route_expired`), and its contact deleted (8.8).
 - Confirm that an email sender's address is an intake contact only, that responses go to the
   Discord account that authenticates for the request or to a contact verified under
   route 3, and approve the fixed generic text for unverified emails (section 3, 8.8).
@@ -2020,6 +2091,9 @@ range. The list below names each of them and every other judgement in this contr
   the verified stop supersedes the disposition even if closure was already appended, and an
   already delivered reply may be followed by one withdrawal update. No completed work is
   undone. Do not enable this closure policy without Ava's decision.
+- Confirm the delivery-attempt rules (8.2, GDPR review item 59): the three send settings,
+  that a withdrawal update is sent even when an earlier reply's delivery is unknown, and
+  that no send starts in the last `DSR_SEND_CUTOFF_HOURS` before the route-record limit.
 
 ## 13. Out of scope
 
