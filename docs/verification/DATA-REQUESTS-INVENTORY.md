@@ -133,8 +133,9 @@ refused, not copied.
 - Mixed records (tickets, archives, verification) need an owner-reviewed extract. A count is
   never sent as the copy.
 - Audit queue: the manifest lists it as a manual item. The owner adds an extract of the
-  member's own data from undelivered entries, with other people's data removed, or marks it
-  `unresolved` with the reason. It is never reported as empty because nothing was searched.
+  member's own data from undelivered entries, with other people's data removed, or records
+  `none_found` after checking. Until then it is `unresolved` (policy 6.1) and the copy is not
+  Completed. It is never reported as empty because nothing was searched.
 - Stats/levels opt-out: the record is kept after an erasure, so a later copy still lists it.
   The copy says whether it is in force and its scope; it never names staff.
 - A profile copy goes to that member only. The owner can look at data if truly needed but does
@@ -147,7 +148,8 @@ refused, not copied.
 - Leaving, removal or ban: the profile is hidden from everyone at once (not viewable, not in
   any list, not exported to staff). It is kept hidden for 90 days (a profile setting) so a
   returning member does not start again, then deleted by a scheduled job.
-- A deletion request deletes it at once, through `/profile` or through this data-request path.
+- A confirmed erasure with the profile in scope deletes it at once, through `/profile` or
+  through this data-request path (policy 2.1). A copy request never changes the profile.
 - No hold applies to the profile store. A profile deletion request always succeeds.
 - What remains is the deletion record only (policy section 8).
 - For the GDPR reviewer: 90 days after leaving, and whether a ban should shorten it.

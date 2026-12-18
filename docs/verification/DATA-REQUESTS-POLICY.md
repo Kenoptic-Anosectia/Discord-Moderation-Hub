@@ -88,17 +88,36 @@ access is needed.
    route A. Every later check is the same. For the GDPR reviewer: the scope summary and
    written confirmation step, and copy delivery to a representative.
 
-**Then, for both routes:**
+**Then, for both routes, by confirmed request kind.** The confirmed kind and scope decide
+which steps may run. Nothing else does.
 
-1. The profile step runs as soon as identity and scope are confirmed (route A or B): no hold
-   can apply to the profile store, and members can already delete a profile without staff.
-2. Every other step waits for the owner to release the plan in the restricted operator
-   surface, after checking holds, scope and plan version. The release is a separate recorded
+| Confirmed kind | May change stores? | Steps |
+| --- | --- | --- |
+| Copy | no | read and package only (inventory 3.3) |
+| Erasure, profile in scope | yes | profile step at once, then released plan |
+| Erasure, profile not in scope | yes | released plan only; profile untouched |
+| Stats/levels opt-out | yes, scope only | flag, then activity and levels in scope (6) |
+| Starboard post removal | yes, named posts only | released plan, named posts only |
+
+1. **Copy never changes anything.** A copy-only request reads and packages data. It deletes,
+   hides, anonymises or edits nothing in any store, the profile store included. A member who
+   wants both a copy and erasure opens two requests; the copy is built first.
+2. **Profile step.** Runs only for a confirmed erasure whose confirmed scope includes the
+   profile. It then runs as soon as identity and that scope are confirmed (route A or B),
+   without owner release: no hold can apply to the profile store, and members can already
+   delete a profile with `/profile` without staff.
+3. **Every other destructive step** (any delete, removal or change in a store other than the
+   profile) runs only for a confirmed erasure, opt-out or post removal with that store in the
+   confirmed scope, and only after the owner releases the plan in the restricted operator
+   surface, having checked holds, scope and plan version. The release is a separate recorded
    act, even when the same owner recorded a manual attestation. The owner cannot release a
-   deletion of critical records through this path.
-3. At execution the bot checks holds and identity again, works store by store, records a
-   checkpoint per store, stops on conflicting facts and resumes without repeating finished
-   steps. It reports what was deleted, kept and unresolved, and never marks partial work done.
+   deletion of critical records through this path. Recording the stats/levels opt-out flag
+   itself follows today's opt-out behaviour; this contract does not change it.
+4. At execution the bot checks the request kind, holds and identity again, works store by
+   store, records a checkpoint per store, stops on conflicting facts and resumes without
+   repeating finished steps. A step whose kind or scope check fails is skipped and recorded
+   as `out_of_scope`; it never falls back to deleting.
+5. Status and completion follow section 6.1: partial work is never marked Completed.
 
 Request states stay as today: Received, Verified, InProgress, Completed; any open state can
 become Refused. Completed and Refused are final. One open request per account, home server and
@@ -265,10 +284,35 @@ the first match decides each store.
 
 - Opt-out requests change only activity and levels within the chosen scope; other stores are
   `out_of_scope`. The stats/levels opt-out flag is not deleted by erasure (see section 12).
-- A store with no rows is still listed as a no-op. That is not proof no data ever existed.
-- A manual item (the audit queue, Discord copies) stays `unresolved` until the owner records
-  the check. The request cannot be marked Completed while an item is `unresolved` without a
-  recorded reason that the member is told.
+- A store with no rows is still listed as a no-op (final outcome `none_found`). That is not
+  proof no data ever existed.
+- A manual item (the audit queue, Discord copies) is `unresolved` until the owner records
+  the check (section 6.1).
+
+### 6.1 Unresolved items and completion
+
+One rule for copy and erasure alike:
+
+- `unresolved` is never a final outcome. It means "not yet checked". It is never shown or
+  counted as deleted, as copied, as empty or as zero.
+- Each manual item ends only when the owner records one final outcome for it: `deleted`
+  (removed by hand), `copied` (extract added), `none_found` (checked, nothing about the
+  member), or `kept` with a reason code (for example `not_reachable` for a Discord copy the
+  bot cannot remove, or a critical-record reason).
+- `facts_missing` and a copy store marked truncated are not final either: the owner resolves
+  them (facts fixed and the step rerun, or the rest of the copy sent) before Completed.
+- A request becomes **Completed only when every in-scope store and manual item has a final
+  outcome.** No reason, note or message to the member turns `unresolved` into Completed.
+- If the due date comes while an item is `unresolved`, the member still gets a response by
+  the due date: a **progress response**. It lists what was done, what was kept and why, and
+  names each unresolved item as "not yet checked" with the expected date. The request stays
+  InProgress, is raised to the owner, and counts as overdue from the usual second if it is
+  still open; the progress response does not stop the clock.
+- The **final response** is sent when the request becomes Completed. For an erasure it says
+  per store whether data was deleted, kept (with the reason) or not found. "Your data was
+  deleted" is used only when every in-scope store ended `deleted` or `none_found`; otherwise
+  the response says exactly which stores were kept and why.
+- The deletion record (section 8) is written only at Completed and lists final outcomes only.
 
 ## 7. Holds
 
@@ -379,6 +423,7 @@ Appended to every notice:
 | --- | --- |
 | Fixed-day clock (`DSR_DEADLINE_DAYS`) becomes the calendar-month rule; reminder 1 to 27 | B |
 | A member may open and confirm their own erasure; owner release stays separate | B |
+| Steps gated by confirmed kind and scope; copy changes nothing (2.1); 6.1 statuses | B, D |
 | Manual attestation as its own confirmation kind (2.1 B); stats/levels opt-in unchanged | B |
 | Reference codes, request journal and deletion record do not exist | C |
 | Typed per-store scope and hold facts, including profile and starboard stores | D |
@@ -433,6 +478,8 @@ range. The list below names each of them and every other judgement in this contr
 26. Deletions reaching backups only when they rotate out, with replay after a restore.
 27. Copies of data outside the database (board posts, staff log posts, ticket channels).
 28. The draft notice wording in section 9.1.
+29. The progress response (6.1): a response by the due date that names unresolved items,
+    while the request stays open and overdue until every item has a final outcome.
 
 ## 12. Open decisions for Ava
 
@@ -445,6 +492,8 @@ range. The list below names each of them and every other judgement in this contr
   release (section 2.1).
 - Supply the owner mailbox, appeals invite and appeals server id when ready.
 - Confirm the proposed defaults in sections 4.3 and 5.
+- Confirm that copy and erasure are separate requests (2.1) and the unresolved-item rule
+  with its progress response (6.1).
 
 ## 13. Out of scope
 
