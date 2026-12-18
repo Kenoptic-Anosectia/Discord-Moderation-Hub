@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 11 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 12 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -143,7 +143,9 @@ An erasure row may also carry a confirmed list of named starboard posts (rule 2)
    repeating finished steps. Local steps follow section 8.2; Discord and manual steps follow
    8.4, with a durable intent and reconciliation, never a cross-system transaction. A step
    whose kind or scope check fails is skipped and recorded as `out_of_scope`; it never falls
-   back to deleting.
+   back to deleting. These checks run before the step's intent is written: an intent is
+   written only after they pass, immediately before the change, so a journaled intent is
+   the durable proof that the step was authorised (8.2, replay versus new processing).
 6. Status and completion follow section 6.1: partial work is never marked Completed.
 
 Request states stay as today: Received, Verified, InProgress, Completed; any open state can
@@ -394,7 +396,9 @@ A hold stops deletion of a store for one member until the owner lifts it.
 - Holdable stores: moderation cases, tickets, ticket archives, verification.
 - Not holdable: the profile store (owner decision: nothing in a profile is kept as evidence,
   so a profile deletion request always succeeds), and every other store in the inventory.
-- Holds are checked when the plan is made and again just before each store is changed.
+- Holds are checked when the plan is made and again just before each store is changed,
+  before the step's intent is written. A step whose intent is already written is finished
+  (8.2, replay versus new processing).
 - The member is told which stores are held and the next review date, without case details.
 - For the GDPR reviewer: confirm the holdable list and the review interval.
 
@@ -424,7 +428,9 @@ reviewer). Entry kinds:
 - `outcome`: the result of one intent, naming its sequence number. Final: `done`,
   `already_absent`, or `abandoned` with a reason code (for example `legal_hold`,
   `out_of_scope`). Not final: `failed`, `uncertain`. A later outcome for the same intent
-  replaces an earlier non-final one.
+  replaces an earlier non-final one. For a local step, `failed` is written only when the bot
+  knows the change did not commit (its transaction returned an error and rolled back), and
+  `abandoned` only ever follows `failed`. A commit whose result is not known is `uncertain`.
 - `request_received`: written when any request is received, before the member is told it
   was received, or later from a fault row or a route record (8.9). It holds the stated kind,
   the route kind (bot DM, appeals server, email or manual) and the receipt time (UTC, 4.1),
@@ -476,14 +482,36 @@ change is idempotent, so applying it again finds no rows and does no harm. Crash
 | --- | --- | --- |
 | Intent not yet on both copies | one copy at most | repair the copy; then row 2 |
 | Intent on both copies, witness old | intent N | move the witness to N; then row 3 |
-| After intent, before commit | intent N | check again; run 2-3 or abandon |
+| After intent, before commit | intent N | roll forward: run 2-3 (below) |
 | After commit, before outcome | intent, step entry | write `done`; no second change |
 | After outcome, before mark | all | raise the mark |
 | Pre-commit backup restored | intent, outcome | apply again; write step entry |
+| Intent, no outcome; pre-request backup | intent N only | roll forward: run 2-3 |
+| Transaction rolled back (`failed`) | intent, `failed` | new processing (below) |
 
-"Check again" means kind, scope, holds and identity are checked as at execution. If the check
-fails, the bot writes `abandoned` with the reason and raises it to the owner, because the
-change may already have committed in a database that was later replaced.
+**Replay versus new processing.** These two are kept apart, because a restore can remove
+the confirmation, plan and release that authorised a step (they are not journaled, 8.8)
+while the journal keeps the step's intent.
+
+- **Replay (no fresh consent needed).** A local intent with outcome `done` or
+  `already_absent`, with outcome `uncertain`, or with no outcome is finished by applying
+  the change, whatever the restored database says about the request. Kind, scope, holds and
+  identity are not checked again: they were checked before the intent was written (2.1
+  rule 5), and the change may already have committed in a database that was later
+  replaced, so it cannot be treated as not done. This is **rolling forward**: the bot runs
+  steps 2 and 3 and writes `done` or `already_absent`, never `abandoned`. An intent proves
+  only that its own step was authorised; it authorises no other step.
+- **New processing (fresh consent needed).** A step with no intent, and a step whose intent
+  ended `failed` (the bot knew the change did not commit), runs only through the normal
+  checks of 2.1 rule 5 against the request as it now stands. If the confirmation was lost,
+  the request is held as `intake_incomplete` (8.9 rule 7) and the step waits. A `failed`
+  step that can no longer pass its checks (a hold, a withdrawal, a refused request) is
+  written `abandoned` with the reason. A `failed` intent holds the mark (8.3) until then.
+
+A hold or withdrawal recorded while an intent is open without a final outcome does not stop
+that step: it is rolled forward and the owner is told. Holds and withdrawals apply to every
+step whose intent is not yet written. For the GDPR reviewer: finishing an authorised step
+after a restore without asking again.
 
 This covers the profile step, the other local stores, and the local half of an external step.
 An owner's removal of audit-queue entries is made through the restricted operator surface and
@@ -622,16 +650,25 @@ order:
 - a local intent for it whose step entry is present: write `done` if its outcome is missing;
 - a local intent with outcome `done` or `already_absent` but no step entry (restored from an
   older backup): apply the change again and write the step entry;
-- a local intent with no outcome and no step entry: check again (8.2), then run or abandon;
+- a local intent with no outcome or with outcome `uncertain`, and no step entry: roll
+  forward (8.2): apply the change, write the step entry and the outcome, with no re-check
+  and no fresh confirmation;
+- a local intent with outcome `failed`: nothing to apply at start-up; it is new processing
+  (8.2) and waits for its checks;
 - a local intent with outcome `abandoned`: nothing to apply;
 - for the request-journal database, a request entry whose fact is not stored with that
   sequence: write it from the entry (8.2, request entries). A `response_intent` with no
   final outcome goes to the lookup or the owner (8.2); the response is never resent.
 
-Then M is raised (8.3). Open external intents found in the whole journal go to the lookup in
-8.4, but only in `live`; in `off` and `shadow` they are listed for the owner and no Discord
-call is made. External calls are never repeated because an old database was restored; only
-their local halves are replayed, from their own intents.
+Then M is raised (8.3). Replay and rolling forward finish before any handler, job or
+command runs and before the bot connects to Discord, so restored data that a journaled step
+removed is never read, shown or copied first. If a replay or roll-forward cannot be applied
+(for example a write fails), the bot stops (below). A request rebuilt as `intake_incomplete`
+(8.9 rule 7) does not delay replay: replay finishes journaled steps, and only steps with no
+intent wait for the fresh confirmation. Open external intents found in the whole journal go
+to the lookup in 8.4, but only in `live`; in `off` and `shadow` they are listed for the owner
+and no Discord call is made. External calls are never repeated because an old database was
+restored; only their local halves are replayed, from their own intents.
 
 **Fail closed.** The bot stops before connecting to Discord, with a coarse code, when:
 
@@ -645,6 +682,7 @@ their local halves are replayed, from their own intents.
 - a database's mark, or any step entry in it, is above the journal's last sequence number;
 - a database's mark (zero if unbound) is below the anchor: entries it never saw were pruned;
 - the token key (8.6) is missing or unreadable while the journal has entries;
+- a replay or roll-forward of a local intent (above) cannot be applied;
 - the route key (8.8) is missing or unreadable while any sealed route record exists;
 - the tail witness (8.6) is missing or unreadable while any database is bound or the
   journal holds any entry after `genesis`, or it names a different installation id;
@@ -778,9 +816,11 @@ confirmation is lost (a crash before it is stored, or a restored backup from bef
 held as `intake_incomplete` (8.9 rule 7): nothing is copied or changed, and the confirmation
 is asked for again under the same receipt time. For route B the owner may record the
 attestation again from the requester's written reply if it confirms the same summary
-version; for route A the member confirms again. Steps the journal shows as done are not run
-again; an intent with no outcome that fails the re-check (8.2) is written `abandoned` and
-raised to the owner. Crash points:
+version; for route A the member confirms again. The hold covers new processing only (8.2):
+steps the journal shows as done are not run again, and a journaled intent with no final
+outcome, or `uncertain`, is rolled forward at start-up without the lost confirmation (8.5).
+Only steps with no intent, or ended `failed`, wait for the fresh confirmation. Crash
+points:
 
 | Crash or restore point | What exists | Result |
 | --- | --- | --- |
@@ -790,6 +830,7 @@ raised to the owner. Crash points:
 | Summary sent, confirmation not stored | verified state | record from reply (B) or ask again |
 | Backup from before the verification | entry and record | replay sets the state; usable |
 | Backup from before the confirmation | entry and record | usable; confirmation asked again |
+| Same, after a deletion was journaled | entry, record, intent | intent rolled forward first |
 | Record older than the latest entry | a fault | missing record (below) |
 
 A record ahead of the journal is never trusted: the verification it came from did not count,
@@ -909,8 +950,11 @@ recorded by the owner from the original message, which keeps their evidence (rul
 7. **Kind and scope after recovery.** A request rebuilt from a route record (8.8), a fault
    row (rule 2) or a lost intake (rule 4), or whose scope confirmation was lost (8.8),
    carries at most its stated kind, never a scope,
-   and the stated kind authorises nothing. It is held as `intake_incomplete`: nothing is
-   copied or changed and it is raised to the owner. It goes on only after a fresh
+   and the stated kind authorises nothing. It is held as `intake_incomplete`: no new
+   processing is done (no step without an intent copies or changes anything, 8.2) and it
+   is raised to the owner. Replay and rolling forward of steps already journaled still run
+   at start-up (8.5); they need no confirmation and are not new processing. It goes on
+   only after a fresh
    confirmation under 2.1 (A, private interaction; or B, owner attestation) that shows the
    kind and scope; the confirmation alone sets them. The member is asked once, by a reply
    quoting the request id through the verified response contact (8.8), or at their next
@@ -1119,6 +1163,11 @@ range. The list below names each of them and every other judgement in this contr
     if a restore loses it; removal of the email intake address once a Discord contact is
     verified; and the `contact_unverified` hold, which leaves an email request never
     confirmed or checked unanswered by email.
+46. Replay versus new processing (8.2, 8.5): a step whose intent was journaled is finished
+    after a restore (rolled forward) without asking again for the lost confirmation, even
+    when it is not known whether the old change committed, and a hold or withdrawal
+    recorded while such an intent is open does not stop it; every step without an intent
+    needs the usual checks and, after a lost confirmation, a fresh one.
 
 ## 12. Open decisions for Ava
 
@@ -1158,6 +1207,8 @@ range. The list below names each of them and every other judgement in this contr
   route 3, and approve the fixed generic text for unverified emails (section 3, 8.8).
 - Confirm that the manual route records the contact verification (identity check) and the
   later scope attestation as two separate owner acts (2.1 B, 8.8).
+- Confirm that a journaled step is rolled forward after a restore without fresh consent,
+  while steps with no intent wait for a fresh confirmation (8.2, 8.5).
 
 ## 13. Out of scope
 

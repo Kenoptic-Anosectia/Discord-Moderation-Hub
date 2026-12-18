@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 11 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 12 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -178,8 +178,11 @@ refused, not copied.
   deletion journal is kept in two copies outside the database and outside every backup set
   (policy 8.6), so a restore does not roll it back. Each database carries the installation
   id and a high-water mark below which every entry is settled for it (policy 8.3). At every
-  start the bot replays every entry above the mark, finishes intents whose outcome is
-  missing, and applies again every local deletion the database has not seen (policy 8.5).
+  start, before any handler runs or the bot connects, it replays every entry above the
+  mark and applies again every local deletion the database has not seen. A journaled
+  deletion whose outcome is missing or uncertain is rolled forward without asking for the
+  confirmation again, because it may already have committed; only steps with no journal
+  intent need a fresh confirmation after a restore (policy 8.2, 8.5).
   Discord calls are not repeated because of a restore; only their local half is. If the
   journal is missing for a bound database (even with mark zero), broken, behind the
   database, or already pruned past the restored backup, the bot does not start. It also
@@ -206,9 +209,9 @@ refused, not copied.
   8.8). A request the bot could not record keeps its original receipt time through an
   intake fault row or the owner's evidence check; when a claimed earlier attempt can be
   neither established nor ruled out, the member's stated date is the receipt. A recovered
-  request carries only its stated kind and changes nothing until it is confirmed again
-  (policy 8.9). The deletion record retention must cover the longest backup retention. For
-  the GDPR reviewer: whether this is enough.
+  request carries only its stated kind and starts no new step until it is confirmed again;
+  journaled steps are still replayed (policy 8.9). The deletion record retention must cover
+  the longest backup retention. For the GDPR reviewer: whether this is enough.
 - **Discord copies.** Board posts, staff log channel posts and ticket channels live in Discord,
   not in these tables. They are a manual item in the request, never reported as zero. For the
   GDPR reviewer.
