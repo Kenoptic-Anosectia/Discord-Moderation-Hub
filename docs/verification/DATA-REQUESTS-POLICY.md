@@ -31,8 +31,8 @@ section 11. The privacy notice must not quote these values until that review is 
 - The answer is due within one calendar month of receipt, not a fixed number of days.
 - After a deletion the bot keeps only a short record that a request arrived and was carried
   out: times and store names, never content.
-- The bot sends at most one private message per event (join, bot kick or ban, departure),
-  each with a reference code. It never retries and never messages members in bulk.
+- The bot sends at most one private message per event (join, bot kick or ban, honeypot kick,
+  departure), each with a reference code. It never retries and never messages members in bulk.
 
 ## 2. Request types and who may ask
 
@@ -266,7 +266,7 @@ attachment names, confirmations or copies. No id, text or per-member count appea
 
 ## 9. Private messages (DMs)
 
-Three notices. Each carries a reference code and the contact details. Each is one attempt at
+Three kinds of notice. Each carries a reference code and the contact details. Each is one attempt
 most: no retry, no other channel tried, no message to another account, and no notice to
 existing members in bulk at launch (they can ask for a code privately instead).
 
@@ -274,10 +274,15 @@ existing members in bulk at launch (they can ask for a code privately instead).
 | --- | --- | --- |
 | Join | once per join | warns that closing DMs and leaving can make requests harder |
 | Action-time | bot kick or ban, after authorisation, before the action | never delays it |
+| Action-time | honeypot kick (future feature) | no rejoin wording |
 | Departure | voluntary leave, or a removal not made by the bot | after the leave event |
 
 - A bot kick or ban gets the action-time notice only; no second departure notice is sent for
   the same removal. A removal is never guessed to be a kick.
+- Honeypot kick (a future feature; owner decision 2026-12-18): the automatic kick sends the
+  same data-rights notice with a reference code, as its action-time notice. It contains no
+  instructions for rejoining the main server. The appeals-server link is optional: included
+  only when configured. The feature's own card must use this notice; it adds no other DM.
 - A failed send (closed DMs, no shared server, rate limit, any error) is recorded as "not
   delivered" with a coarse code and nothing else happens. It is not a failed moderation action
   and says nothing about why it failed.
@@ -302,6 +307,11 @@ Action-time, bot ban:
 
 > A moderator is applying a ban in {server}. You can still ask for a copy of your data or for
 > non-critical data to be deleted. This is separate from any appeal. Your reference: {code}.
+
+Action-time, honeypot kick (no rejoin wording; appeals clause only when configured):
+
+> You have been removed from {server} by an automatic check. You can still ask for a copy of
+> your data or for non-critical data to be deleted. Your reference: {code}.
 
 Departure:
 
@@ -332,7 +342,7 @@ Appended to every notice:
 | Critical stores are anonymised today when no ban or open case; kept from now on | F |
 | Starboard is a plain delete today; posts kept, opt-out record deleted, per-post removal | F |
 | Private intake routes (bot DM, appeals server, owner queue) | G |
-| The three notices | H |
+| The notices, including the honeypot-kick variant for that future feature | H |
 | Registration and wiring, only after Directorate names the files | I |
 
 The profile and starboard steps can only be built after their own storage cards land.
