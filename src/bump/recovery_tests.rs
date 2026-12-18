@@ -30,10 +30,22 @@ struct TestTime {
     last_lock_at: AtomicI64,
     locks_taken: AtomicUsize,
     /// Wall-clock delay after a helper lock is taken, before `now` returns.
-    /// The helper lock lasts a fixed 6s from that take, while the real
+    /// The unheld helper lock lasts a fixed 6s from that take, while the real
     /// connection gives up after 5s, so a delay here lets the write outlast
     /// the lock. Zero except where a test is reproducing that gap.
     stall_after_lock_ms: AtomicU64,
+    /// Bump-clock reads. A busy mark fails before the staff alert reads the
+    /// clock again, which is the second read of that claim.
+    clock_reads: AtomicUsize,
+    /// When `hold` is set, a taken helper lock waits here instead of sleeping
+    /// for 6s. The fixed sleep is what a late write can outlast.
+    lock_gate: Arc<LockGate>,
+}
+
+struct LockGate {
+    hold: AtomicBool,
+    release: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
 }
 
 impl TestTime {
@@ -47,6 +59,12 @@ impl TestTime {
             last_lock_at: AtomicI64::new(i64::MIN),
             locks_taken: AtomicUsize::new(0),
             stall_after_lock_ms: AtomicU64::new(0),
+            clock_reads: AtomicUsize::new(0),
+            lock_gate: Arc::new(LockGate {
+                hold: AtomicBool::new(false),
+                release: std::sync::Mutex::new(false),
+                cv: std::sync::Condvar::new(),
+            }),
         })
     }
 
@@ -82,11 +100,26 @@ impl TestTime {
         self.last_lock_at.store(runner, SeqCst);
         self.lock_reads_left.fetch_sub(1, SeqCst);
         self.locks_taken.fetch_add(1, SeqCst);
+        let gate = Arc::clone(&self.lock_gate);
+        let hold = gate.hold.load(SeqCst);
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(6_000));
+            if hold {
+                let mut released = gate.release.lock().unwrap();
+                while !*released {
+                    released = gate.cv.wait(released).unwrap();
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(6_000));
+            }
             let _ = conn.execute_batch("ROLLBACK");
         });
         true
+    }
+
+    fn release_held_lock(&self) {
+        let mut released = self.lock_gate.release.lock().unwrap();
+        *released = true;
+        self.lock_gate.cv.notify_all();
     }
 
     fn wait_until(&self, target: i64) -> BoxFuture<'_, ()> {
@@ -113,6 +146,7 @@ impl Clock for TestTime {
                 std::thread::sleep(Duration::from_millis(stall));
             }
         }
+        self.clock_reads.fetch_add(1, SeqCst);
         if let Some(v) = *self.bump_freeze.lock().unwrap() {
             return v;
         }
@@ -419,6 +453,31 @@ impl Rig {
         );
     }
 
+    /// Keep the helper lock until the busy mark has failed.
+    ///
+    /// `reads_before` is the bump-clock count just before this claim is released.
+    /// The claim reads the clock, then marks. The staff alert after `storage_busy`
+    /// reads it again, still before the runner records the retry. Releasing on
+    /// that second read lets the acknowledgement land, and the caller must not
+    /// advance the fake clock until it has observed `Pending`.
+    async fn hold_lock_until_busy_mark_fails(&self, reads_before: usize) {
+        assert!(
+            wait_for(|| self.time.locks_taken.load(SeqCst) >= 1, 10).await,
+            "handler did not take the busy lock"
+        );
+        let failed = wait_for(
+            || self.time.clock_reads.load(SeqCst) >= reads_before + 2,
+            20,
+        )
+        .await;
+        assert!(
+            failed,
+            "busy mark did not fail while the lock was held; reads={}",
+            self.time.clock_reads.load(SeqCst)
+        );
+        self.time.release_held_lock();
+    }
+
     async fn drive_to_terminal(&self, runtime: &Arc<BumpRuntime>, id: i64, max_rounds: usize) {
         for _ in 0..max_rounds {
             let not_running = wait_for(
@@ -519,14 +578,14 @@ async fn r1_busy_mark_is_retried_by_the_runner_and_posts_once() {
     let job_id = initial_jobs[0].id;
 
     // Longer than the 1s margin between the 6s helper lock and the 5s busy
-    // timeout, so a late write commits unless the lock is held on purpose.
+    // timeout. The hold below keeps the lock across this gap; without it the
+    // late write commits and the claim is Done.
     rig.time.stall_after_lock_ms.store(4_500, SeqCst);
+    rig.time.lock_gate.hold.store(true, SeqCst);
+    let reads_before = rig.time.clock_reads.load(SeqCst);
     rig.time.lock_reads_left.store(1, SeqCst);
     rig.time.set(due);
-    assert!(
-        wait_for(|| rig.time.locks_taken.load(SeqCst) == 1, 10).await,
-        "handler did not run"
-    );
+    rig.hold_lock_until_busy_mark_fails(reads_before).await;
     rig.settle(job_id).await;
     let after_first = rig.jobs();
     assert_eq!(after_first.len(), 1);
@@ -726,12 +785,11 @@ async fn r6c_mixed_early_and_busy_failures_share_one_claim_budget() {
     assert_eq!(after_first.last_error_code.as_deref(), Some("not_yet_due"));
 
     rig.time.stall_after_lock_ms.store(4_500, SeqCst);
+    rig.time.lock_gate.hold.store(true, SeqCst);
+    let reads_before = rig.time.clock_reads.load(SeqCst);
     rig.time.lock_reads_left.store(1, SeqCst);
     rig.time.set(after_first.due_at);
-    assert!(
-        wait_for(|| rig.time.locks_taken.load(SeqCst) == 1, 10).await,
-        "second claim did not run"
-    );
+    rig.hold_lock_until_busy_mark_fails(reads_before).await;
     rig.settle(job_id).await;
     let after_second = rig.job(job_id).unwrap();
     assert_eq!(
