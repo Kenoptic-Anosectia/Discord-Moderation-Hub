@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 9 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 10 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -73,9 +73,10 @@ access is needed.
 
 1. The owner checks identity by hand (section 3, route 3). For a representative, the owner
    also checks the authority to act. If either check fails, nothing is copied or deleted.
-2. The owner sends the requester, through the same contact used for the identity check, a
-   short scope summary: request kind, store categories affected, and what will be kept and
-   why. It contains no data content and no case details.
+2. The owner records the contact used for the identity check as the verified response
+   contact (8.8), then sends the requester, through that contact, a short scope summary:
+   request kind, store categories affected, and what will be kept and why. It contains no
+   data content and no case details.
 3. The requester confirms that summary in writing. The owner does not act on their own
    reading of an earlier message.
 4. The owner records a manual attestation in the restricted operator surface: route 3, the
@@ -159,7 +160,10 @@ not available to the person.
    - in an email to the owner mailbox: the code opens the request and starts the clock.
      Nothing is released or deleted on an email alone. The same Discord account confirms in a
      bot DM or the appeals server (route 2), or the owner checks manually (route 3).
-     Nothing is ever sent to an email address because it quoted a code.
+     Nothing is ever sent to an email address because it quoted a code: the sender's address
+     is only an intake contact, never a response contact (8.8). If the code's account
+     confirms in Discord, every response goes to that account. The address becomes a response
+     contact only if the owner verifies it under route 3.
 2. **Same Discord account.** The person uses the data commands from the same Discord account
    in the appeals server, or in a bot DM while a shared server still exists. Discord
    authenticates the account; no code is needed. Joining the appeals server is not an appeal.
@@ -177,6 +181,13 @@ Rules for every route:
   target or server option; a display name, message text, reply or email sender is not identity.
 - Reply the same way whether or not records exist. Invalid, expired, unknown and reused codes
   all get the same generic reply. Never reveal another member's data or anyone's ban status.
+- Anything about a request (its id, dates, status, scope summary, progress, extension,
+  refusal, final response or copy) goes only to the request's verified response contact
+  (8.8): the Discord account that Discord authenticated or that confirmed under 2.1 A, or a
+  contact the owner verified under route 3. Never to an unverified intake contact. An
+  unverified email address may get at most one fixed generic text, the same for every email
+  whatever it contains: how to use routes 1 to 3, with no request id, date, status or result,
+  and nothing that shows whether the code was valid or records exist (for the GDPR reviewer).
 - A copy goes only to the confirmed Discord account in a private interaction, or by private
   delivery the owner arranges after route 3. Never to a public channel or a staff channel.
 
@@ -411,7 +422,12 @@ reviewer). Entry kinds:
   what the member asked for at intake (copy, erasure, opt-out, post removal) or `unstated`
   when it is not known; it authorises nothing (8.9 rule 7). The home server id and subject
   token are those known at receipt, or `unknown` (an email before its code is checked, or a
-  recovered intake); identity and scope come only from the confirmation (2.1).
+  recovered intake); identity and scope come only from the confirmation (2.1). It also
+  holds the response-contact state: `discord` for the bot routes (Discord authenticated the
+  account) or `unverified` for email and manual intake (8.8).
+- `response_contact_verified`: written when a response contact is verified after intake
+  (8.8). It holds the request id, the route record version and a basis code
+  (`discord_confirmation`, `manual_attestation` or `discord_recontact`); never the contact.
 - `request_completed` (the request record): written when an erasure, opt-out or post-removal
   request becomes Completed. It holds the received and completed times (UTC) and the names
   of the stores handled with one final outcome each (deleted, kept with reason code).
@@ -469,6 +485,7 @@ change the mark. Then the mark is raised if it can move (8.3).
 | Entry | Written | Applied to the request journal as |
 | --- | --- | --- |
 | `request_received` | at receipt, before any reply (8.8) | open request: kind, route kind, time |
+| `response_contact_verified` | a contact is verified (8.8) | contact verified, record version |
 | `request_completed` | every in-scope item is final (6.1) | Completed, times, per-store outcomes |
 | `request_refused` | the request is refused | Refused, times, reason code |
 | `response_intent` | just before the final response is sent | delivery pending |
@@ -476,9 +493,11 @@ change the mark. Then the mark is raised if it can move (8.3).
 
 The final response (6.1, or the refusal) is sent once, in this order: the closing entry
 (`request_completed` or `request_refused`) and its transaction; `response_intent`; one send
-through the contact in the sealed route record (8.8); `response_outcome`. `delivered` and
-`not_deliverable` are final. `not_delivered` and `uncertain` are not final and go to the
-owner; they cannot stay open past the route-record limit (8.8, outstanding response).
+through the verified response contact in the sealed route record (8.8); `response_outcome`.
+With no usable verified response contact nothing is sent and the response is held (8.8).
+`delivered` and `not_deliverable` are final. `not_delivered` and `uncertain` are not final
+and go to the owner; they cannot stay open past the route-record limit (8.8, outstanding
+response).
 
 | Crash or restore point | Survives | Reconciliation (8.5) |
 | --- | --- | --- |
@@ -494,12 +513,13 @@ from its entries, with its original receipt time, so the clock and overdue statu
 unchanged. A rebuilt request that is still open is raised to the owner: details the journal
 does not hold (confirmations, plan) are asked for again under the same receipt time (8.9
 rule 7), and steps the journal shows as done are not run again. The contact for any
-response still owed comes only from the sealed route record (8.8), never from the journal.
+response still owed is only the verified response contact in the sealed route record (8.8),
+never the journal and never an intake contact.
 
 A final response with `response_intent` but no final outcome is never sent again
 automatically. In `live` the bot first looks in its own DM channel with the recipient for a
 message quoting the request id; if found it writes `delivered`. Otherwise, and for every
-email or manual route, it is listed for the owner, who checks (for example the mailbox's
+response not sent by bot DM, it is listed for the owner, who checks (for example the mailbox's
 sent items) and records the outcome as an attestation. The owner sends again only after
 that check shows it was not delivered.
 
@@ -514,8 +534,8 @@ An entry is settled for a database when either:
 - it is a local intent for that database with a final outcome in the journal, and, unless the
   outcome is `abandoned`, the database holds its step entry; or
 - it is a request entry (8.1) and this is the request-journal database, which holds the fact
-  it records (open request, Completed, Refused, delivery pending or delivery result) with
-  sequence N. A request entry is never settled there merely by existing.
+  it records (open request, contact verified, Completed, Refused, delivery pending or
+  delivery result) with sequence N. A request entry is never settled there merely by existing.
 
 So M only moves forward over a contiguous run of settled entries. If intent 7 is still open
 while intents 8 and 9 for the same database are done, M stays at 6 until 7 settles. Every
@@ -699,10 +719,45 @@ attachment names, confirmations or copies. No id, text or per-member count appea
 Journal entries never hold a contact, so a restored database could otherwise leave a request
 with no way to answer it. For each request the bot therefore keeps a **sealed route record**:
 the request id, the route kind, the receipt time (4.1), the home server id, the stated kind
-(8.1; `unstated` if not known) and the contact needed to answer. The contact is the Discord
-user id for the bot-DM and appeals-server routes, the email address for the email route, and
-the contact the owner verified for the manual route (2.1 B). It holds nothing else: no
-message text, no scope, no reason, no reference code.
+(8.1; `unstated` if not known), a record version, and two separate contacts. It holds nothing
+else: no message text, no scope, no reason, no reference code.
+
+- **Intake contact:** where the request came from. For the bot routes this is the Discord
+  user id; for email, the sender's address; for the manual route, the contact the request
+  came from. An intake contact is never used to send anything about the request (section 3),
+  except the fixed generic text for an email.
+- **Verified response contact:** the only contact anything about the request is sent to,
+  with its basis. For the bot routes it is set at intake to the same Discord user id (basis
+  `discord`: Discord authenticated the account). For email and manual intake it is empty
+  until verified by one of:
+  - `discord_confirmation`: the code's Discord account (or the account bound to the request)
+    confirms under 2.1 A; the contact is that user id, never the email address;
+  - `manual_attestation`: the owner verifies a contact under route 3 and 2.1 B, for example
+    the sender's address after a manual identity check;
+  - `discord_recontact`: the member contacts the bot again by route 1 or 2 and the keyed token
+    of their user id matches the request's subject token (below).
+  Once a Discord response contact is set, an email intake address is removed from the record.
+
+**Verifying a response contact durably.** In this order: (1) rewrite the record on both
+copies with the new contact, its basis and the next record version (temporary file, flush,
+rename, flush the directory); (2) write `response_contact_verified` with that version to the
+journal (8.1, 8.6); (3) one transaction on the request-journal database stores the verified
+state and version with the confirmation itself (2.1 A self-confirmation or B attestation),
+so the confirmation counts only once the journal entry exists. A contact is usable only when
+the record's version equals the version in the latest `response_contact_verified` entry for
+that request (or, for the bot routes, the record's first version with `request_received`
+state `discord`). Crash points:
+
+| Crash or restore point | What exists | Result |
+| --- | --- | --- |
+| Record rewritten, entry not written | record ahead of the journal | contact not usable; held |
+| Entry written, transaction not | entry and record | replay applies the entry (8.2) |
+| Backup from before the verification | entry and record | replay sets the state |
+| Record older than the latest entry | a fault | missing record (below) |
+
+A record ahead of the journal is never trusted: the confirmation it came from did not count,
+and the contact is verified again (the member's next route 1 or 2 contact, or route 3). It is
+never promoted to verified on start-up.
 
 - **Sealed.** Authenticated encryption under `DSR_ROUTE_KEY_FILE` [OWNER TO SUPPLY], a key
   apart from the token key and the reference-code key, outside the database directory and
@@ -713,7 +768,8 @@ message text, no scope, no reason, no reference code.
   (8.6), so a database restore never removes or rolls it back. It counts as written only
   when flushed to both copies.
 - **Order at receipt.** Sealed route record on both copies, then `request_received` (with
-  the receipt time of 4.1), then the request row (8.2), then the reply to the member. If
+  the receipt time of 4.1), then the request row (8.2), then the reply to the member: for
+  the bot routes the receipt reply with the request id; for email at most the generic text. If
   either of the first two writes fails, section 8.9 applies: the request has still been
   received. A route record with no `request_received` entry (a crash between the two) is
   never discarded: at the next start the bot writes `request_received` from the record
@@ -729,8 +785,14 @@ message text, no scope, no reason, no reference code.
   to send it. The record is never kept longer than `DSR_ROUTE_RECORD_MAX_DAYS` after the
   request closes (proposed 90; never more than `DSR_JOURNAL_RETENTION_DAYS`). For the GDPR
   reviewer: keeping a contact outside the database until the response is final.
+- **No verified response contact.** A response (receipt reply, scope summary, progress,
+  refusal or final response) for a request with no usable verified response contact is held
+  as `contact_unverified` and raised to the owner. It is never sent to the intake contact.
+  It is released when a contact is verified as above; otherwise it is an outstanding
+  response (next bullet). An email request that is never confirmed in Discord or checked
+  under route 3 is therefore not answered by email; the owner resolves it under route 3.
 - **Outstanding response.** A closed request whose response is `not_delivered`,
-  `uncertain` or held (below) is not answered (4.1). It is raised to the owner at once and
+  `uncertain` or held (here or below) is not answered (4.1). It is raised to the owner at once and
   again `DSR_REMINDER_DAYS_BEFORE` days before the route-record limit. The owner resolves
   it by a check (8.2) or by recording `not_deliverable` with a reason code. If it is still
   not final at the limit, the bot writes `response_outcome` `not_deliverable` with reason
@@ -743,11 +805,13 @@ message text, no scope, no reason, no reference code.
   request is held as `route_unavailable` and raised to the owner; it is an outstanding
   response (above) and the request is overdue after its due date (4.1). The response is
   never sent to a guessed, remembered or reconstructed contact, and the bot does not reach
-  out to anyone to find the member. It is released only (1) when the owner re-establishes
-  the contact through the route 3 checks (section 3), for example from the original email
-  for that request in the owner mailbox, and records it as a manual attestation; or (2) when
-  the member contacts the bot again, passes route 1 or 2, and the keyed token of their user
-  id matches the request's subject token.
+  out to anyone to find the member. It is released only when a new record (with the next
+  record version) is written and verified as above: (1) the owner verifies a contact
+  through the route 3 checks (section 3) and records a manual attestation (an address taken
+  from the original email is not verified by being there; the route 3 check is what
+  verifies it); or (2) the member
+  contacts the bot again, passes route 1 or 2, and the keyed token of their user id matches
+  the request's subject token. With subject token `unknown`, only (1) applies.
 
 ### 8.9 A request the bot could not record
 
@@ -766,7 +830,8 @@ recorded by the owner from the original message, which keeps their evidence (rul
    delayed, the date is kept and there is no need to send it again. The fault is raised to
    the owner with a coarse code.
 2. **Moving it.** When the journal can be written again, the bot writes the sealed route
-   record (contact: the user id in the row) and `request_received` (subject token from that
+   record (intake and verified response contact: the user id in the row, basis `discord`,
+   as at intake on the bot routes) and `request_received` (subject token from that
    user id) with the original receipt time and stated kind, then stores the request row and
    deletes the fault row in one transaction. The clock has run from the original receipt
    the whole time. A fault row is kept no longer than that and reaches backups only until
@@ -798,16 +863,21 @@ recorded by the owner from the original message, which keeps their evidence (rul
    stated date it is treated as overdue and raised to the owner. Work on the request goes on
    as usual meanwhile.
 6. **Email and manual.** The owner mailbox, or the owner's record of the manual contact,
-   already holds the evidence, the contact and what was asked. The owner records the request
-   with the time the email reached the mailbox (or the manual contact was made), whatever
-   happened to recording; a failed write is retried from that original message.
+   already holds the evidence, the intake contact and what was asked. The owner records the
+   request with the time the email reached the mailbox (or the manual contact was made),
+   whatever happened to recording; a failed write is retried from that original message. The
+   response contact stays unverified until 8.8 verifies one; the address in the mailbox is
+   an intake contact only.
 7. **Kind and scope after recovery.** A request rebuilt from a route record (8.8), a fault
    row (rule 2) or a lost intake (rule 4) carries at most its stated kind, never a scope,
    and the stated kind authorises nothing. It is held as `intake_incomplete`: nothing is
    copied or changed and it is raised to the owner. It goes on only after a fresh
    confirmation under 2.1 (A, private interaction; or B, owner attestation) that shows the
    kind and scope; the confirmation alone sets them. The member is asked once, by a reply
-   through the recovered contact quoting the request id, or at their next contact. The
+   quoting the request id through the verified response contact (8.8), or at their next
+   contact. With no verified response contact (an email or manual intake), nobody is
+   contacted: the request waits for the member's route 1 or 2 contact or the owner's
+   route 3 check. The
    original receipt time stays with the request when the confirmed kind matches the stated
    kind or the stated kind is `unstated`; a different kind is a new request with its own
    receipt (as for posts named later, 2.1 rule 2). Kind, scope, subject or contact are never
@@ -907,6 +977,7 @@ Appended to every notice:
 | Discord steps with intent, lookup-before-retry and `uncertain` outcome (8.4) | F |
 | Request entries in the journal and the sealed route record (8.2, 8.8) | C |
 | Intake fault row, `receipt_unsettled`, route-record limit (8.8, 8.9) | C, G |
+| Intake and verified response contacts, `contact_unverified` hold (8.8) | C, G |
 | Typed per-store scope and hold facts, including profile and starboard stores | D |
 | Copy package with reviewed fields per store | E |
 | Holds apply to every store today; only holdable stores from now on | F |
@@ -926,7 +997,8 @@ range. The list below names each of them and every other judgement in this contr
 1. Calendar-month rule: UTC dates, end-of-day due time, no move for weekends or holidays.
 2. Clock start at receipt and its relation to identity-proof delays.
 3. Extension conditions, the two-month limit counted from receipt, and the member message.
-4. Route 1 by email: that a code alone never releases or deletes anything.
+4. Route 1 by email: that a code alone never releases or deletes anything, and that the
+   sender's address is never a response contact unless verified under route 3 (8.8).
 5. Route 3: what evidence is proportionate for a manual identity check.
 6. Requests made on another person's behalf: evidence of authority, and copy delivery to a
    representative.
@@ -1001,6 +1073,11 @@ range. The list below names each of them and every other judgement in this contr
     confirmation; the member's stated date used as receipt when a claimed earlier attempt
     can be neither established nor ruled out; and the limit that an unmentioned attempt
     with no evidence cannot be found.
+45. Separate intake and verified response contacts (section 3, 8.8): nothing about a request
+    goes to an unverified email address; the fixed generic text it may get; the durable
+    verification order (record, `response_contact_verified`, confirmation); removal of the
+    email intake address once a Discord contact is verified; and the `contact_unverified`
+    hold, which leaves an email request never confirmed or checked unanswered by email.
 
 ## 12. Open decisions for Ava
 
@@ -1035,6 +1112,9 @@ range. The list below names each of them and every other judgement in this contr
   `intake_incomplete` until it is confirmed again (8.9 rules 4 and 7).
 - Confirm that a response still undelivered at the route-record limit is closed as
   `not_deliverable` (`route_expired`) and its contact deleted (8.8).
+- Confirm that an email sender's address is an intake contact only, that responses go to the
+  Discord account that confirms or to a contact verified under route 3, and approve the
+  fixed generic text for unverified emails (section 3, 8.8).
 
 ## 13. Out of scope
 
