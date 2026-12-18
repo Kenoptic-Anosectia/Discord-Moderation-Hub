@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 17 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 18 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -380,7 +380,8 @@ One rule for copy and erasure alike:
 - A Discord step with outcome `failed` or `uncertain`, or an intent without an outcome, is
   not final either (section 8.4); it is reconciled or the owner records the final outcome.
 - An erasure with voice rooms in scope is not Completed until its voice-room coverage step
-  (8.4) has outcome `done`.
+  (8.4) has outcome `done`; a `complete` coverage needs the deputy step (`room_deputies`)
+  first.
 - The request record (section 8.1) is written only at Completed and lists final outcomes
   only. It is written to the journal first; the request becomes Completed in the request
   journal from that entry (8.2, request entries), so a crash cannot skip it. Receipt,
@@ -423,8 +424,9 @@ user id (8.6), the database and store name, the step type (local or external), a
 code and the time (UTC). A local `intent` also holds its **replay selector** (8.6): exactly
 which rows the step covers, so replay after a restore can act on those rows and no others.
 The selector is `subject` (every row of the subject in that store) or a row selector: the post
-id for a named starboard post, a voice room selector (`room_scope`, `room_closed`,
-`room_handover` or `room_coverage`, 8.6), or the row id and a keyed row digest for an
+id for a named starboard post, a voice room selector (`room_scope`, `room_deputies`,
+`room_closed`, `room_handover` or `room_coverage`, 8.6), or the row id and a keyed row
+digest for an
 audit-queue entry (ids, keyed tokens and digests, never a Discord user id or content; for the
 GDPR reviewer). Entry kinds:
 
@@ -534,7 +536,8 @@ applies only the rows the intent's selector names (8.6). Same-transaction atomic
 only for changes inside one local database, never for anything outside it.
 
 **An empty live set is still journaled.** A step with a `subject` selector, and the voice-room
-scope checkpoint and coverage step (8.4), is run for every store in the confirmed erasure
+scope checkpoint, deputy step and coverage step (8.4), is run for every store in the
+confirmed erasure
 scope even when the live database holds no row for the member: its intent is written, the
 transaction writes the step entry, and the outcome is `already_absent`. A step is never
 skipped because a lookup found nothing: a backup from before the request can still hold rows
@@ -631,6 +634,18 @@ external step has a fixed order, named per store in inventory section 3.1:
   records, apart from every database, that this member's room ownership was in an erasure
   scope from that sequence number on, so that a restored database can be checked against it.
   It is settled like any local intent (8.3).
+- **Deputy step (the member's own deputy rows).** After the checkpoint, and before the
+  coverage step below, the bot writes one local intent with a `room_deputies` selector
+  (8.6) on the same database: the subject token, the home server id and the `room_scope`
+  sequence number; no channel id and no user id. Like every intent it is written only after
+  the checks of 2.1 rule 5 pass, so it is new processing and needs the confirmation; it is
+  then the durable proof that this one deletion was authorised. Its transaction deletes
+  every `voice_room_deputies` row whose member token matches the subject, in rooms owned by
+  anyone, and no other row: other members' deputy rows and every owner row stay. Its
+  outcome is `done`, or `already_absent` when the member is no one's deputy, and it is
+  written even then (8.2, empty live set). Deputy rows of a room the member owns are also
+  removed by that room's `room_closed` step (trigger, below); the two never conflict,
+  because each deletes only rows it names.
 - **External first** (voice rooms the member still owns). The external intent is written and
   flushed, and the bot closes the room channel under the voice-room rules. The bot never
   picks a new owner in a data request; the room may instead pass to another member under
@@ -654,19 +669,34 @@ external step has a fixed order, named per store in inventory section 3.1:
 - **Voice-room coverage step (the end boundary).** The `room_scope` checkpoint marks where
   voice-room handling starts, not where it ends: the live set can still change after it (a
   channel deleted in Discord, a close by this erasure, or a restore), even though the
-  quarantine below refuses transfers, claims and new rooms for the member. So
+  quarantine below refuses transfers, claims, new rooms and deputy grants for the member. So
   voice-room handling of an erasure ends with one more local intent with a `room_coverage`
   selector (8.6): the subject token, the home server id, the `room_scope` sequence number,
-  an end code (`complete`, or `stopped` when a withdrawal or refusal ends voice-room
-  handling early) and, for `stopped` only, the channel ids of the rooms the member still
-  owns and keeps. It is written only after every per-room intent of this erasure on that
-  database has a final outcome and its step entry, and after a scan finds no other row
-  naming the member; a row that scan finds is raised to the owner as below, never closed
-  automatically.
+  the deputy reference (the sequence number of this erasure's `room_deputies` intent, or
+  `deputies_kept` for a `stopped` end with no deputy intent), an end code (`complete`, or
+  `stopped` when a withdrawal or refusal ends voice-room handling early) and, for `stopped`
+  only, the channel ids of the rooms the member still owns and keeps. It is written only
+  after every per-room intent of this erasure on that database has a final outcome and its
+  step entry, after the `room_deputies` intent (when there is one) has a final outcome and
+  its step entry in that database, and after a scan finds no other row naming the member; a
+  row that scan finds is raised to the owner as below, never closed automatically. A
+  `complete` coverage always names a `room_deputies` intent: owner coverage alone never
+  ends the scope.
   - Its transaction takes the database's write lock before it reads (SQLite
-    `BEGIN IMMEDIATE`), so no transfer, claim, close or new room can commit while it runs.
-    Inside it the bot computes the owner token of every `voice_rooms` row of the home
-    server. If a row names the member and is neither settled by a per-room entry after the
+    `BEGIN IMMEDIATE`), so no transfer, claim, close, new room or deputy grant can commit
+    while it runs. Inside it the bot first checks that the database holds the step entry of
+    the referenced `room_deputies` intent; if not, it writes nothing, rolls back and the
+    outcome is `failed` (`deputies_pending`). It then computes the member token of every
+    `voice_room_deputies` row of the home server: unless the end is `deputies_kept`, a row
+    naming the member makes it write nothing and roll back with `failed`
+    (`deputy_rows_found`). Such a row cannot appear under the fence below except through a
+    change outside the bot's rules or a replay that did not run; the coverage intent is
+    then written `abandoned` (8.2), and the bot writes a new `room_deputies` intent after
+    the 2.1 rule 5 checks (with a lost confirmation it waits, and the scope stays open),
+    then a new `room_coverage` intent that references it. Finally it computes the owner
+    token of every `voice_rooms` row of
+    the home server. If a row names the member and is neither settled by a per-room entry
+    after the
     checkpoint (`room_closed`, `room_handover`, or a `room_resolved` of `owner_set` or
     `closed`; `still_owned` does not settle a row here) nor listed as kept, the
     transaction writes nothing and rolls back, the
@@ -676,13 +706,18 @@ external step has a fixed order, named per store in inventory section 3.1:
     `still_owned`, after which the normal per-room steps above close it; until then a
     restart stops the bot, 8.5), and the same intent is then run again. Otherwise the
     transaction changes no row and writes only the step entry; the outcome is `done`.
-  - The step entry is therefore proof that, when it committed, the database held no
-    unsettled row naming the member. A row naming the member in a later state of that
-    database was created after voice-room handling ended (for example a new room) and is
-    not part of this erasure.
-  - A `stopped` coverage records the rooms kept after a withdrawal or refusal; the rest of
+  - The step entry is therefore proof that, when it committed, the database held the
+    deputy step's entry, no deputy row naming the member (unless kept) and no unsettled
+    owner row naming the member. A row naming the member in a later state of that
+    database was created after voice-room handling ended (for example a new room or a new
+    deputy grant) and is not part of this erasure.
+  - A `stopped` coverage records the rooms kept after a withdrawal or refusal. Its deputy
+    reference is `deputies_kept` only when no `room_deputies` intent was written before the
+    withdrawal or refusal; the member's deputy rows are then kept as theirs. A
+    `room_deputies` intent already written is rolled forward like any journaled step (8.2)
+    and coverage references it. The rest of
     the request follows section 6.1. An erasure with voice rooms in scope is not Completed
-    (6.1) until its coverage step has outcome `done`.
+    (6.1) until its coverage step has outcome `done` with end code `complete`.
 - **Open voice-room scope (quarantine).** A member's voice-room scope is *open* on a
   database from the moment its `room_scope` intent is flushed until that database holds the
   erasure's `room_coverage` step entry. This holds whatever state the request is in:
@@ -697,11 +732,14 @@ external step has a fixed order, named per store in inventory section 3.1:
     (`VOICE-ROOMS-RUNTIME.md`, Cleanup and Reconcile). The row and its deputy rows stay
     unchanged; other deputies (B in the example below) are kept. Only the data-request steps
     of this section and the owner's `room_resolved` act on it.
-  - The member cannot create or claim a room in that home server.
-  - Every voice-room write that changes ownership checks the open scopes inside its own
-    write transaction. The subject is added when the `room_scope` intent is flushed, before
-    the checkpoint's transaction takes the write lock, so a transfer either committed
-    before the checkpoint (the row names the new owner) or is refused.
+  - The member cannot create or claim a room in that home server, and no one can add the
+    member as a deputy there (`/vc` deputy add or any other path to `voice_room_deputies`).
+  - Every voice-room write that changes ownership or adds a deputy row checks the open
+    scopes inside its own write transaction. The subject is added when the `room_scope`
+    intent is flushed, before the checkpoint's transaction takes the write lock, so a
+    transfer or deputy grant either committed before the checkpoint (the row exists and is
+    covered by the per-room or `room_deputies` step) or is refused. Removing a deputy row
+    is not fenced: it only removes data.
   - **Rows found at start-up.** At every start, after replay and before any handler, the
     bot lists the quarantined owner rows (channel ids, in memory only). Such a row may be
     stale from a restore while the live room belongs to someone else, and the bot cannot
@@ -721,7 +759,18 @@ external step has a fixed order, named per store in inventory section 3.1:
     uncertain transfer is settled by the row the database holds: a row that still names the
     member stays quarantined and is handled as above.
   - When the coverage step entry commits, the scope closes and the quarantine of that
-    subject ends for that database.
+    subject ends for that database. Because a `complete` coverage needs the
+    `room_deputies` step entry in that database (above), the quarantine of the member's
+    deputy rows never ends before they are deleted, and a `stopped` coverage ends it only
+    with the rows kept as the member's after a withdrawal or refusal. Example: A is deputy
+    of B's room and owns no room; A's erasure is confirmed and `room_scope` is flushed; the
+    bot crashes before the `room_deputies` intent, and the database is restored or the
+    confirmation is lost. No coverage intent can exist yet, so the scope is rebuilt as open
+    at start and A's deputy row is quarantined: A cannot use it, nobody can grant A a new
+    one, and B's room and B's other deputies are untouched. The deletion waits for the
+    confirmation (fresh if lost); it is never authorised by the quarantine. Had the
+    `room_deputies` intent been flushed before the crash, replay rolls it forward first
+    (8.5), deleting only A's deputy rows, and coverage follows.
 
 **Voice rooms after a restore.** The journal never holds a user id, so replay cannot rebuild
 a new owner's ownership. Replay therefore never deletes or rewrites the row of a handed-over
@@ -847,9 +896,12 @@ order:
 - a local intent with outcome `failed`: nothing to apply at start-up; it is new processing
   (8.2) and waits for its checks;
 - a local intent with outcome `abandoned`: nothing to apply;
-- a voice-room intent (`room_scope`, `room_closed`, `room_handover`, `room_coverage`) or a
+- a voice-room intent (`room_scope`, `room_deputies`, `room_closed`, `room_handover`,
+  `room_coverage`) or a
   `room_resolved` entry: as in 8.4 and 8.6; a row the journal cannot reconcile stops the
-  bot (below), and nothing is deleted or rewritten for it. The `room_scope` check runs for
+  bot (below), and nothing is deleted or rewritten for it. Entries are applied in sequence
+  order, so a `room_deputies` intent is rolled forward before the `room_coverage` intent
+  that references it. The `room_scope` check runs for
   every checkpoint in the whole retained journal whose `room_coverage` intent exists and
   whose coverage step entry the database lacks, not only for entries above M;
 - for the database holding `voice_rooms`, after the entries above: the open voice-room
@@ -886,9 +938,15 @@ restored; only their local halves are replayed, from their own intents.
 - the token key (8.6) is missing or unreadable while the journal has entries;
 - a replay or roll-forward of a local intent (above) cannot be applied;
 - a local intent has no selector, a selector of the wrong kind for its store (8.6), or a
-  `subject` selector for a store that needs a row selector;
+  `subject` selector for a store that needs a row selector (the member's deputy rows need
+  `room_deputies`);
+- a `room_coverage` intent whose deputy reference (8.6) names no `room_deputies` intent of
+  the same checkpoint, while its end code is `complete`;
 - a restored voice-room owner row cannot be reconciled from the journal (8.4) and no
   `room_resolved` entry for that room is applied (`dsr_room_owner_unresolved`);
+- a `room_coverage` intent being replayed finds the referenced `room_deputies` step entry
+  missing, or a deputy row naming the subject when the end is not `deputies_kept`
+  (`dsr_room_deputy_unresolved`); nothing is deleted for it by guesswork;
 - the open voice-room scopes (8.4) cannot be built, or the voice-room feature is on and
   cannot apply their quarantine (`dsr_room_scope_unenforced`);
 - the route key (8.8) is missing or unreadable while any sealed route record exists;
@@ -946,7 +1004,7 @@ that already happened.
   the intent is written (before the change) and kept in the journal, so it survives any
   restore of a database. The selector for each store is fixed in inventory 3.4:
   - `subject`: only for a store whose confirmed scope is every row of the subject in it (for
-    example activity, levels, deputy rows, profile). Replay computes the keyed token of each
+    example activity, levels, profile). Replay computes the keyed token of each
     distinct id in the store's subject column, within the entry's home server, and acts on
     the rows whose token matches. It needs only the key and the restored rows, never a
     mapping that an erasure has removed. It reaches only rows from before the step: replay
@@ -972,12 +1030,20 @@ that already happened.
     naming the subject that no later voice-room entry for its channel settles (8.4). Until
     the database holds the matching `room_coverage` step entry, the scope is open there and
     the rows naming the subject are quarantined (8.4). The
-    member's deputy rows are covered by the `subject` step.
+    member's deputy rows are covered by the `room_deputies` step.
+  - `room_deputies`: the subject token, the home server id and the `room_scope` sequence
+    number (8.4); no channel id and no user id. Replay deletes every `voice_room_deputies`
+    row of that home server whose member token matches the subject, as a `subject` step
+    does, and no owner row and no other member's deputy row. It is the only selector
+    allowed for the member's deputy rows, so a `room_coverage` intent can name it.
   - `room_coverage`: the subject token, the home server id, the `room_scope` sequence
-    number, the end code and, for `stopped`, the kept channel ids (8.4); no user id. On a
-    database without its step entry, replay first runs the `room_scope` check above and
-    writes the coverage step entry only when that check passes; otherwise the bot stops
-    (`dsr_room_owner_unresolved`). Replay never deletes or rewrites a row for it.
+    number, the deputy reference, the end code and, for `stopped`, the kept channel ids
+    (8.4); no user id. On a database without its step entry, replay first runs the
+    `room_scope` check above and the deputy check of 8.4 (the referenced `room_deputies`
+    step entry present, already applied earlier in sequence order, and no deputy row naming
+    the subject unless `deputies_kept`), and writes the coverage step entry only when both
+    pass; otherwise the bot stops (`dsr_room_owner_unresolved` or
+    `dsr_room_deputy_unresolved`). Replay never deletes or rewrites a row for it.
   - `queue_entry`: one audit-queue entry's row id (`log_outbox.id`) and a keyed row digest:
     a keyed one-way digest, under the token key, of the entry's id, server, channel, creation
     time and payload. Replay deletes the row with that id only if its digest matches. A row
@@ -1001,7 +1067,8 @@ that already happened.
   checks. The value must not be shorter than the longest backup retention in use. A later
   erasure request never deletes journal entries.
   For the GDPR reviewer: the period, the selectors (post id, room channel id with owner
-  tokens, the `room_scope` and `room_coverage` entries with any kept channel ids, queue row
+  tokens, the `room_scope`, `room_deputies` and `room_coverage` entries with any kept
+  channel ids, queue row
   id and keyed row digest), and whether a keyed token is enough. A `room_scope` entry is
   pruned with its request's other entries;
   until then every restored database older than it is checked against it, and a backup
@@ -1315,6 +1382,7 @@ Appended to every notice:
 | High-water mark per database, installation binding, owner first-enable step (8.3, 8.5) | C |
 | Discord steps with intent, lookup-before-retry and `uncertain` outcome (8.4) | F |
 | Voice-room quarantine of an open scope: no use, cleanup or transfer of those rows (8.4) | F |
+| Deputy step `room_deputies`, deputy-grant fence, deputy check in coverage (8.4) | F |
 | Request entries in the journal and the sealed route record (8.2, 8.8) | C |
 | Intake fault row, `receipt_unsettled`, route-record limit (8.8, 8.9) | C, G |
 | Intake and verified response contacts, `contact_unverified` hold (8.8) | C, G |
@@ -1457,6 +1525,12 @@ range. The list below names each of them and every other judgement in this contr
     the request's state (including a lost confirmation or a withdrawal before coverage);
     rows found at start-up are closed automatically only if the channel is gone, otherwise
     the owner resolves them; another member's room can stay frozen until then.
+52. Deputy coverage (8.4, 8.6, inventory 3.1, 3.4): the member's deputy rows are deleted by
+    one journaled `room_deputies` step (subject token, checkpoint sequence; written even
+    when empty), no one can add the member as a deputy while the scope is open, and a
+    `complete` coverage needs that step's entry and no deputy row naming the member, so the
+    deputy quarantine never ends before the deletion; a withdrawal before the deputy step
+    keeps the rows (`deputies_kept`); it is kept for the deletion record retention.
 
 ## 12. Open decisions for Ava
 
@@ -1515,6 +1589,9 @@ range. The list below names each of them and every other judgement in this contr
   create a room from the checkpoint until coverage, and a restart during an open erasure
   raises each room the member still owns to the owner (`still_owned`, `owner_set` or
   `closed`) unless its channel is gone.
+- Confirm the deputy step (8.4): the member's deputy rows are deleted by one journaled
+  `room_deputies` step, deputy grants to the member are refused while the scope is open,
+  and coverage cannot complete before that step; a withdrawal before it keeps the rows.
 
 ## 13. Out of scope
 

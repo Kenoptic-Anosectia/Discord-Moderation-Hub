@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 17 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 18 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -88,8 +88,9 @@ Notes:
   Discord (section 5).
 - Voice rooms, order **external first** (policy 8.4). First a content-free voice-room scope
   checkpoint (`room_scope`, 3.4) is journaled, even when the member owns no room and has no
-  deputy row. The member's own deputy rows are a plain local step, also journaled when
-  empty. Each room the member still owns is handled on its own: the bot first
+  deputy row. The member's own deputy rows are one local step (`room_deputies`, 3.4), also
+  journaled when empty, and while the erasure is open no one can add the member as a
+  deputy. Each room the member still owns is handled on its own: the bot first
   closes that Discord channel under the voice-room rules (an external step with its own
   intent). A data request never picks a new owner; the room may instead pass to another
   member under the existing voice-room rules, but only before the checkpoint. The lookup
@@ -111,8 +112,10 @@ Notes:
   `room_resolved` (policy 8.4, 8.5). The checkpoint triggers this even when the member had
   already passed every room on before the erasure, so that no per-room intent exists.
 - Voice-room handling ends with a coverage step (`room_coverage`, 3.4), committed under the
-  database write lock only when no unsettled row names the member; a row that scan finds is
-  raised to the owner, never closed automatically. Every restored database
+  database write lock only when the deputy step's entry is in the database, no deputy row
+  names the member (unless a withdrawal kept them) and no unsettled owner row names the
+  member; a row that scan finds is raised to the owner, never closed automatically. Owner
+  coverage alone never ends the erasure. Every restored database
   without its step entry is checked, including a backup taken after the checkpoint while
   a close was still racing the scan; only a database from after coverage is
   exempt. An erasure with voice rooms in scope is Completed only once coverage is done. The
@@ -127,6 +130,12 @@ Notes:
   `stopped` coverage. A quarantined row present at start-up may be stale from a restore:
   it is closed automatically only if its channel is gone; otherwise the owner records
   `owner_set`, `still_owned` or `closed`. Nothing closes another member's room by guesswork.
+  The member's deputy rows stay quarantined until coverage, and coverage cannot complete
+  before the deputy step: a crash or restore before that step, or a lost confirmation,
+  leaves them quarantined (not usable, not grantable again) until the deletion runs with
+  the confirmation; a deputy step already journaled is rolled forward first on restart. A
+  withdrawal before the deputy step keeps the rows as the member's (`deputies_kept`).
+  Other members' deputy rows are never touched.
 - Starboard posts, order **local first** (policy 8.4): removing a named post first marks its
   row removed (a local step, policy 8.2), so it is never posted again, then deletes the
   board message (an external step, which can end `uncertain` and is reconciled). The row of
@@ -200,16 +209,17 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
 | --- | --- | --- |
 | Activity, levels, role memory, safeword | `subject` | the subject's rows |
 | Voice room scope (`voice_rooms`) | `room_scope`: subject token | nothing; stop if unsettled row |
-| Voice room deputies (`voice_room_deputies`) | `subject` | the member's own deputy rows |
+| Voice room deputies (`voice_room_deputies`) | `room_deputies`: token | member's own deputy rows |
 | Voice room owner, closed | `room_closed`: channel id | that row and its deputies, if member's |
 | Voice room owner, handed over | `room_handover`: channel id | nothing; stop if former owner |
-| Voice room coverage (`voice_rooms`) | `room_coverage`: token | nothing; stop if unsettled row |
+| Voice room coverage | `room_coverage`: token, deputy ref | nothing; stop if unsettled |
 | Audit queue (`log_outbox`) | `queue_entry`: row id, keyed digest | that entry, if digest matches |
 | Starboard posts (`starboard_rows`) | `post`: post id | that post, if the member's |
 | Starboard opt-out, verification, profile | `subject` | the subject's rows |
 
 - `subject` is used only where the confirmed scope is every row of the subject in the store.
-  It is never used for the voice room owner, the audit queue or starboard posts; an intent
+  It is never used for the voice room owner, the member's deputy rows (`room_deputies`
+  only, so coverage can reference it), the audit queue or starboard posts; an intent
   that does so stops the bot at start-up (policy 8.5).
 - A selector that matches nothing is `already_absent`. Replay never widens a selector.
 - One intent per audit-queue entry and per owned room, so an uncertain room or an entry the
@@ -220,7 +230,8 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   `voice_rooms` row, never to delete by it, and stops the bot when a row naming the member
   is not settled by a later entry for its channel (policy 8.4, 8.6). Until that coverage
   step entry is in the database, rows naming the member are quarantined (3.1).
-- Every `subject` step, the `room_scope` checkpoint and the `room_coverage` step are
+- Every `subject` step, the `room_scope` checkpoint, the `room_deputies` step and the
+  `room_coverage` step are
   journaled even when the live set
   is empty (`already_absent`), so a backup from before the request is still covered.
 - For the GDPR reviewer: keeping these ids and the keyed digest for the deletion record
@@ -256,7 +267,8 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   (a handed-over room is never deleted by replay; an older backup that still shows the
   member as a room owner, from before voice-room coverage ended, stops the bot through
   the `room_scope` and `room_coverage` entries; while that erasure is still open, its rows
-  are quarantined instead, 3.1), an
+  are quarantined instead, 3.1; the member's deputy rows by the `room_deputies` step, which
+  coverage waits for), an
   audit-queue entry by row id and keyed digest, never by scanning for the member.
   Discord calls are not repeated because of a restore; only their local half is. If the
   journal is missing for a bound database (even with mark zero), broken, behind the
