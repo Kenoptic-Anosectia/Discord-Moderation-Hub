@@ -70,7 +70,8 @@ first creation, a current store or a refusal.
 | `unknown_layout` | Marker or table shape differs (columns, types or key). |
 | `corrupt_stored_version` | Version is not a whole number in range, or is duplicated. |
 | `stored_version_newer` | Stored version is above the latest the code knows. |
-| `ambiguous_wal` | Leftover log or journal that cannot be read without recovery (which writes). |
+| `ambiguous_wal` | A rollback journal beside a WAL-mode header, a layout the probe does not know. |
+| `wal_present` | A `-wal` or `-shm` file exists beside the store, of any size or kind. The store is not opened. |
 | `busy` | A competing writer's lock blocked the read. |
 | `changed_during_probe` | An unlocked read saw the file or a sidecar change. |
 
@@ -86,15 +87,28 @@ How it stays read-only:
 - The probe never runs DDL, never takes a write lock and never creates `schema_versions`. Reads
   run in one read transaction; a competing `BEGIN IMMEDIATE` writer does not block it and its
   uncommitted work is not seen.
-- A WAL file with no log data and no `-shm` is read as an immutable view (SQLite's own read-only
-  handle would create `-wal` and `-shm`). The file and sidecar sizes and times are compared after
-  the read, and any change refuses with `changed_during_probe`.
-- A non-empty `-wal` with no `-shm`, a journal beside a WAL header, or a log beside a rollback or
-  empty file refuses with `ambiguous_wal`. Otherwise SQLite's own reader decides, and an error from
-  it refuses.
+- If a `-wal` or `-shm` exists, the probe returns `wal_present` for every row **before** it reads
+  anything: it does not open the database, not even to look at the header. A current store gets the
+  same refusal as one that needs a migration, and so does a missing main file with a stray sidecar.
+- A WAL-mode file with no sidecars is read as an immutable view (SQLite's own read-only handle
+  would create `-wal` and `-shm`). Sizes and times are compared after the read, and any change
+  refuses with `changed_during_probe`; a sidecar that appears mid-read is caught the same way.
+- A journal beside a WAL header refuses with `ambiguous_wal`. Otherwise SQLite's own reader
+  decides, and an error from it refuses.
 
-Slice P is **incomplete; synthetic only**. Quiescent current jobs/voice fixtures in rollback and WAL
-mode preserve file bytes, modification times and directory entries. The scoped orphan check refuses
+Why sidecars are refused rather than read: any SQLite read of a live WAL database writes the
+shared-memory file (`-shm`), even through a read-only handle (earlier synthetic trials also tried `readonly_shm`, with the same result), and a copied
+leftover pair changes its modification time. The no-write promise and reading a live WAL
+therefore cannot both hold. **Contract change (Directorate ruling, 2026-12-18):** an earlier
+test expected `Current` while another connection held a WAL writer; that test was replaced
+by one expecting `wal_present` with zero changed bytes, times or directory entries in all
+three files. A rollback-journal store with a competing writer is still read and reports
+`Current`. There is no separate WAL reader. Before a later executor can run, nothing may hold
+the store open and the sidecars must be gone, which a clean close of the last connection does.
+
+Slice P is **synthetic only**. Quiescent current jobs/voice fixtures in rollback and WAL
+mode preserve file bytes, modification times and directory entries, and so do live and leftover
+WAL/SHM pairs, which are refused without being opened. The scoped orphan check refuses
 `jobs`, `voice_rooms` or `voice_room_deputies` tables with no matching feature marker, even if a
 companion has a version. It does not validate every feature's tables or run an integrity check.
 
@@ -105,10 +119,18 @@ match. It is not a full-file digest, proof of file-object identity, or a substit
 versions and layout under writer exclusion. An absent file, file-level refusal or any sidecar
 produces no token.
 
-The paired WAL/SHM path is **not** safe: synthetic snapshots detect `-shm` byte changes with a live
-connection and timestamp changes with a copied leftover pair. These cases are still failing tests;
-open flags on the main file do not prevent the SQLite WAL reader from changing the shared index.
-No startup integration, executor, real-file run or operational safety claim is made.
+What P proves, on synthetic files only: no case in the tests changes main-file or sidecar bytes,
+modification times or the directory listing (one exception of method: while a transaction holds
+its lock, Windows will not let a test read `-shm` bytes, so that step compares sizes and times,
+and the same pair is byte-compared after the commit). The probe's connections report themselves
+read-only, and a missing file is never created.
+
+What P does not prove: it is not an exclusive lock, so a process could start a writer right after
+the probe; the token only detects a change if it is compared again. It does not run an integrity
+check, does not validate every feature's tables, and is not tested against a real database or on
+another operating system. `storage/approvals.rs` has a test list of refusal codes that does not yet
+include `wal_present`; adding it is outside this slice. No startup integration, executor,
+real-file run or operational safety claim is made.
 
 ## Approval grammar (implemented, unwired)
 

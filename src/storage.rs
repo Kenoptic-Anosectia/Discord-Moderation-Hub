@@ -829,14 +829,14 @@ pub enum ProbeRefusal {
     CorruptVersion,
     /// The stored version is newer than this code knows.
     NewerVersion,
-    /// A write-ahead log or rollback journal is left in a state the probe cannot read safely.
+    /// A rollback journal beside a WAL-mode header: a layout the probe does not know.
     AmbiguousWal,
     /// A `-wal` or `-shm` file exists beside the store. Reading a WAL database writes its
     /// shared-memory index, so the probe does not open the database at all.
     WalPresent,
     /// A competing writer holds a lock that blocks a read.
     Busy,
-    /// The file or its sidecars changed while the probe read an immutable view.
+    /// The file or a sidecar changed while the probe read an immutable view.
     ChangedDuringProbe,
 }
 
@@ -1305,7 +1305,8 @@ fn read_journal_mode(path: &Path, len: u64) -> Probed<Journal> {
 
 /// Connection that can neither create the file nor write it. With `immutable`, SQLite takes
 /// no locks and never touches a sidecar: a read-only handle on a WAL file would otherwise
-/// create `-wal` and `-shm`. Only use that when no log or index exists to be ignored.
+/// create or write `-wal` and `-shm`. Only use that when no log or index exists to be ignored;
+/// `read_store` checks that first.
 fn open_read_only(path: &Path, immutable: bool) -> Probed<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     if !immutable {
@@ -1357,43 +1358,56 @@ fn read_store(
     path: &Path,
     entries: &[&MigrationInventoryEntry],
 ) -> Probed<Option<IdentifiedVerdicts>> {
+    // Before anything else, and even when the main file is missing: SQLite writes the
+    // shared-memory file when it reads a WAL database, so the store is never opened.
+    if sidecar_present(path)? {
+        return Err(ProbeRefusal::WalPresent);
+    }
     let Some(before) = snapshot(path)? else {
         return Ok(None);
     };
+    // A sidecar that appeared after the check above is refused for the same reason.
+    if before.len(ProbeIdentity::WAL).is_some() || before.len(ProbeIdentity::SHM).is_some() {
+        return Err(ProbeRefusal::WalPresent);
+    }
     let mode = read_journal_mode(path, before.len(ProbeIdentity::MAIN).unwrap_or(0))?;
-    let wal = before.len(ProbeIdentity::WAL);
-    let shm = before.len(ProbeIdentity::SHM);
     let journal = before.len(ProbeIdentity::JOURNAL);
-    let log_has_data = wal.is_some_and(|n| n > 0);
-    let ambiguous = match mode {
-        // A leftover log with no shared-memory index cannot be read without recovery,
-        // and recovery writes. A journal beside a WAL header is not a state we know.
-        Journal::Wal => (log_has_data && shm.is_none()) || journal.is_some_and(|n| n > 0),
-        // A log or index beside a rollback header, or beside no header at all.
-        Journal::Rollback | Journal::Empty => log_has_data || shm.is_some(),
-    };
-    if ambiguous {
+    // A journal beside a WAL header is not a state we know.
+    if mode == Journal::Wal && journal.is_some_and(|n| n > 0) {
         return Err(ProbeRefusal::AmbiguousWal);
     }
-    // A WAL file with no log data and no index is quiescent: reading it as immutable
-    // creates nothing. Anything else goes through SQLite's own WAL reader, which creates
-    // nothing new because the sidecars already exist.
-    let immutable = mode == Journal::Wal && shm.is_none() && !log_has_data;
+    // With no log and no index, a WAL file can be read as an immutable view: SQLite takes
+    // no locks and creates nothing. Its own WAL reader would create `-wal` and `-shm`.
+    let immutable = mode == Journal::Wal;
     let conn = open_read_only(path, immutable)?;
     let verdicts = read_verdicts(&conn, family, entries)?;
     drop(conn);
-    let quiescent = wal.is_none() && shm.is_none() && journal.is_none();
+    let quiescent = journal.is_none();
     if (quiescent || immutable) && snapshot(path)?.as_ref() != Some(&before) {
         return Err(ProbeRefusal::ChangedDuringProbe);
     }
     Ok(Some((quiescent.then_some(before), verdicts)))
 }
 
+/// Whether a `-wal` or `-shm` entry of any kind or size exists beside `path`. This looks at
+/// the directory entry only; it opens neither the store nor the sidecar.
+fn sidecar_present(path: &Path) -> Probed<bool> {
+    for suffix in ["-wal", "-shm"] {
+        match std::fs::symlink_metadata(sidecar(path, suffix)) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(ProbeRefusal::Unreadable),
+        }
+    }
+    Ok(false)
+}
+
 /// Classify the store at `path` as absent, current, pending or refused, per inventory row.
 ///
 /// Read-only: the file is opened without the create flag and without write access, a
 /// missing file stays missing, and the probe takes no write lock and runs no DDL. A
-/// competing writer's uncommitted work is not seen. It reports only family, feature,
+/// store with a `-wal` or `-shm` beside it is not opened at all and is refused as
+/// `wal_present`, even when it is current. It reports only family, feature,
 /// versions and the destructive bit, never the path or a stored value. A refusal for the
 /// whole file is repeated on each row; it never invents a version. Intended for disposable
 /// copies; no startup caller exists yet.
