@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 14 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 15 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -421,9 +421,10 @@ user id (8.6), the database and store name, the step type (local or external), a
 code and the time (UTC). A local `intent` also holds its **replay selector** (8.6): exactly
 which rows the step covers, so replay after a restore can act on those rows and no others.
 The selector is `subject` (every row of the subject in that store) or a row selector: the post
-id for a named starboard post, a voice room selector (`room_closed` or `room_handover`, 8.6),
-or the row id and a keyed row digest for an audit-queue entry (ids, keyed tokens and digests,
-never a Discord user id or content; for the GDPR reviewer). Entry kinds:
+id for a named starboard post, a voice room selector (`room_scope`, `room_closed` or
+`room_handover`, 8.6), or the row id and a keyed row digest for an audit-queue entry (ids,
+keyed tokens and digests, never a Discord user id or content; for the GDPR reviewer). Entry
+kinds:
 
 - `genesis`: the first entry of a journal, with the installation id and how the journal
   began (`new_install` or `owner_first_enable`, 8.5).
@@ -461,10 +462,10 @@ never a Discord user id or content; for the GDPR reviewer). Entry kinds:
 - `anchor`: left by pruning (8.6).
 - `room_resolved`: the owner's offline resolution of a voice room that replay could not
   reconcile (8.4). It holds the channel id, the former owner token, the outcome code
-  (`owner_set` or `closed`) and, for `owner_set`, the keyed token of the owner entered,
-  never a user id. Its target is the database holding `voice_rooms`; it is applied there in
-  one transaction that also writes its in-database step entry, and is settled there only
-  once that step entry exists (8.3).
+  (`owner_set`, `still_owned` or `closed`) and, for `owner_set`, the keyed token of the
+  owner entered, never a user id. Its target is the database holding `voice_rooms`; it is
+  applied there in one transaction that also writes its in-database step entry, and is
+  settled there only once that step entry exists (8.3).
 
 The `request_*` and `response_*` entries are request entries. Their target is the
 request-journal database (named by card C); they are settled as in 8.3.
@@ -529,6 +530,13 @@ selector (8.6). Each owned voice room is its own local step with that room's sel
 written only after that room's external outcome is known (8.4). Rolling forward
 applies only the rows the intent's selector names (8.6). Same-transaction atomicity is claimed
 only for changes inside one local database, never for anything outside it.
+
+**An empty live set is still journaled.** A step with a `subject` selector, and the voice-room
+scope checkpoint (8.4), is run for every store in the confirmed erasure scope even when the
+live database holds no row for the member: its intent is written, the transaction writes the
+step entry, and the outcome is `already_absent`. A step is never skipped because a lookup
+found nothing: a backup from before the request can still hold rows the live database no
+longer has, and only a journaled intent lets replay find them.
 
 **Request entries** follow the same pattern, with the journal as the authority. Each one is
 written to the journal first (both copies and the tail witness, 8.6). Then one transaction on
@@ -610,6 +618,16 @@ external step has a fixed order, named per store in inventory section 3.1:
 - **Local first** (starboard posts). The local half runs first as a local step (8.2): the row
   is marked removed, so the post is never posted again even if the Discord call fails. Then
   the external intent is written and flushed, and the board message is deleted.
+- **Voice-room scope checkpoint.** Before any other voice-room step of a confirmed erasure
+  with voice rooms in scope, the bot writes one local intent with a `room_scope` selector
+  (8.6) on the database holding `voice_rooms`: the subject token and home server id,
+  nothing else. Like every intent it is written only after the checks of 2.1 rule 5 pass.
+  It deletes and changes no row; its transaction only writes the step entry. Its outcome is
+  `done`, or `already_absent` when the member owns no room at that moment, and it is
+  written even then (8.2, empty live set). It authorises no deletion: it
+  records, apart from every database, that this member's room ownership was in an erasure
+  scope from that sequence number on, so that a restored database can be checked against it.
+  It is settled like any local intent (8.3).
 - **External first** (voice rooms the member still owns). The external intent is written and
   flushed, and the bot closes the room channel under the voice-room rules. The bot never
   picks a new owner in a data request; the room may instead pass to another member under
@@ -637,9 +655,18 @@ room and never removes a deputy row for it. Two cases stop the bot before it con
 
 - a `room_handover` intent whose restored row still names the former owner (a backup from
   before the handover: room R owned by A with deputy B, while live R was handed to C);
-- a restored owner row that names the subject of a journaled voice-room step this database
-  has not seen, for a room that no intent of that request names (the room passed to someone
-  else, or closed, before the step, so nothing about it was journaled).
+- a restored owner row that names the subject of a `room_scope` checkpoint whose step entry
+  this database does not hold (a backup from before the checkpoint), when no later
+  voice-room entry of the journal for that channel settles the row: a `room_closed` or
+  `room_handover` intent, or a `room_resolved` entry. This covers a room that passed to
+  someone else, or closed, before the erasure was processed, so that no per-room intent
+  names it, including when the member then owned no room and had no deputy row at all.
+
+The second check does not depend on any per-room intent or deputy row: the `room_scope`
+entry alone triggers it, and it is in the journal whatever the backup holds. A database that
+holds the checkpoint's step entry is from after it; a row naming the member there is either
+a room handled by its own per-room steps or a room created after the erasure, and the check
+does not apply to it.
 
 Nothing is deleted by guesswork in either case. While the bot is stopped nothing reads the
 restored row, so the former owner does not regain owner controls. The owner resolves the
@@ -651,9 +678,13 @@ outcome code, and no user id:
   bot updates the owner column; the existing trigger `voice_rooms_owner_not_deputy` removes
   only the new owner's own deputy row, as in a live transfer, and every other deputy row
   (B in the example) is kept. The id goes into the database only, never into the journal.
+- `still_owned`: the member still owns the room in the live server, because the erasure has
+  not yet closed it (its external step is open). Nothing changes; the row is accepted for
+  that channel until a later voice-room entry for it exists, and the close goes on (8.4).
 - `closed`: the channel no longer exists; the row is deleted as for `room_closed`.
 
-A `closed` resolution is replayed like `room_closed`. An `owner_set` resolution cannot be
+For each channel the latest voice-room entry in the journal decides. A `closed` resolution
+is replayed like `room_closed`. An `owner_set` resolution cannot be
 replayed, because the journal does not hold the id. On a database without its step entry,
 replay settles it (writes the step entry) when the row is missing or names anyone other
 than the former owner; if the row still names the former owner, the bot stops again, so
@@ -718,9 +749,9 @@ order:
 - a local intent with outcome `failed`: nothing to apply at start-up; it is new processing
   (8.2) and waits for its checks;
 - a local intent with outcome `abandoned`: nothing to apply;
-- a voice-room intent (`room_closed`, `room_handover`) or a `room_resolved` entry: as in 8.4
-  and 8.6; a row the journal cannot reconcile stops the bot (below), and nothing is deleted
-  or rewritten for it;
+- a voice-room intent (`room_scope`, `room_closed`, `room_handover`) or a `room_resolved`
+  entry: as in 8.4 and 8.6; a row the journal cannot reconcile stops the bot (below), and
+  nothing is deleted or rewritten for it;
 - for the request-journal database, a request entry whose fact is not stored with that
   sequence: write it from the entry (8.2, request entries). A `response_intent` with no
   final outcome goes to the lookup or the owner (8.2); the response is never resent.
@@ -826,9 +857,13 @@ that already happened.
     owner (8.4). Replay never deletes or updates the row. A missing row, or one naming the
     new owner or a third member, gives `already_absent`; a row naming the former owner stops
     the bot until a `room_resolved` entry for that room is applied (8.4, 8.5).
-  - Voice-room owner check: replay also computes the owner token of each restored
-    `voice_rooms` row, only as a check and never to select rows for deletion, and stops the
-    bot for a row of an unnamed room as set out in 8.4.
+  - `room_scope`: the subject token and the home server id, one per erasure with voice
+    rooms in scope (8.4); no channel id. On a database without its step entry, replay
+    changes no row. Before it writes the step entry it computes the owner token of each
+    restored `voice_rooms` row of that home server, only as a check and never to select
+    rows for deletion, reads the whole journal (entries after the checkpoint included), and
+    stops the bot for a row naming the subject that no later voice-room entry for its
+    channel settles (8.4). The member's deputy rows are covered by the `subject` step.
   - `queue_entry`: one audit-queue entry's row id (`log_outbox.id`) and a keyed row digest:
     a keyed one-way digest, under the token key, of the entry's id, server, channel, creation
     time and payload. Replay deletes the row with that id only if its digest matches. A row
@@ -852,7 +887,10 @@ that already happened.
   checks. The value must not be shorter than the longest backup retention in use. A later
   erasure request never deletes journal entries.
   For the GDPR reviewer: the period, the selectors (post id, room channel id with owner
-  tokens, queue row id and keyed row digest), and whether a keyed token is enough.
+  tokens, the `room_scope` subject token, queue row id and keyed row digest), and whether a
+  keyed token is enough. A `room_scope` entry is pruned with its request's other entries;
+  until then every restored database older than it is checked against it, and a backup
+  older than the anchor does not start (8.5).
 
 ### 8.7 Request journal and logs
 
@@ -1279,9 +1317,16 @@ range. The list below names each of them and every other judgement in this contr
     left as a manual item.
 48. Voice rooms after a restore (8.4, 8.6, inventory 3.4): a closed room's row and its
     deputy rows are deleted again; a handed-over room is never deleted or rewritten by
-    replay; a restored row that still names the former owner, or a room of the member that
-    no intent names, stops the bot until the owner's offline `room_resolved` attestation;
+    replay; a restored row that still names the former owner, or a restored row naming the
+    member from before the `room_scope` checkpoint (item 49) that no later entry settles,
+    stops the bot until the owner's offline `room_resolved` attestation (`owner_set`,
+    `still_owned` or `closed`);
     the current owner's id is entered by hand into the database and never journaled.
+49. Voice-room scope checkpoint (8.4, 8.6, inventory 3.4): every erasure with voice rooms in
+    scope journals one `room_scope` entry (subject token, no channel id), even when the
+    member then owns no room, so a backup from before the erasure that still shows the
+    member as an owner stops the bot until the owner resolves the room; it is kept for the
+    deletion record retention.
 
 ## 12. Open decisions for Ava
 
@@ -1329,6 +1374,9 @@ range. The list below names each of them and every other judgement in this contr
   new owner, and a restored row the journal cannot reconcile stops the bot until the owner
   resolves the room offline (`owner_set` or `closed`), rather than the journal keeping the
   new owner's id.
+- Confirm the voice-room scope checkpoint (8.4): one content-free `room_scope` entry per
+  erasure with voice rooms in scope, written even when nothing is found, and the offline
+  `still_owned` resolution for a room the erasure has not yet closed.
 
 ## 13. Out of scope
 
