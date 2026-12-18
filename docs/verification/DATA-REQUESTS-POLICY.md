@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 12 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 13 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -418,8 +418,11 @@ a random entry id, a sequence number (one higher than the entry before), a diges
 previous entry, the entry kind, the installation id (8.5), the request id (none for a
 `/profile` deletion), the home server id, the subject as a keyed one-way token of the Discord
 user id (8.6), the database and store name, the step type (local or external), an outcome
-code and the time (UTC). For a named starboard post only, it also holds the post identifier,
-so the post can be removed again after a restore (an id, not content; for the GDPR
+code and the time (UTC). A local `intent` also holds its **replay selector** (8.6): exactly
+which rows the step covers, so replay after a restore can act on those rows and no others.
+The selector is `subject` (every row of the subject in that store) or a row selector: the post
+id for a named starboard post, the room's channel id for an owned voice room, or the row id
+and a keyed row digest for an audit-queue entry (ids and digests, not content; for the GDPR
 reviewer). Entry kinds:
 
 - `genesis`: the first entry of a journal, with the installation id and how the journal
@@ -515,8 +518,11 @@ after a restore without asking again.
 
 This covers the profile step, the other local stores, and the local half of an external step.
 An owner's removal of audit-queue entries is made through the restricted operator surface and
-is a local step too. Same-transaction atomicity is claimed only for changes inside one local
-database, never for anything outside it.
+is a local step too: one intent per entry the owner selected, each with that entry's row
+selector (8.6). Each owned voice room's owner row is its own local step with that room's
+selector, written only after that room's external step allows it (8.4). Rolling forward
+applies only the rows the intent's selector names (8.6). Same-transaction atomicity is claimed
+only for changes inside one local database, never for anything outside it.
 
 **Request entries** follow the same pattern, with the journal as the authority. Each one is
 written to the journal first (both copies and the tail witness, 8.6). Then one transaction on
@@ -599,11 +605,14 @@ external step has a fixed order, named per store in inventory section 3.1:
   is marked removed, so the post is never posted again even if the Discord call fails. Then
   the external intent is written and flushed, and the board message is deleted.
 - **External first** (voice rooms the member still owns). The external intent is written and
-  flushed, and the room channel is closed or handed over under the voice-room rules. The
-  owner row is deleted, as a local step (8.2), only after the external outcome is `done` or
-  `already_absent` and a lookup shows the room closed or handed over. While the outcome is
-  `failed` or `uncertain`, the owner row stays: ownership is not dropped and the room is not
-  reported closed.
+  flushed, and the room channel is closed or handed over under the voice-room rules. Each
+  room is handled on its own. Its owner row is deleted, as a local step (8.2) with that
+  room's selector (8.6), only after that room's external outcome is `done` or
+  `already_absent` and a lookup shows it closed or handed over. Until then no local intent
+  exists for that room. While the outcome is `failed` or `uncertain`, the owner row stays:
+  ownership is not dropped and the room is not reported closed. A member with two rooms,
+  one closed and one uncertain, has one owner-row intent (the closed room) and none for the
+  other, so no replay can touch the uncertain room's row.
 
 The result of a call is recorded as `done` (confirmed), `already_absent` (Discord reports it
 gone), `failed` (clearly refused, nothing changed) or `uncertain` (timeout, unknown reply, or
@@ -660,9 +669,11 @@ order:
   sequence: write it from the entry (8.2, request entries). A `response_intent` with no
   final outcome goes to the lookup or the owner (8.2); the response is never resent.
 
-Then M is raised (8.3). Replay and rolling forward finish before any handler, job or
-command runs and before the bot connects to Discord, so restored data that a journaled step
-removed is never read, shown or copied first. If a replay or roll-forward cannot be applied
+Then M is raised (8.3). Every replayed or rolled-forward change acts only on the rows its
+intent's selector names (8.6), never on a wider set. Replay and rolling forward finish before
+any handler, job or command runs and before the bot connects to Discord, so restored data
+that a journaled step removed is never read, shown, copied or delivered (for example a
+restored audit-queue entry) first. If a replay or roll-forward cannot be applied
 (for example a write fails), the bot stops (below). A request rebuilt as `intake_incomplete`
 (8.9 rule 7) does not delay replay: replay finishes journaled steps, and only steps with no
 intent wait for the fresh confirmation. Open external intents found in the whole journal go
@@ -683,6 +694,8 @@ restored; only their local halves are replayed, from their own intents.
 - a database's mark (zero if unbound) is below the anchor: entries it never saw were pruned;
 - the token key (8.6) is missing or unreadable while the journal has entries;
 - a replay or roll-forward of a local intent (above) cannot be applied;
+- a local intent has no selector, a selector of the wrong kind for its store (8.6), or a
+  `subject` selector for a store that needs a row selector;
 - the route key (8.8) is missing or unreadable while any sealed route record exists;
 - the tail witness (8.6) is missing or unreadable while any database is bound or the
   journal holds any entry after `genesis`, or it names a different installation id;
@@ -733,11 +746,34 @@ that already happened.
 - The token key is read from `DSR_JOURNAL_KEY_FILE` [OWNER TO SUPPLY], kept outside the
   database directory and every database backup set, apart from the reference-code key. It is
   not rotated while retained entries use it; rotation needs its own card.
-- **Finding rows during replay.** The journal holds no Discord user id and no table maps
-  tokens back to ids. Replay computes the keyed token of each distinct subject id in the
-  store's subject column, within the entry's home server, and acts on the rows whose token
-  matches. It needs only the key and the restored rows, never a mapping that an erasure has
-  removed. A named starboard post is found by its post id.
+- **Finding rows during replay (selectors).** The journal holds no Discord user id and no
+  table maps tokens back to ids. Each local intent names its rows with a selector, fixed when
+  the intent is written (before the change) and kept in the journal, so it survives any
+  restore of a database. The selector for each store is fixed in inventory 3.4:
+  - `subject`: only for a store whose confirmed scope is every row of the subject in it (for
+    example activity, levels, deputy rows, profile). Replay computes the keyed token of each
+    distinct id in the store's subject column, within the entry's home server, and acts on
+    the rows whose token matches. It needs only the key and the restored rows, never a
+    mapping that an erasure has removed. It reaches only rows from before the step: replay
+    runs only on a database without step entry N, which is a state from before that commit,
+    and before any handler can add rows.
+  - `post`: the starboard post id, matched together with the author token.
+  - `room`: one owned voice room's channel id, matched together with the owner token in the
+    entry's home server. A room handed over has a new owner, so nothing matches and the
+    outcome is `already_absent`; the new owner's row is never touched. Deleting a matched row
+    also removes that room's deputy rows through the existing schema trigger
+    (`voice_rooms_delete_deputies`), which is correct only because the room is closed.
+  - `queue_entry`: one audit-queue entry's row id (`log_outbox.id`) and a keyed row digest:
+    a keyed one-way digest, under the token key, of the entry's id, server, channel, creation
+    time and payload. Replay deletes the row with that id only if its digest matches. A row
+    that is missing, or whose digest differs (another entry has that id, for example after
+    an older backup was restored and new entries were added), is not deleted, and the
+    outcome is `already_absent` for that entry. Payloads are never searched and never
+    copied into the journal; there is no subject column to scan, and none is assumed.
+  A selector that matches nothing gives `already_absent`; replay never widens a selector,
+  never falls back to `subject` and never deletes rows the selector does not name. A step
+  whose rows cannot be named by one of these selectors is not run as a bot step; the bot
+  writes no intent for it (it stays a manual item, 6.1, or needs its own card).
 - A feature that deletes a journaled store (data requests in `live`, profile deletion) is
   not enabled while any of these settings is unset: the two journal directories, the token
   key, the tail witness and, for data requests, the route key (8.8). A configuration gap
@@ -749,7 +785,8 @@ that already happened.
   (8.3), and leaves an anchor entry (last pruned sequence and digest) so the chain still
   checks. The value must not be shorter than the longest backup retention in use. A later
   erasure request never deletes journal entries.
-  For the GDPR reviewer: the period, the post id, and whether a keyed token is enough.
+  For the GDPR reviewer: the period, the selectors (post id, room channel id, queue row id
+  and keyed row digest), and whether a keyed token is enough.
 
 ### 8.7 Request journal and logs
 
@@ -1168,6 +1205,11 @@ range. The list below names each of them and every other judgement in this contr
     when it is not known whether the old change committed, and a hold or withdrawal
     recorded while such an intent is open does not stop it; every step without an intent
     needs the usual checks and, after a lost confirmation, a fresh one.
+47. Replay selectors (8.6, inventory 3.4): each journaled local step names exactly its rows
+    (`subject`, a post id, a voice room's channel id, or an audit-queue row id with a keyed
+    digest of that entry), kept in the journal for the deletion record retention; replay
+    never acts on rows outside the selector, and a step that no selector can describe is
+    left as a manual item.
 
 ## 12. Open decisions for Ava
 
@@ -1209,6 +1251,8 @@ range. The list below names each of them and every other judgement in this contr
   later scope attestation as two separate owner acts (2.1 B, 8.8).
 - Confirm that a journaled step is rolled forward after a restore without fresh consent,
   while steps with no intent wait for a fresh confirmation (8.2, 8.5).
+- Confirm the replay selectors (8.6, inventory 3.4): one intent per selected audit-queue
+  entry and per owned voice room, and the keyed row digest kept for audit-queue entries.
 
 ## 13. Out of scope
 

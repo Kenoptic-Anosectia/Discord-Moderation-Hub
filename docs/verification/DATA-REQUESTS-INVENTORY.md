@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 12 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 13 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -81,18 +81,23 @@ Notes:
 - Audit queue (`log_outbox`): it has no member column and its payloads are not searched by
   the bot. It is a manual item in every erasure: the owner checks undelivered entries for the
   member and removes only entries about that member, or lets them drain on delivery and
-  records which. The shared queue is never wiped. Until the owner records the check the store
-  is `unresolved`, never "no data" or zero. Delivered entries become staff log posts in
+  records which. Each removal is a local step of its own, one intent per entry, naming that
+  entry by row id and keyed row digest (3.4), so a restore can remove exactly those entries
+  again and no others. The shared queue is never wiped. Until the owner records the check the
+  store is `unresolved`, never "no data" or zero. Delivered entries become staff log posts in
   Discord (section 5).
 - Voice rooms, order **external first** (policy 8.4). The member's own deputy rows are a
-  plain local step. For a room the member still owns, the bot first closes or hands over
-  the Discord channel under the voice-room rules (an external step with its own intent).
-  The owner row is deleted, as a local step, only after the outcome is `done` or
-  `already_absent` and a lookup shows the room closed or handed over. While the call is
+  plain local step. Each room the member still owns is handled on its own: the bot first
+  closes or hands over that Discord channel under the voice-room rules (an external step with
+  its own intent). That room's owner row is deleted, as a local step naming that room only
+  (3.4), only after the outcome is `done` or `already_absent` and a lookup shows the room
+  closed or handed over; no local intent exists for the room before then. While the call is
   `failed` or `uncertain`, the owner row stays, the room is not reported closed, and the
   step is reconciled by lookup; after the retry limit the owner records the outcome, and the
-  owner row goes only if the owner records the room closed or handed over. Other members'
-  rows are never deleted by this request.
+  owner row goes only if the owner records the room closed or handed over. Deleting the owner
+  row of a closed room also removes that room's deputy rows (schema trigger
+  `voice_rooms_delete_deputies`); no other row of another member is deleted by this request,
+  and a room handed over keeps its new owner's row.
 - Starboard posts, order **local first** (policy 8.4): removing a named post first marks its
   row removed (a local step, policy 8.2), so it is never posted again, then deletes the
   board message (an external step, which can end `uncertain` and is reconciled). The row of
@@ -157,6 +162,29 @@ refused, not copied.
 - Over `DSR_EXPORT_MAX_ROWS_PER_STORE` the store is marked truncated; the owner sends the rest
   by the original due date. Nothing is cut silently.
 
+### 3.4 Replay selectors
+
+Each local deletion step names its rows in its journal intent (policy 8.6), so replay after a
+restore acts on exactly those rows. A store not listed has no bot deletion step.
+
+| Store (table) | Selector | Replay acts on |
+| --- | --- | --- |
+| Activity, levels, role memory, safeword | `subject` | the subject's rows |
+| Voice room deputies (`voice_room_deputies`) | `subject` | the member's own deputy rows |
+| Voice room owner (`voice_rooms`) | `room`: channel id | that room, if still the member's |
+| Audit queue (`log_outbox`) | `queue_entry`: row id, keyed digest | that entry, if digest matches |
+| Starboard posts (`starboard_rows`) | `post`: post id | that post, if the member's |
+| Starboard opt-out, verification, profile | `subject` | the subject's rows |
+
+- `subject` is used only where the confirmed scope is every row of the subject in the store.
+  It is never used for the voice room owner, the audit queue or starboard posts; an intent
+  that does so stops the bot at start-up (policy 8.5).
+- A selector that matches nothing is `already_absent`. Replay never widens a selector.
+- One intent per audit-queue entry and per owned room, so an uncertain room or an entry the
+  owner did not select is never covered by another step's intent.
+- For the GDPR reviewer: keeping these ids and the keyed digest for the deletion record
+  retention.
+
 ## 4. Profile store
 
 - Leaving, removal or ban: the profile is hidden from everyone at once (not viewable, not in
@@ -182,7 +210,9 @@ refused, not copied.
   mark and applies again every local deletion the database has not seen. A journaled
   deletion whose outcome is missing or uncertain is rolled forward without asking for the
   confirmation again, because it may already have committed; only steps with no journal
-  intent need a fresh confirmation after a restore (policy 8.2, 8.5).
+  intent need a fresh confirmation after a restore (policy 8.2, 8.5). Each replayed step
+  acts only on the rows its intent's selector names (3.4): a voice room by channel id, an
+  audit-queue entry by row id and keyed digest, never by scanning for the member.
   Discord calls are not repeated because of a restore; only their local half is. If the
   journal is missing for a bound database (even with mark zero), broken, behind the
   database, or already pruned past the restored backup, the bot does not start. It also
