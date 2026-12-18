@@ -2320,6 +2320,259 @@ mod tests {
         assert_eq!(h.repo.load(GUILD).unwrap().unwrap().cycle, 2);
     }
 
+    // ---- BUMP-C: commit, absorption and ordering inputs ---------------------------------
+
+    #[test]
+    fn confirm_reports_the_commit_apart_from_a_refused_schedule() {
+        let mut h = Harness::new("live");
+        h.queue.fail();
+        let outcome = h.runtime().confirm(&success(100), NOW).unwrap();
+        assert_eq!(
+            outcome,
+            ConfirmOutcome::Written {
+                observation: Observation::Confirmed {
+                    message_id: 100,
+                    next_due: NOW + INTERVAL as i64,
+                    cycle: 1,
+                },
+                schedule: Err(RuntimeError::QueueRefused),
+            }
+        );
+        let row = h.repo.load(GUILD).unwrap().unwrap();
+        assert_eq!((row.cycle, row.last_bumper), (1, Some(100)));
+        assert_eq!(row.last_bump_at, Some(NOW));
+        // The compatibility entry still reports the schedule failure as an error.
+        let mut again = Harness::new("live");
+        again.queue.fail();
+        assert_eq!(
+            again.runtime().observe(&success(100), NOW),
+            Err(RuntimeError::QueueRefused)
+        );
+        // A redelivery after recovery repairs the schedule and writes nothing.
+        h.queue.work();
+        let outcome = h.runtime().confirm(&success(100), NOW + 50).unwrap();
+        assert_eq!(
+            outcome,
+            ConfirmOutcome::NotWritten {
+                observation: Observation::Repaired { cycle: 1 },
+                schedule: Ok(()),
+            }
+        );
+        assert_eq!(h.repo.load(GUILD).unwrap().unwrap(), row);
+    }
+
+    #[test]
+    fn confirm_uses_the_supplied_time_even_when_it_is_older_than_the_stored_cycle() {
+        let mut h = Harness::new("live");
+        h.runtime().confirm(&success(100), NOW).unwrap();
+        let outcome = h.runtime().confirm(&success(101), NOW - 5).unwrap();
+        assert!(matches!(outcome, ConfirmOutcome::Written { .. }));
+        let row = h.repo.load(GUILD).unwrap().unwrap();
+        assert_eq!(row.cycle, 2, "a clock that stepped back drops nothing");
+        assert_eq!(row.last_bump_at, Some(NOW - 5));
+        assert_eq!(row.next_due_at, Some(NOW - 5 + INTERVAL as i64));
+        assert_eq!(row.last_bumper, Some(101));
+    }
+
+    #[test]
+    fn confirm_in_shadow_or_off_writes_and_schedules_nothing() {
+        for mode in ["shadow", "off"] {
+            let mut h = Harness::new(mode);
+            let outcome = h.runtime().confirm(&success(100), NOW).unwrap();
+            assert!(
+                matches!(outcome, ConfirmOutcome::NotWritten { .. }),
+                "{mode}"
+            );
+            assert_eq!(h.repo.load(GUILD).unwrap(), None, "{mode}");
+            assert!(h.queue.requests().is_empty(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn screen_passes_only_a_genuine_confirmation_and_never_reads_the_row() {
+        let mut h = Harness::new("live");
+        let rt = h.runtime();
+        assert_eq!(rt.screen(&success(100)), None);
+        let mut webhook = success(100);
+        webhook.is_webhook = true;
+        let mut not_bot = success(100);
+        not_bot.author_is_bot = false;
+        let mut wrong_author = success(100);
+        wrong_author.author_id = USER;
+        let mut zero = success(100);
+        zero.message_id = 0;
+        let mut no_marker = success(100);
+        no_marker.embeds_text = "Please wait before bumping again".to_string();
+        let mut wrong_guild = success(100);
+        wrong_guild.guild_id = Some(OTHER_GUILD);
+        let mut wrong_channel = success(100);
+        wrong_channel.channel_id = OTHER_CHANNEL;
+        for (facts, code) in [
+            (webhook, IgnoreCode::Webhook),
+            (not_bot, IgnoreCode::NotBotAccount),
+            (wrong_author, IgnoreCode::NotListingBot),
+            (zero, IgnoreCode::InvalidMessageId),
+            (no_marker, IgnoreCode::NoSuccessMarker),
+            (wrong_guild, IgnoreCode::WrongGuild),
+            (wrong_channel, IgnoreCode::WrongChannel),
+        ] {
+            assert_eq!(rt.screen(&facts), Some(Observation::Ignored(code)));
+        }
+        // An id the stored watermark already covers is still a candidate for the screen:
+        // that is the one predicate that needs the row.
+        drop(rt);
+        h.runtime().observe(&success(100), NOW).unwrap();
+        assert_eq!(h.runtime().screen(&success(50)), None);
+        let off = Harness::new("off").runtime().screen(&success(100));
+        assert_eq!(off, Some(Observation::Disabled));
+    }
+
+    #[test]
+    fn minimal_facts_keep_the_identity_and_the_marker_but_no_message_text() {
+        let mut h = Harness::new("live");
+        let mut facts = success(100);
+        facts.content = "chatter that is not retained".to_string();
+        facts.embeds_text = "Bump done! The embed text is not retained either".to_string();
+        let rt = h.runtime();
+        let minimal = rt.minimal_facts(&facts);
+        assert_eq!(minimal.message_id, 100);
+        assert_eq!(minimal.guild_id, Some(GUILD));
+        assert_eq!(minimal.channel_id, CHANNEL);
+        assert_eq!(minimal.author_id, BOT);
+        assert!(minimal.author_is_bot && !minimal.is_webhook);
+        assert_eq!(minimal.content, rt.config.success_marker());
+        assert!(minimal.embeds_text.is_empty());
+        assert_eq!(minimal.interaction_name, None);
+        assert_eq!(rt.screen(&minimal), None, "still a genuine confirmation");
+    }
+
+    #[test]
+    fn reset_absorbs_the_larger_of_the_stored_watermark_and_the_pending_id() {
+        for (stored, absorb, expected) in [
+            (Some(100), Some(105), Some(105)),
+            (Some(100), Some(50), Some(100)),
+            (Some(100), None, Some(100)),
+            (None, Some(7), Some(7)),
+            (None, None, None),
+        ] {
+            let mut h = Harness::new("live");
+            if let Some(id) = stored {
+                h.runtime().observe(&success(id), NOW).unwrap();
+            }
+            let report = h
+                .runtime()
+                .reset_absorbing(StaffCheck::Staff, Some(GUILD), NOW + 10, absorb)
+                .unwrap();
+            assert!(report.committed);
+            assert_eq!(report.schedule, Ok(()));
+            let row = h.repo.load(GUILD).unwrap().unwrap();
+            assert_eq!(
+                row.last_bumper, expected,
+                "stored {stored:?}, absorb {absorb:?}"
+            );
+            assert_eq!(row.last_bump_at, Some(NOW + 10));
+            assert_eq!(row.next_due_at, Some(NOW + 10 + INTERVAL as i64));
+            assert!(!row.reminded);
+            if let (Some(pending), true) = (absorb, expected == absorb) {
+                // The absorbed message can never confirm afterwards.
+                let seen = h.runtime().observe(&success(pending), NOW + 20).unwrap();
+                assert_eq!(seen, Observation::Ignored(IgnoreCode::AlreadySeen));
+            }
+        }
+    }
+
+    #[test]
+    fn a_reset_that_wrote_nothing_absorbs_nothing() {
+        let mut h = Harness::new("live");
+        h.runtime().observe(&success(100), NOW).unwrap();
+        let before = h.repo.load(GUILD).unwrap().unwrap();
+        let denied = h
+            .runtime()
+            .reset_absorbing(StaffCheck::NotStaff, Some(GUILD), NOW + 10, Some(999))
+            .unwrap();
+        let wrong = h
+            .runtime()
+            .reset_absorbing(StaffCheck::Staff, Some(OTHER_GUILD), NOW + 10, Some(999))
+            .unwrap();
+        assert!(!denied.committed && !wrong.committed);
+        assert!(matches!(denied.outcome, CommandOutcome::NotStaff { .. }));
+        assert!(matches!(wrong.outcome, CommandOutcome::WrongGuild { .. }));
+        assert_eq!(h.repo.load(GUILD).unwrap().unwrap(), before);
+        for mode in ["shadow", "off"] {
+            let mut h = Harness::new(mode);
+            let report = h
+                .runtime()
+                .reset_absorbing(StaffCheck::Staff, Some(GUILD), NOW, Some(999))
+                .unwrap();
+            assert!(!report.committed, "{mode}");
+            assert_eq!(h.repo.load(GUILD).unwrap(), None, "{mode}");
+        }
+    }
+
+    #[test]
+    fn a_committed_reset_reports_a_refused_schedule_apart_from_its_commit() {
+        let mut h = Harness::new("live");
+        h.queue.fail();
+        let report = h
+            .runtime()
+            .reset_absorbing(StaffCheck::Staff, Some(GUILD), NOW, Some(42))
+            .unwrap();
+        assert!(report.committed, "the row was written");
+        assert_eq!(report.schedule, Err(RuntimeError::QueueRefused));
+        assert!(matches!(report.outcome, CommandOutcome::Done { .. }));
+        assert_eq!(h.repo.load(GUILD).unwrap().unwrap().last_bumper, Some(42));
+        // The original entry point keeps its contract: the failure is the result.
+        assert_eq!(
+            h.runtime().reset(StaffCheck::Staff, Some(GUILD), NOW + 1),
+            Err(RuntimeError::QueueRefused)
+        );
+        assert_eq!(h.repo.load(GUILD).unwrap().unwrap().cycle, 2);
+    }
+
+    #[test]
+    fn a_wake_owes_a_send_only_when_it_matches_an_unmarked_due_cycle() {
+        let mut h = Harness::new("live");
+        h.runtime().observe(&success(100), NOW).unwrap();
+        let due = NOW + INTERVAL as i64;
+        let rt = h.runtime();
+        assert_eq!(rt.wake_owes_send(due, &job_for(1, due)), Ok(true));
+        assert_eq!(
+            rt.wake_owes_send(due - 1, &job_for(1, due)),
+            Ok(false),
+            "early"
+        );
+        assert_eq!(
+            rt.wake_owes_send(due, &job_for(2, due)),
+            Ok(false),
+            "other cycle"
+        );
+        assert_eq!(
+            rt.wake_owes_send(due, &job_for(1, due + 1)),
+            Ok(false),
+            "other due"
+        );
+        let mut other_guild = job_for(1, due);
+        other_guild.payload_json = payload_json(OTHER_GUILD, 1, due);
+        assert_eq!(rt.wake_owes_send(due, &other_guild), Ok(false));
+        let mut malformed = job_for(1, due);
+        malformed.payload_json = "not json".to_string();
+        assert_eq!(
+            rt.wake_owes_send(due, &malformed),
+            Err(RuntimeError::CorruptState)
+        );
+        drop(rt);
+        h.repo.mark_reminded(GUILD, 1, due).unwrap();
+        assert_eq!(
+            h.runtime().wake_owes_send(due, &job_for(1, due)),
+            Ok(false),
+            "a marked cycle owes nothing"
+        );
+        let shadow = Harness::new("shadow")
+            .runtime()
+            .wake_owes_send(due, &job_for(1, due));
+        assert_eq!(shadow, Ok(false));
+    }
+
     // ---- modes -----------------------------------------------------------------------
 
     #[tokio::test]

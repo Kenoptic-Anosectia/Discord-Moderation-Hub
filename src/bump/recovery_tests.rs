@@ -2285,3 +2285,596 @@ async fn d3_an_unpersisted_candidate_is_lost_when_the_process_exits() {
     assert!(rig.jobs().is_empty());
     assert!(rig.sent().is_empty());
 }
+
+// ---- owner state: attempt accounting, ordering, terminal transitions ---------------------------
+//
+// These tests read the owner's private state (`Home::owed`) next to its observable effects, so
+// that "no immediate reattempt", "N-1/N" and "exactly one terminal diagnostic" are asserted on
+// the counters themselves and not inferred from side effects.
+
+#[derive(Debug, PartialEq, Eq)]
+struct CandidateView {
+    id: u64,
+    observed_at: i64,
+    failed: u32,
+    delay: i64,
+    next_at: i64,
+    content: String,
+    embeds_text: String,
+}
+
+async fn candidate(runtime: &Arc<BumpRuntime>) -> Option<CandidateView> {
+    let home = runtime.home.lock().await;
+    home.owed.candidate.as_ref().map(|held| CandidateView {
+        id: held.facts.message_id,
+        observed_at: held.observed_at,
+        failed: held.failed,
+        delay: held.delay,
+        next_at: held.next_at,
+        content: held.facts.content.clone(),
+        embeds_text: held.facts.embeds_text.clone(),
+    })
+}
+
+/// `(failed busy attempts, delay, next_at)` of the repair debt.
+async fn repair(runtime: &Arc<BumpRuntime>) -> Option<(u32, i64, i64)> {
+    let home = runtime.home.lock().await;
+    home.owed
+        .repair
+        .as_ref()
+        .map(|debt| (debt.failed, debt.delay, debt.next_at))
+}
+
+#[test]
+fn d1_the_budget_is_ten_attempts_including_the_first() {
+    assert_eq!(MAX_ATTEMPTS as usize, D1_ATTEMPTS);
+    assert_eq!(MAX_BACKOFF_SECS, 300);
+    assert_eq!(next_delay(0), 1);
+    let mut delay = 0;
+    let mut waits = Vec::new();
+    for _ in 1..D1_ATTEMPTS {
+        delay = next_delay(delay);
+        waits.push(delay);
+    }
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 128, 256]);
+    assert_eq!(
+        waits.iter().sum::<i64>(),
+        511,
+        "nominal wait before the limit"
+    );
+    assert_eq!(next_delay(256), 300, "capped");
+    assert_eq!(next_delay(300), 300);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_attempt_is_counted_once_and_the_tenth_is_terminal() {
+    let rig = Rig::new();
+    let runtime = rig.manual().await;
+    let blocker = rig.hold_write_lock();
+    runtime.observe(&message(MESSAGE)).await;
+    let first = candidate(&runtime).await.expect("retained after attempt 1");
+    assert_eq!(first.id, MESSAGE);
+    assert_eq!(first.observed_at, rig.t0);
+    assert_eq!(first.failed, 1);
+    assert_eq!((first.delay, first.next_at), (1, rig.t0 + 1));
+    assert_eq!(
+        first.content, MARKER,
+        "only the marker is kept, never the message body"
+    );
+    assert!(first.embeds_text.is_empty());
+    {
+        let home = runtime.home.lock().await;
+        let timer = home.retry.as_ref().unwrap();
+        assert_eq!((timer.at, timer.delay), (rig.t0 + 1, 1));
+    }
+
+    // No immediate reattempt: a tick before the backoff has elapsed changes nothing.
+    runtime.rearm().await;
+    runtime.retry_tick().await;
+    assert_eq!(candidate(&runtime).await.unwrap(), first);
+
+    let mut expected_delay = 1;
+    for attempt in 2..D1_ATTEMPTS {
+        rig.step(&runtime).await;
+        expected_delay = (expected_delay * 2).min(300);
+        let held = candidate(&runtime)
+            .await
+            .unwrap_or_else(|| panic!("lost at attempt {attempt}"));
+        assert_eq!(held.failed as usize, attempt, "attempt {attempt}");
+        assert_eq!(held.delay, expected_delay);
+        assert_eq!(held.observed_at, rig.t0, "the original time is kept");
+        assert_eq!(held.next_at, rig.time.runner_secs() + expected_delay);
+    }
+    assert_eq!(
+        rig.count_alerts(DROPPED),
+        0,
+        "attempts 1..=9 are not terminal"
+    );
+
+    rig.step(&runtime).await; // attempt 10
+    assert!(candidate(&runtime).await.is_none(), "the episode is over");
+    assert!(
+        runtime.home.lock().await.retry.is_none(),
+        "no timer survives the episode"
+    );
+    assert_eq!(rig.count_alerts(DROPPED), 1);
+
+    // Post-limit ticks, explicit and worker-style, neither attempt nor re-alert.
+    for _ in 0..3 {
+        rig.time.advance(300);
+        runtime.rearm().await;
+        runtime.retry_tick().await;
+    }
+    assert_eq!(
+        rig.count_alerts(DROPPED),
+        1,
+        "exactly one terminal diagnostic"
+    );
+    assert!(candidate(&runtime).await.is_none());
+    assert!(repair(&runtime).await.is_none());
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn traffic_neither_restarts_the_backoff_nor_buys_budget() {
+    let rig = Rig::new();
+    let runtime = rig.manual().await;
+    let blocker = rig.hold_write_lock();
+    runtime.observe(&message(MESSAGE + 5)).await;
+    for _ in 0..3 {
+        rig.step(&runtime).await;
+    }
+    let before = candidate(&runtime).await.unwrap();
+    assert_eq!(before.failed, 4);
+
+    // Equal and lower ids change nothing at all, however often they arrive.
+    rig.time.advance(10);
+    for _ in 0..20 {
+        runtime.observe(&message(MESSAGE + 5)).await;
+        runtime.observe(&message(MESSAGE + 4)).await;
+        runtime.observe(&message(MESSAGE)).await;
+    }
+    assert_eq!(candidate(&runtime).await.unwrap(), before);
+
+    // A higher id replaces the winner (id, time, minimal facts) but keeps the episode.
+    runtime.observe(&message(MESSAGE + 9)).await;
+    let after = candidate(&runtime).await.unwrap();
+    assert_eq!(after.id, MESSAGE + 9);
+    assert_eq!(after.observed_at, rig.time.runner_secs());
+    assert_eq!(
+        (after.failed, after.delay, after.next_at),
+        (before.failed, before.delay, before.next_at),
+        "no fresh budget, no restarted backoff"
+    );
+
+    // Invalid traffic of any id is invisible to the owner.
+    runtime
+        .observe(&invalid_message(MESSAGE + 99, Invalid::NoMarker))
+        .await;
+    runtime
+        .observe(&invalid_message(MESSAGE + 98, Invalid::Webhook))
+        .await;
+    assert_eq!(candidate(&runtime).await.unwrap(), after);
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_attempt_is_timed_from_its_completion_with_a_positive_delay() {
+    let rig = Rig::new();
+    let runtime = rig.runtime();
+    runtime.open().await.unwrap(); // the production 5 s busy timeout stays in force
+    let blocker = rig.hold_write_lock();
+    let started = std::time::Instant::now();
+    runtime.observe(&message(MESSAGE)).await;
+    let waited = started.elapsed().as_secs();
+    assert!(
+        waited >= 4,
+        "the real busy wait must have elapsed: {waited}s"
+    );
+    let held = candidate(&runtime).await.unwrap();
+    assert!(
+        held.next_at > rig.t0 + 1,
+        "the 1 s backoff was timed from before the {waited}s wait: {held:?}"
+    );
+    assert!(
+        (rig.t0 + 5..=rig.t0 + i64::try_from(waited).unwrap() + 1).contains(&held.next_at),
+        "completion time plus the first backoff: {held:?}"
+    );
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+}
+
+#[test]
+fn the_attempt_clock_is_monotonic_elapsed_added_to_the_reading() {
+    let tick = Tick {
+        now: 1_000,
+        started: std::time::Instant::now() - Duration::from_secs(7),
+        live: true,
+    };
+    assert_eq!(tick.done(), 1_007);
+    let fresh = Tick {
+        now: i64::MAX - 1,
+        started: std::time::Instant::now() - Duration::from_secs(7),
+        live: true,
+    };
+    assert_eq!(fresh.done(), i64::MAX, "saturates");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_discharges_the_candidate_even_when_its_schedule_fails() {
+    let rig = Rig::new();
+    let runtime = rig.manual().await;
+    let blocker = rig.hold_write_lock();
+    runtime.observe(&message(MESSAGE)).await;
+    assert_eq!(staff_reset(&runtime).await, "storage_busy");
+    assert_eq!(
+        candidate(&runtime).await.unwrap().failed,
+        1,
+        "a failed reset spends nothing"
+    );
+    let denied = reply(Some(&runtime), Some(GUILD), &[], Call::Reset).await;
+    assert_eq!(denied, crate::bump::runtime::reset_reply_not_staff());
+    assert_eq!(
+        candidate(&runtime).await.unwrap().failed,
+        1,
+        "a denial spends nothing"
+    );
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+    rig.refuse_wakes();
+    assert_eq!(staff_reset(&runtime).await, RESET_COMMITTED_PENDING);
+    assert!(
+        candidate(&runtime).await.is_none(),
+        "the committed reset covered the candidate at once"
+    );
+    assert!(
+        repair(&runtime).await.is_some(),
+        "the schedule is the debt now"
+    );
+    rig.allow_wakes();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_candidate_leaves_the_older_owed_cycle_to_its_own_repair() {
+    let rig = Rig::new();
+    let runtime = rig.manual().await;
+    runtime.observe(&message(MESSAGE)).await; // cycle 1, one job
+    rig.inspect().execute("DELETE FROM jobs", []).unwrap(); // its wake-up is lost
+    let blocker = rig.hold_write_lock();
+    runtime.observe(&message(MESSAGE + 1)).await; // attempt 1
+    for _ in 2..=D1_ATTEMPTS {
+        rig.step(&runtime).await; // attempt 10 drops it; the queue is blocked as well
+    }
+    assert_eq!(rig.count_alerts(DROPPED), 1);
+    assert!(candidate(&runtime).await.is_none());
+    assert!(
+        repair(&runtime).await.is_some(),
+        "the persisted owed cycle still needs its wake-up"
+    );
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+    rig.time.advance(300);
+    runtime.retry_tick().await; // the worker-style tick, nothing explicit
+    assert_eq!(rig.jobs().len(), 1, "the older cycle got its wake-up");
+    assert!(repair(&runtime).await.is_none());
+    assert!(runtime.home.lock().await.retry.is_none());
+    let row = rig.full_row().unwrap();
+    assert_eq!(row.cycle, 1, "the dropped candidate never became a cycle");
+    assert_eq!(row.last_bumper, Some(MESSAGE.to_string()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_waits_for_the_candidate_and_the_timer_follows_the_debt() {
+    let rig = Rig::new();
+    let runtime = rig.manual().await;
+    runtime.observe(&message(MESSAGE)).await; // cycle 1 scheduled
+    rig.inspect().execute("DELETE FROM jobs", []).unwrap();
+    let blocker = rig.hold_write_lock();
+    // A repair debt through a refused re-arm, then a candidate behind it.
+    runtime.rearm().await;
+    let debt = repair(&runtime).await.expect("repair debt");
+    assert_eq!(debt.0, 0, "a queue refusal is not a counted busy attempt");
+    runtime.observe(&message(MESSAGE + 1)).await;
+    let held = candidate(&runtime).await.unwrap();
+    {
+        let home = runtime.home.lock().await;
+        assert_eq!(
+            home.retry.as_ref().map(|timer| timer.at),
+            Some(held.next_at),
+            "while a candidate waits it owns the timer"
+        );
+    }
+    // A worker tick at the candidate's time attempts only the candidate (it fails again).
+    rig.time.set(held.next_at);
+    let repair_before = repair(&runtime).await.unwrap();
+    runtime.retry_tick().await;
+    assert_eq!(candidate(&runtime).await.unwrap().failed, 2);
+    assert_eq!(
+        repair(&runtime).await.unwrap(),
+        repair_before,
+        "no repair attempt while a candidate is retained"
+    );
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+    rig.time.advance(300);
+    runtime.retry_tick().await; // candidate commits, schedules cycle 2, repair is moot
+    assert_eq!(rig.full_row().unwrap().cycle, 2);
+    assert_eq!(rig.jobs().len(), 1, "only cycle 2's wake-up exists");
+    assert!(repair(&runtime).await.is_none());
+    assert!(candidate(&runtime).await.is_none());
+    assert!(runtime.home.lock().await.retry.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_worker_tick_runs_only_what_is_due() {
+    let rig = Rig::new();
+    let runtime = rig.manual().await;
+    runtime.observe(&message(MESSAGE)).await;
+    rig.inspect().execute("DELETE FROM jobs", []).unwrap();
+    rig.refuse_wakes();
+    runtime.rearm().await; // refused: repair debt, backoff 1
+    let first = repair(&runtime).await.unwrap();
+    runtime.retry_tick().await; // not due yet
+    assert_eq!(repair(&runtime).await.unwrap(), first, "no early attempt");
+    rig.time.set(first.2);
+    runtime.retry_tick().await; // due: refused again, the backoff doubles
+    let second = repair(&runtime).await.unwrap();
+    assert_eq!(second.1, 2);
+    assert_eq!(second.0, 0, "queue refusals never count against the limit");
+    rig.allow_wakes();
+    rig.time.set(second.2);
+    runtime.retry_tick().await;
+    assert!(repair(&runtime).await.is_none());
+    assert_eq!(rig.jobs().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_exhaustion_is_counted_per_debt_and_leaves_the_row_for_a_rearm() {
+    let rig = Rig::new();
+    let runtime = rig.manual().await;
+    runtime.observe(&message(MESSAGE)).await;
+    rig.inspect()
+        .execute("UPDATE bump_state SET next_due_at = next_due_at + 1", [])
+        .unwrap();
+    let blocker = rig.hold_write_lock();
+    for attempt in 1..D1_ATTEMPTS {
+        rig.step(&runtime).await;
+        let (failed, _, _) = repair(&runtime)
+            .await
+            .unwrap_or_else(|| panic!("repair ended early at attempt {attempt}"));
+        assert_eq!(failed as usize, attempt);
+    }
+    rig.step(&runtime).await; // the tenth failed attempt
+    assert!(repair(&runtime).await.is_none());
+    assert!(runtime.home.lock().await.retry.is_none());
+    assert_eq!(rig.count_alerts(REPAIR_EXHAUSTED), 1);
+    for _ in 0..3 {
+        rig.time.advance(300);
+        runtime.retry_tick().await; // a worker tick has nothing left to do
+    }
+    assert_eq!(rig.count_alerts(REPAIR_EXHAUSTED), 1);
+    assert_eq!(rig.full_row().unwrap().reminded, 0);
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nonretryable_rearm_error_stops_its_own_retry_and_is_reported_once() {
+    let rig = Rig::new();
+    let runtime = rig.manual().await;
+    runtime.observe(&message(MESSAGE)).await;
+    rig.inspect().execute("DELETE FROM jobs", []).unwrap();
+    rig.refuse_wakes();
+    runtime.rearm().await;
+    assert!(repair(&runtime).await.is_some());
+    rig.inspect()
+        .execute("UPDATE bump_state SET last_bumper = 'not-a-number'", [])
+        .unwrap();
+    rig.step(&runtime).await;
+    assert!(
+        repair(&runtime).await.is_none(),
+        "D-4: no retry on corruption"
+    );
+    assert!(runtime.home.lock().await.retry.is_none());
+    assert_eq!(rig.count_alerts("corrupt_state"), 1);
+    for _ in 0..3 {
+        rig.time.advance(300);
+        runtime.retry_tick().await; // the worker has nothing left to do
+    }
+    assert_eq!(
+        rig.count_alerts("corrupt_state"),
+        1,
+        "no automatic attempt follows the stop"
+    );
+}
+
+// ---- wake while a candidate is pending, through the real runner -----------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_runner_defers_an_old_wake_behind_a_pending_candidate_then_completes_it_as_stale() {
+    let rig = Rig::new();
+    let runtime = rig.runtime();
+    let registry = rig.start(&runtime).await;
+    fast_busy(&runtime).await;
+    registry.dispatch(&(), &confirmation(MESSAGE), &()).await;
+    let due = rig.t0 + INTERVAL;
+    let old_id = rig.jobs()[0].id;
+
+    // A newer confirmation fails at due-10 and is retried until its next attempt is at due+5.
+    rig.time.set(due - 10);
+    let blocker = rig.hold_write_lock();
+    registry
+        .dispatch(&(), &confirmation(MESSAGE + 1), &())
+        .await;
+    for at in [due - 9, due - 7, due - 3] {
+        rig.time.set(at);
+        runtime.rearm().await;
+    }
+    let held = candidate(&runtime).await.unwrap();
+    assert_eq!((held.failed, held.next_at), (4, due + 5));
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+
+    rig.time.set(due);
+    assert!(
+        wait_for(
+            || rig
+                .job(old_id)
+                .is_some_and(|job| { job.attempts == 1 && job.state == JobState::Pending }),
+            10
+        )
+        .await,
+        "the old wake was not acknowledged as deferred: {:?}",
+        rig.job(old_id)
+    );
+    let deferred = rig.job(old_id).unwrap();
+    assert_eq!(
+        deferred.last_error_code.as_deref(),
+        Some("confirmation_pending")
+    );
+    assert!(
+        deferred.due_at >= due + 5,
+        "no earlier than the candidate's attempt"
+    );
+    assert!(rig.sent().is_empty(), "the older cycle is not sent");
+    assert_eq!(rig.row().unwrap().reminded, 0);
+    assert!(
+        !rig.has_alert("confirmation_pending"),
+        "waiting is not a failure"
+    );
+
+    // The candidate's own attempt (the worker) commits cycle 2 with its original time.
+    assert!(
+        rig.advance_until(&runtime, 1, 20, || rig
+            .full_row()
+            .is_some_and(|row| row.cycle == 2))
+            .await,
+        "the candidate never committed"
+    );
+    let row = rig.full_row().unwrap();
+    assert_eq!(row.last_bump_at, Some(due - 10));
+    assert_eq!(row.next_due_at, Some(due - 10 + INTERVAL));
+
+    rig.time.set(deferred.due_at.max(rig.time.runner_secs()));
+    assert!(
+        wait_for(
+            || rig
+                .job(old_id)
+                .is_some_and(|job| job.state == JobState::Done),
+            10
+        )
+        .await,
+        "the old wake did not complete: {:?}",
+        rig.job(old_id)
+    );
+    assert!(rig.sent().is_empty(), "stale-completed, never posted");
+    rig.time.set(due - 10 + INTERVAL);
+    assert!(
+        wait_for(|| rig.sent().len() == 1, 10).await,
+        "the newest cycle's reminder was never posted"
+    );
+    registry.stop().await;
+    assert!(rig.sent()[0].0.contains("(cycle 2)"));
+    assert_eq!(rig.count_alerts(DROPPED), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exhausted_deferred_wake_arms_a_repair_for_the_owed_cycle() {
+    let rig = Rig::new();
+    let runtime = rig.manual().await;
+    runtime.observe(&message(MESSAGE)).await;
+    let due = rig.t0 + INTERVAL;
+    rig.time.set(due);
+    let old = rig.claim_one(due);
+    // The runner gave up on the deferred wake: its job is terminal, nothing else is timed.
+    queue::fail(
+        &rig.inspect(),
+        old.id,
+        "confirmation_pending",
+        due,
+        &queue::RetryPolicy {
+            max_attempts: 1,
+            ..queue::RetryPolicy::DEFAULT
+        },
+    )
+    .unwrap();
+    assert_eq!(rig.job(old.id).unwrap().state, JobState::Failed);
+    runtime.observe_final_outcome(runner::FinalOutcome::Failed {
+        code: "confirmation_pending",
+    });
+    assert!(
+        wait_for(|| rig.has_alert("bump_reminder_retry_exhausted"), 5).await,
+        "the exhaustion alert was not raised"
+    );
+    assert!(
+        wait_retry(&runtime, true, 5).await,
+        "a repair must be timed for the owed cycle"
+    );
+    runtime.retry_tick().await;
+    assert_eq!(
+        rig.jobs().len(),
+        2,
+        "one fresh generation for the same cycle"
+    );
+    assert_eq!(rig.payloads()[0], rig.payloads()[1], "same cycle, same due");
+    assert_eq!(runtime.dispatch_job(rig.claim_one(due)).await, Ok(()));
+    assert_eq!(rig.sent().len(), 1, "the owed cycle is delivered once");
+    assert_eq!(rig.row().unwrap().reminded, 1);
+}
+
+// ---- shadow and off never retain, queue or post -----------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shadow_and_off_never_retain_a_candidate_or_touch_the_database() {
+    for mode in ["shadow", "off"] {
+        let rig = Rig::new();
+        let settings = crate::bump::config::bump_settings(
+            |key| match key {
+                "BUMP_MODE" => Some(mode.into()),
+                "BUMP_CHANNEL_ID" => Some(CHANNEL.to_string()),
+                "BUMP_ROLE_ID" => Some(ROLE.to_string()),
+                "BUMP_BOT_ID" => Some(BOT.to_string()),
+                "BUMP_INTERVAL_SECS" => Some(INTERVAL.to_string()),
+                "BUMP_SUCCESS_MARKER" => Some(MARKER.into()),
+                _ => None,
+            },
+            Some(GUILD),
+        );
+        let runtime = BumpRuntime::new(
+            BumpPlan {
+                settings,
+                staff_role: Some(STAFF),
+            },
+            StoreSpec {
+                path: rig.settings.core_db_path.clone(),
+                reserved: Vec::new(),
+            },
+            Some(ALERT),
+            Ports {
+                channel: Box::new(rig.outbox.clone()),
+                clock: rig.time.clone(),
+                alerts: Box::new(rig.outbox.clone()),
+                fallback_alerts: None,
+            },
+        )
+        .unwrap();
+        runtime.observe(&message(MESSAGE)).await;
+        runtime.observe(&message(MESSAGE + 1)).await;
+        let _ = staff_reset(&runtime).await;
+        runtime.rearm().await;
+        {
+            let home = runtime.home.lock().await;
+            assert!(home.owed.candidate.is_none(), "{mode}");
+            assert!(home.owed.repair.is_none(), "{mode}");
+            assert!(home.retry.is_none(), "{mode}");
+        }
+        assert!(rig.alerts().is_empty(), "{mode}");
+        assert!(rig.sent().is_empty(), "{mode}");
+        assert!(
+            !rig.dir.join("core.sqlite").exists(),
+            "{mode}: no persistent database"
+        );
+    }
+}
