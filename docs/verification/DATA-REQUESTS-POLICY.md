@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 23 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 24 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -472,13 +472,15 @@ GDPR reviewer). Entry kinds:
   reason code only. `withdrawn` is administrative closure, not a denial on the merits.
 - `request_withdrawn`: a permanent stop on this request id, written after the same requester
   (or still-authorised representative) withdraws through a verified route. It holds the
-  request id and time, not the withdrawal message. It does not itself mark the work closed.
+  request id and evidenced receipt time, not the withdrawal message. It stops an open
+  request or supersedes the disposition of a retained closed request (8.2, 8.10 rule 9).
 - `hold_placed` / `hold_lifted`: owner-only, keyed by home server, subject token and holdable
   store, with time and a reason code. Placement carries the next review date. A lift names
   the active placement's sequence. These entries carry no evidence, contact or user id.
-- `response_intent` and `response_outcome`: written before and after the final response is
-  sent (8.2, request entries). The outcome is a code: `delivered`, `not_delivered`,
-  `uncertain`, or `not_deliverable` (recorded by the owner).
+- `response_intent` and `response_outcome`: keyed by request id and disposition sequence
+  (8.2), before and after a final send. The outcome is a code: `delivered`, `not_delivered`,
+  `uncertain`, or `not_deliverable` with a coarse reason (recorded by the owner or by
+  the bot under the supersession or route-expiry rules).
 - `anchor`: left by pruning (8.6).
 - `room_resolved`: the owner's offline resolution of a voice room that replay could not
   reconcile (8.4). It holds the channel id, the former owner token, the outcome code
@@ -547,13 +549,18 @@ intent: existing local intents that must roll forward still do, open external in
 reconciled under 8.4, and the owner is told. A known rollback (`failed` for a local intent)
 is new processing, not roll-forward.
 
-A withdrawn request cannot be resumed or reconfirmed under the same id. The bot finishes
-reconciliation and any `stopped` voice-room coverage, then closes it with
-`request_refused` (`withdrawn`). The final response says it was withdrawn and reports any
-work already done; it does not say erasure completed. No new destructive action is started
-by hand on a withdrawn request either. A later request needs a new id, receipt and its own
-confirmation; any active hold still applies. For the GDPR reviewer: finishing an authorised
-step after a restore without asking again, and this withdrawal closure and response.
+A withdrawn request cannot be resumed or reconfirmed under the same id. For an open request,
+finish reconciliation and any `stopped` voice-room coverage, then close it with
+`request_refused` (`withdrawn`). For a retained closed request, applying `request_withdrawn`
+sets its disposition to Withdrawn without reopening work. Keep the original closing entry,
+receipt and deadline, and all store outcomes as historical facts. Do not undo any action,
+repeat any store step or write a second closing entry. Apply at most one withdrawal per
+request id, ordered by J; duplicates create neither another stop nor another response.
+The withdrawal response says the request was withdrawn and reports work already done.
+It does not say work was undone or that an earlier reply was recalled. No new destructive
+work starts, by hand or by bot. A later request needs a new id, receipt and confirmation;
+any active hold still applies. For the GDPR reviewer: replay of earlier authorised work,
+and this closure and response (items 56 and 58).
 
 This covers the profile step, the other local stores, and the local half of an external step.
 An owner's removal of audit-queue entries is made through the restricted operator surface and
@@ -586,16 +593,28 @@ change the mark. Then the mark is raised if it can move (8.3).
 | `response_contact_verified` | a contact is verified (8.8) | verified: basis, version, codes |
 | `request_completed` | every in-scope item is final (6.1) | Completed, times, per-store outcomes |
 | `request_refused` | the request is closed as Refused | Refused, times, reason code |
-| `request_withdrawn` | verified withdrawal | permanent stop on the request id |
+| `request_withdrawn` | verified withdrawal | permanent stop; Withdrawn if already closed |
 | `hold_placed` | owner places a hold | active hold and affected releases invalidated |
 | `hold_lifted` | owner lifts that placement | hold ended; releases stay invalidated |
 | `response_intent` | just before the final response is sent | delivery pending |
 | `response_outcome` | after the send, or by the owner | the delivery result |
 
-The final response (6.1, or the refusal) is sent once, in this order: the closing entry
-(`request_completed` or `request_refused`) and its transaction; `response_intent`; one send
-through the verified response contact in the sealed route record (8.8); `response_outcome`.
-With no usable verified response contact nothing is sent and the response is held (8.8).
+The final response uses this order: its disposition entry and transaction; `response_intent`;
+one send through the verified response contact (8.8); `response_outcome`. Identify each
+response by request id plus the disposition sequence (`request_completed`, `request_refused`,
+or a superseding `request_withdrawn`). Put this key in both delivery entries and in the
+private reply. An ordinary response intent needs rule 9 admission under J and no superseding
+withdrawal. A verified withdrawal's own response does not require admission.
+
+If a closure is superseded before its response intent, omit that ordinary response. If the
+intent exists, admit the actual ordinary send separately under J through rule 9, including
+any permitted owner retry. Check for supersession again. Once admitted, a live attempt may
+finish, but a crash never authorises starting it again. Settle a superseded, unstarted send
+as `not_deliverable` (`superseded`); if in flight or uncertain, settle its outcome before the
+withdrawal response, without retrying the ordinary send. The withdrawal response is owed even
+if the old reply was delivered. An old response's outcome cannot settle the new one.
+With no usable verified response contact nothing is sent. Section 8.8 still governs the
+route-record limit; no contact is guessed and a superseding stop does not extend the limit.
 `delivered` and `not_deliverable` are final. `not_delivered` and `uncertain` are not final
 and go to the owner; they cannot stay open past the route-record limit (8.8, outstanding
 response).
@@ -628,10 +647,10 @@ never the journal and never an intake contact.
 
 A final response with `response_intent` but no final outcome is never sent again
 automatically. In `live` the bot first looks in its own DM channel with the recipient for a
-message quoting the request id; if found it writes `delivered`. Otherwise, and for every
+message quoting the delivery key; if found it writes `delivered`. Otherwise, and for every
 response not sent by bot DM, it is listed for the owner, who checks (for example the mailbox's
 sent items) and records the outcome as an attestation. The owner sends again only after
-that check shows it was not delivered.
+that check shows it was not delivered and the disposition has not been superseded.
 
 ### 8.3 What the high-water mark means
 
@@ -1188,9 +1207,10 @@ in those modes: it applies existing journal entries and does not authorise new w
 **Request journal.** The restricted, owner-only record of each request: request id, route
 kind (the contact itself is only in the sealed route record, 8.8), receipt, due, reminder
 and decision times, confirmations, approving operator, plan version,
-per-store outcome, delivery result and any extension. Kept while the request is open and for
-`DSR_JOURNAL_RETENTION_DAYS` (proposed 365) after it closes. Reads are logged. For the GDPR
-reviewer: the period.
+per-store outcomes, delivery results and any extension. Kept while open or while any
+response outcome is still owed, and for `DSR_JOURNAL_RETENTION_DAYS` (proposed 365) after
+original closure. Removal also requires the stop gate in 8.10 rule 9. Reads are logged.
+For the GDPR reviewer: the period.
 
 Ordinary logs hold only coarse event names, stable outcome codes and service totals. They
 never hold ids, codes or digests, addresses, message text, per-member counts, reasons,
@@ -1287,15 +1307,18 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
   (receipt time, route kind, home server id and stated kind it holds; subject token from the
   user id for the bot routes, else `unknown`), and raises the request to the owner because
   no reply was sent. The request then follows 8.9 rule 7.
-- **Request id.** Every response to the member quotes the request id (random, not the
-  reference code), so a delivery can be checked without reading content (8.2).
-- **Deleted.** From both copies once the request is closed and its `response_outcome` is
-  final (`delivered` or `not_deliverable`) and settled (8.3). After that a restore needs no
-  contact: the journal already records how the response ended. An erasure request does not
-  delete its own route record before its response is final, because the record is needed
-  to send it. The record is never kept longer than `DSR_ROUTE_RECORD_MAX_DAYS` after the
-  request closes (proposed 90; never more than `DSR_JOURNAL_RETENTION_DAYS`). For the GDPR
-  reviewer: keeping a contact outside the database until the response is final.
+- **Request id.** Every response quotes the request id (random, not the reference code).
+  Final responses also quote the disposition sequence so delivery checks cannot confuse
+  an earlier closing reply with a withdrawal update (8.2).
+- **Deleted.** From both copies once the request is closed and all owed delivery outcomes
+  are final (`delivered` or `not_deliverable`) and settled (8.3). A later withdrawal can
+  create an update after removal of the record; use fresh contact verification as
+  below if within the original limit, or record `route_expired` without sending. A restore
+  does not reconstruct a deleted contact. An erasure request does not delete its own
+  route record before its owed responses are final, except at the route-record limit.
+  Never keep the record beyond `DSR_ROUTE_RECORD_MAX_DAYS` from the original closure
+  (proposed 90; never more than `DSR_JOURNAL_RETENTION_DAYS`). For the GDPR reviewer:
+  keeping a contact outside the database until the response is final.
 - **No verified response contact.** A response (receipt reply, scope summary, progress,
   refusal or final response) for a request with no usable verified response contact is held
   as `contact_unverified` and raised to the owner. It is never sent to the intake contact.
@@ -1308,9 +1331,9 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
   it by a check (8.2) or by recording `not_deliverable` with a reason code. If it is still
   not final at the limit, the bot writes `response_outcome` `not_deliverable` with reason
   code `route_expired`, raises it to the owner, and only then deletes the route record. It
-  is never recorded as `delivered`. The request stays Completed or Refused and its request
-  journal entry shows that the response was not delivered; the member can still ask for the
-  status by route 1 or 2, or open a new request.
+  is never recorded as `delivered`. The request keeps its disposition (Completed, Refused
+  or Withdrawn) and its journal shows that the response was not delivered. The member can
+  still ask for status by route 1 or 2, or open a new request.
 - **Missing or unreadable record** (a fault: it must exist from receipt to the final
   delivery outcome; checked at start-up and before each send). The response for that
   request is held as `route_unavailable` and raised to the owner; it is an outstanding
@@ -1469,9 +1492,10 @@ transaction has ended, so no step holds D while it appends.
    performing a manual destructive item must use the same admission and intent boundary;
    an item without that boundary stays unresolved.
    - `request_withdrawn` and `request_refused` block new destructive intents for their
-     request as soon as written. Check completion and withdrawal under the same J: a
-     withdrawal applies only to a still-open request, and an earlier withdrawal blocks
-     completion. Reconciliation and non-destructive `stopped` coverage remain allowed.
+     request as soon as written. Under J, an earlier withdrawal blocks ordinary closure;
+     a verified withdrawal after ordinary closure supersedes the disposition (8.2). A
+     closing entry alone never makes a stop inapplicable. Reconciliation and
+     non-destructive `stopped` coverage remain allowed.
    - A `hold_placed` entry blocks deletion for its key as soon as written. A lift must
      reference the current, applied placement; while the lift is unapplied, the key stays
      blocked. Once the lift is applied, only a fresh release for that store, issued after
@@ -1594,9 +1618,14 @@ transaction has ended, so no step holds D while it appends.
      If admission wins the race, it permits only the single append or release already in
      flight under J, not a batch or a future retry. If publication wins, no new such work
      is admitted. J still orders durable stops and intents, and a stop can be written while
-     the gate is paused. `request_completed` and any closure not already ordered by a
-     durable stop also require admission under J, so a missing stop cannot lose an open
-     request through closure. Applying an existing closure during replay is not admission.
+     the gate is paused. Ordinary closure and its first response intent require admission
+     too. Admission is not a finality boundary: if closure was admitted, then a withdrawal
+     publishes before the append, closure may still be journaled. After verification, append
+     and apply `request_withdrawn` against the same id even if closure won J. Apply in journal
+     order; no clock comparison or lost in-memory order can disqualify a verified withdrawal
+     of a retained request. A verified withdrawal received after actual closure is treated
+     the same, without reversing work (proposal for Ava, section 12).
+     Applying an existing closure during replay is not admission, nor authority to send.
    - **Timeout or failed write.** Keep each pending stop until verified and durably
      recorded and applied, or positively shown invalid or inapplicable. A canceled task,
      timeout, inaccessible proof or failed verification service does not clear it. If J
@@ -1620,6 +1649,16 @@ transaction has ended, so no step holds D while it appends.
      if this handoff cannot be guaranteed.
      A verified stop is re-entered for its original request or hold key and applied via
      rule 3, using its evidenced receipt time; never guess a request id, store or time.
+     If closure survived but the withdrawal did not, replay closure as history, hold
+     new ordinary response attempts, then record and apply the recovered withdrawal.
+     If both survived, replay in sequence and do not record the stop twice. Neither
+     path undoes a store action (8.2).
+   - While paused or a stop is pending, do not prune journal entries or request rows.
+     Serialize their removal under J with admission under this gate; an admitted removal
+     may finish only for entries already eligible under 8.6 or 8.7. A stop found during
+     recovery with missing target evidence is unresolved, not inapplicable, unless the
+     owner can prove the target was outside retention before the stop arrived.
+   - **Clearance conditions.**
      If a source is missing, incomplete or cannot prove coverage, or a known stop cannot
      be resolved, global pause stays on. A missing interaction receipt or a request for
      members to resend is not evidence that no stop arrived. Fresh consent does not
@@ -1901,6 +1940,9 @@ range. The list below names each of them and every other judgement in this contr
     can remain paused, and fresh confirmation/release after recovery. Review the risk of
     an unusable stop route and the decision not to persist new content or identifiers.
     The response clock keeps running and the pause does not make profile data holdable.
+58. Withdrawal at or after closure (8.2, 8.10 rule 9): review superseding a retained
+    closure without reversing work, the separate delivery key and possible update,
+    retained history, the pruning pause and the unchanged contact limit.
 
 ## 12. Open decisions for Ava
 
@@ -1974,6 +2016,10 @@ range. The list below names each of them and every other judgement in this contr
 - Confirm the recovery pause (8.10 rule 9, GDPR review item 57). Choose which stop routes
   can prove continuity without storing message content, and approve leaving destructive
   processing disabled when the owner cannot establish that a stop was not lost.
+- Approve the proposed withdrawal policy for retained closed requests (GDPR review item 58):
+  the verified stop supersedes the disposition even if closure was already appended, and an
+  already delivered reply may be followed by one withdrawal update. No completed work is
+  undone. Do not enable this closure policy without Ava's decision.
 
 ## 13. Out of scope
 

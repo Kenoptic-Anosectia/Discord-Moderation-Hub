@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 23 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 24 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -290,8 +290,13 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   **Unrecorded stops.** A candidate withdrawal or hold placement pauses new destructive
   data-request work before it waits for the journal lock. A timeout does not clear it.
   Every start or restore begins with that work paused, even with a healthy journal, since
-  a crash can lose a stop before the first write or on both copies. Reconcile earlier
-  intents as above. Resume only after the owner reconciles the source records without
+  a crash can lose a stop before the first write or on both copies. A verified withdrawal
+  of a retained request still applies if an admitted closure was written first, live or
+  after recovery. Keep the closure and store outcomes as history; do not undo work. Hold
+  new ordinary final sends during recovery. The withdrawal response replaces an unsent
+  ordinary response or updates a delivered reply, with separate delivery keys (policy 8.2).
+  Do not prune request or journal rows during the pause or while a stop is pending. Reconcile
+  earlier intents as above. Resume only after the owner reconciles the source records without
   gaps and applies all verified stops; if evidence is missing, stay paused. Resumed work
   needs fresh confirmation and any required fresh release. The response clock keeps
   running; no new contact or message data is retained for the pause. See policy 8.10
