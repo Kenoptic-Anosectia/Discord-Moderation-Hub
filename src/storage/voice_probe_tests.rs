@@ -153,6 +153,8 @@ fn voice_probe_identity_changes_when_header_changes_at_same_size_and_mtime() {
     let path = fixture.db();
     drop(current(&path, false));
     let before = super::snapshot(&path).unwrap();
+    assert!(before.is_some());
+    assert!(before == super::probe_with_identity(MigrationFamily::Core, &path).0);
     let metadata = fs::metadata(&path).unwrap();
     let writer = Connection::open(&path).unwrap();
     writer.execute_batch("PRAGMA user_version = 1").unwrap();

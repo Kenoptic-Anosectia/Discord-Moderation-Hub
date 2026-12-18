@@ -854,6 +854,12 @@ impl ProbeRefusal {
     }
 }
 
+impl std::fmt::Display for ProbeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
 /// Outcome for one inventory row.
 #[allow(dead_code)] // No startup caller yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1102,6 +1108,16 @@ fn core_verdicts(conn: &Connection, entries: &[&MigrationInventoryEntry]) -> Pro
                 .map(|row| &row[1])
                 .collect();
             match stored.as_slice() {
+                [] if match entry.feature {
+                    "jobs" => has_table(&tables, "jobs"),
+                    "voice_rooms" => ["voice_rooms", "voice_room_deputies"]
+                        .iter()
+                        .any(|name| has_table(&tables, name)),
+                    _ => false,
+                } =>
+                {
+                    Verdict::refused(ProbeRefusal::UnversionedSchema, None, latest)
+                }
                 [] => Verdict::new(ProbeStatus::Pending, Some(0), latest),
                 [Value::Integer(v)] => match u32::try_from(*v) {
                     Ok(v) => compare_version(v, latest, entry),
@@ -1208,13 +1224,15 @@ enum Journal {
     Wal,
 }
 
-/// Length and modification time of the file and of each sidecar, never their contents.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Snapshot {
+/// Opaque observation of a store: sizes, modification times and a main-file prefix digest.
+/// Equality is a change detector, not an exclusive lock or proof of filesystem identity.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProbeIdentity {
     files: [Option<(u64, Option<std::time::SystemTime>)>; 4],
+    header_digest: [u8; 32],
 }
 
-impl Snapshot {
+impl ProbeIdentity {
     const MAIN: usize = 0;
     const WAL: usize = 1;
     const SHM: usize = 2;
@@ -1232,7 +1250,8 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// `Ok(None)` when the file is missing. A directory or an unreadable entry is a refusal.
-fn snapshot(path: &Path) -> Probed<Option<Snapshot>> {
+fn snapshot(path: &Path) -> Probed<Option<ProbeIdentity>> {
+    use std::io::Read;
     let stat = |p: &Path| -> Probed<Option<(u64, Option<std::time::SystemTime>)>> {
         match std::fs::metadata(p) {
             Ok(meta) if meta.is_file() => Ok(Some((meta.len(), meta.modified().ok()))),
@@ -1244,13 +1263,20 @@ fn snapshot(path: &Path) -> Probed<Option<Snapshot>> {
     let Some(main) = stat(path)? else {
         return Ok(None);
     };
-    Ok(Some(Snapshot {
+    let mut prefix = Vec::with_capacity(4096);
+    std::fs::File::open(path)
+        .and_then(|file| file.take(4096).read_to_end(&mut prefix))
+        .map_err(|_| ProbeRefusal::Unreadable)?;
+    let mut header_digest = [0; 32];
+    header_digest.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, &prefix).as_ref());
+    Ok(Some(ProbeIdentity {
         files: [
             Some(main),
             stat(&sidecar(path, "-wal"))?,
             stat(&sidecar(path, "-shm"))?,
             stat(&sidecar(path, "-journal"))?,
         ],
+        header_digest,
     }))
 }
 
@@ -1319,19 +1345,21 @@ fn immutable_uri(path: &Path) -> Probed<String> {
     Ok(uri)
 }
 
+type IdentifiedVerdicts = (Option<ProbeIdentity>, Vec<Verdict>);
+
 /// Read every inventory row of `family` from the file, or `None` when it is missing.
 fn read_store(
     family: MigrationFamily,
     path: &Path,
     entries: &[&MigrationInventoryEntry],
-) -> Probed<Option<Vec<Verdict>>> {
+) -> Probed<Option<IdentifiedVerdicts>> {
     let Some(before) = snapshot(path)? else {
         return Ok(None);
     };
-    let mode = read_journal_mode(path, before.len(Snapshot::MAIN).unwrap_or(0))?;
-    let wal = before.len(Snapshot::WAL);
-    let shm = before.len(Snapshot::SHM);
-    let journal = before.len(Snapshot::JOURNAL);
+    let mode = read_journal_mode(path, before.len(ProbeIdentity::MAIN).unwrap_or(0))?;
+    let wal = before.len(ProbeIdentity::WAL);
+    let shm = before.len(ProbeIdentity::SHM);
+    let journal = before.len(ProbeIdentity::JOURNAL);
     let log_has_data = wal.is_some_and(|n| n > 0);
     let ambiguous = match mode {
         // A leftover log with no shared-memory index cannot be read without recovery,
@@ -1350,11 +1378,11 @@ fn read_store(
     let conn = open_read_only(path, immutable)?;
     let verdicts = read_verdicts(&conn, family, entries)?;
     drop(conn);
-    if immutable && snapshot(path)?.as_ref() != Some(&before) {
-        // Without locks a writer could have raced the read; do not trust it.
+    let quiescent = wal.is_none() && shm.is_none() && journal.is_none();
+    if (quiescent || immutable) && snapshot(path)?.as_ref() != Some(&before) {
         return Err(ProbeRefusal::ChangedDuringProbe);
     }
-    Ok(Some(verdicts))
+    Ok(Some((quiescent.then_some(before), verdicts)))
 }
 
 /// Classify the store at `path` as absent, current, pending or refused, per inventory row.
@@ -1367,12 +1395,25 @@ fn read_store(
 /// copies; no startup caller exists yet.
 #[allow(dead_code)] // No startup caller yet.
 pub fn probe(family: MigrationFamily, path: &Path) -> Vec<ProbeReport> {
+    probe_with_identity(family, path).1
+}
+
+/// Add a comparison token for an observed existing store without sidecars.
+/// No token is issued for an absent file, a file-level refusal or a store with sidecars.
+pub fn probe_with_identity(
+    family: MigrationFamily,
+    path: &Path,
+) -> (Option<ProbeIdentity>, Vec<ProbeReport>) {
     let entries: Vec<&MigrationInventoryEntry> = MIGRATION_INVENTORY
         .iter()
         .filter(|entry| entry.family == family)
         .collect();
+    let mut identity = None;
     let verdicts = match read_store(family, path, &entries) {
-        Ok(Some(verdicts)) if verdicts.len() == entries.len() => verdicts,
+        Ok(Some((observed, verdicts))) if verdicts.len() == entries.len() => {
+            identity = observed;
+            verdicts
+        }
         Ok(Some(_)) => {
             vec![Verdict::refused(ProbeRefusal::UnknownLayout, None, None); entries.len()]
         }
@@ -1385,7 +1426,7 @@ pub fn probe(family: MigrationFamily, path: &Path) -> Vec<ProbeReport> {
             .map(|e| Verdict::refused(reason, None, latest_u32(e)))
             .collect(),
     };
-    entries
+    let reports = entries
         .iter()
         .zip(verdicts)
         .map(|(entry, verdict)| ProbeReport {
@@ -1396,7 +1437,8 @@ pub fn probe(family: MigrationFamily, path: &Path) -> Vec<ProbeReport> {
             to: verdict.to,
             destructive: verdict.destructive,
         })
-        .collect()
+        .collect();
+    (identity, reports)
 }
 
 #[cfg(test)]

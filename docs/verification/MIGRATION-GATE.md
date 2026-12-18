@@ -93,11 +93,22 @@ How it stays read-only:
   empty file refuses with `ambiguous_wal`. Otherwise SQLite's own reader decides, and an error from
   it refuses.
 
-Honest limits: the probe cannot tell that a core feature's tables exist without a version row, and
-it does not run an integrity check. When a `-shm` exists, whether live or left by a crash, SQLite's
-own reader runs and may update that index; no test covers a crash leftover pair. Tests prove byte,
-mtime and directory equality only on quiescent synthetic fixtures. A real store must be probed as a
-restored copy, never in place.
+Slice P is **incomplete; synthetic only**. Quiescent current jobs/voice fixtures in rollback and WAL
+mode preserve file bytes, modification times and directory entries. The scoped orphan check refuses
+`jobs`, `voice_rooms` or `voice_room_deputies` tables with no matching feature marker, even if a
+companion has a version. It does not validate every feature's tables or run an integrity check.
+
+`probe_with_identity` returns an opaque comparison token for a successfully read, existing file
+without sidecars. The token compares file length, modification time and SHA-256 of the first 4096
+bytes. This bounded read covers the SQLite header and detects header changes even if size and time
+match. It is not a full-file digest, proof of file-object identity, or a substitute for rechecking
+versions and layout under writer exclusion. An absent file, file-level refusal or any sidecar
+produces no token.
+
+The paired WAL/SHM path is **not** safe: synthetic snapshots detect `-shm` byte changes with a live
+connection and timestamp changes with a copied leftover pair. These cases are still failing tests;
+open flags on the main file do not prevent the SQLite WAL reader from changing the shared index.
+No startup integration, executor, real-file run or operational safety claim is made.
 
 ## Approval grammar (implemented, unwired)
 
