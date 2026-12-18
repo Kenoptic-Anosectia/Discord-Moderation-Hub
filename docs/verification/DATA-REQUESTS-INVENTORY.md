@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 27 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 28 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -338,8 +338,11 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   does not depend on the bot running: a separate scheduled route sweep removes each record
   by its deadline, read from a content-free expiry marker, without the key or the journal.
   If neither the sweep nor the bot can run, or a copy cannot be written, removal is late.
-  Each removal is journaled with its time and actor; the marker is deleted only after that
-  evidence is durable, so a crash or failed log write after deletion still leaves a trace,
+  The bot and the sweep remove a copy one at a time, under a shared per-copy lock, each
+  writing a line before deleting; only a line proving its own deletion names the actor,
+  otherwise the actor is unknown. Each removal is journaled with its time or bounds; the
+  marker is deleted only after that evidence is durable, so a crash or failed log write
+  after deletion still leaves a trace,
   journaled with time bounds or as unknown (never a guessed time) and raised to the owner,
   as is any late removal. For the GDPR reviewer (policy 8.8, review item 60), including
   storage snapshots of the route files. If

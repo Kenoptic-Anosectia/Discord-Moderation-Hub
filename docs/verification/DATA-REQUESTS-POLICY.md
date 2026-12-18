@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 27 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 28 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -1075,9 +1075,10 @@ apply every entry above M, in order:
   rule 9. A `response_intent` with no outcome is `uncertain` and goes to the lookup or the
   owner (8.2); the response is never resent. A response whose route-record limit has passed
   gets its final outcome now (8.2 delivery attempts rule 5) and its record is deleted if
-  still present. Before any handler runs, the route sweep's log files are imported, a
-  marker with no record is journaled with the evidence it has, and only then are missing
-  markers rewritten from the journal (8.8, expiry when the bot is not running, items 1, 4).
+  still present. Before any handler runs, the sweep's and the bot's route log files are
+  imported, a marker with no record is journaled with the evidence it has, and only then
+  are missing markers rewritten from the journal (8.8, expiry when the bot is not running,
+  items 1, 4).
 
 Then M is raised (8.3). Every replayed or rolled-forward change acts only on the rows its
 intent's selector names (8.6), never on a wider set. Replay and rolling forward finish before
@@ -1438,56 +1439,89 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
   2. **Route sweep.** A separate small program that the host's task scheduler starts every
      `DSR_ROUTE_SWEEP_INTERVAL_MINUTES` (proposed 60), whether or not the bot runs. Its
      only inputs are the two `routes` directories; it uses no key, database, journal or
-     witness, and no lock that the bot takes (8.10). Runs never overlap: a run takes an
+     witness, and none of the locks S, J or D (8.10). Runs never overlap: a run takes an
      exclusive file lock `sweep.lock` on each copy and exits if another run holds it; the
-     bot never takes it. For each marker whose deadline falls before its next scheduled run
-     (now plus one interval) it removes that copy in the order of item 4. Each run writes
-     its own log file on each copy and rewrites a `sweep-heartbeat` file. It never opens a
+     bot never takes it. The only lock it shares with the bot is the per-copy `delete.lock`
+     of item 4. For each marker whose deadline falls before its next scheduled run (now
+     plus one interval) it removes that copy in the order of item 4. Each run writes its
+     own log file on each copy and rewrites a `sweep-heartbeat` file. It never opens a
      record. The scheduler entry is [OWNER TO SUPPLY]; card C builds the program and its
-     tests, including a crash at every step of item 4.
+     tests, including a crash at every step of item 4 and a bot removal racing a sweep run.
   3. **With the bot running.** The bot keeps its own removal at the limit (8.2 delivery
      attempts rule 5). By the settings constraint (section 5) the sweep removes a record
      only after its send cutoff, when no send can use it. A record gone after its cutoff
      is an expected removal, not a fault; rule 5 outcomes are still written at the limit.
-     The bot and the sweep may both delete one file; a file already gone counts as removed.
+     The bot and the sweep never remove the same copy at the same time: each removal runs
+     under that copy's `delete.lock` (item 4). A record found already gone is recorded as
+     `found_absent`, never as a removal by the actor that found it.
   4. **Evidence, made durable before the marker goes.** Each removal is journaled as
-     `route_record_deleted`: request id, copy, removal time or bounds, actor (`bot`,
-     `sweep` or `unknown`) and lateness; no contact. The time or actor is never guessed.
-     - *Sweep order, per copy:* (a) append a `removing` line (request id, copy, deadline,
-       run id, UTC time) to its run log and flush it; (b) delete the record, flush the
-       directory and check the record is gone; (c) append a `removed` line with the time it
-       was seen gone, and flush it; (d) delete the marker. Each line carries a checksum; a
-       torn or bad line is not evidence. If the log cannot be written at (a) or (c), the
-       sweep still deletes a due record (the limit comes first) but keeps the marker.
-     - *Bot order:* delete the record, append the entry under J (8.10), then delete the
-       marker. If J is not free by the limit, the record is still deleted on time
-       (8.2 delivery attempts rule 5) and the marker stays until the entry is appended.
-     - *Marker with no record* (a crash or failed log write after (b), or the bot's crash
-       before its entry): the next sweep run appends a `found_absent` line (request id,
-       copy, deadline, time found) and only then deletes the marker; the bot at start
-       appends the entry itself and then deletes the marker. Such an entry has actor
-       `unknown`, latest time = when found, and earliest time = the matching `removing`
-       line's time if one is held, otherwise unknown.
+     `route_record_deleted`: request id, copy, generation, removal time or bounds, actor
+     (`bot`, `sweep` or `unknown`) and lateness; no contact. The time and actor are never
+     stated more precisely than the lines below prove.
+     - *Generation.* Each write of a record (at receipt, or again before the send cutoff,
+       item 1) raises a generation number held in its marker. Every line names it, and
+       only lines of the same request, copy and generation are used together.
+     - *One remover at a time.* Each copy has a file lock `delete.lock`. The bot and the
+       sweep take it for one record at a time and hold it only for steps (a) to (c)
+       below. The bot never holds or waits for it while holding S, J or D, and takes none
+       of them while holding it; the sweep takes it inside `sweep.lock`. The wait is
+       bounded (a card C constant of at most 10 seconds); an actor that does not get it
+       removes nothing on that pass and retries (item 6). The operating system releases
+       it when its holder dies. Only these two actors delete route files; a removal
+       outside this protocol (by hand, lost storage) is not supported and can only be
+       journaled as `evidence_lost` or with the bounds the lines allow.
+     - *Removal order, the same for both actors, per copy, under `delete.lock`:* (a) check
+       that the record is present; if it is, append a `removing` line (request id, copy,
+       generation, deadline, actor, run or boot id, UTC time) to the actor's own log and
+       flush it. The line proves the record was present at that time. (b) Delete the
+       record, flush the directory and check it is gone. (c) Append a `removed` line with
+       the time it was seen gone, flush it, and release the lock. (d) The bot appends its
+       entry under J (8.10); the marker is deleted only once a durable `removed` or
+       `found_absent` line, or the entry, names that copy. If the record is already
+       absent at (a), the actor appends a `found_absent` line (time found) instead,
+       deletes nothing and releases the lock. Each line carries a checksum; a torn or bad
+       line is not evidence.
+     - *Actor and bounds.* Only a `removed` line names an actor (`bot` or `sweep`): that
+       actor saw the record present and its own delete succeeded while it held the lock.
+       Its bounds are its `removing` and `removed` times. Every other entry has actor
+       `unknown`; its latest time is the earliest `found_absent` time, and its earliest
+       time is the latest `removing` time of that copy and generation held from either
+       actor (the record was present then, and nobody else could delete it before that
+       holder released the lock), otherwise unknown. A `found_absent` time is never used
+       as an earliest time, and a line of one actor is never read as proof of the
+       other's removal.
+     - *Log files.* The sweep appends to `sweep-log/<run id>.part` and the bot to
+       `bot-log/<boot id>.part` on each copy. Neither needs J, so a stalled journal never
+       holds a removal (8.2 delivery attempts rule 5). If an actor cannot write its log
+       at (a), a record due at its limit is still deleted (the limit comes first) without
+       a `removing` line and its marker is kept; a removal before the limit waits for the
+       log. Each file ends with an `end` line and is renamed to `.log` when its writer
+       closes it. The bot at start (only one bot process runs) renames its own leftover
+       `.part` files to `.log` unchanged; a sweep run, holding `sweep.lock`, does the same
+       for leftover sweep files.
+     - *Example, the bot and the sweep racing:* the bot deletes a record and crashes
+       before its entry; its `removing` line is durable. The sweep then finds the record
+       absent and writes `found_absent`. The entry has actor `unknown`, earliest time the
+       bot's `removing` time and latest time the sweep's `found_absent` time, so an
+       on-time bot removal is at worst `possibly_late`, never `late`. If the bot crashed
+       after (c) instead, its `removed` line names it and gives exact bounds.
      - *Nothing left:* a closed request with no entry for a copy whose record, marker and
        log lines are all gone (for example lost storage) gets an entry with time and actor
        `unknown`, reason `evidence_lost`.
-     - *Lateness:* exact times give the hours after the deadline; bounds give `late` when
-       the earliest time is after the deadline, `possibly_late` when only the latest time
-       is, otherwise on time. `late`, `possibly_late` and every unknown time raise
-       `dsr_route_evidence_incomplete` or the lateness to the owner.
-     - *Log files and import:* each run appends only to its own file
-       `sweep-log/<run id>.part` on that copy, ends it with an `end` line and renames it to
-       `<run id>.log`. A new run, holding `sweep.lock`, first renames any leftover `.part`
-       file (from a crashed run, since no run holds the lock) to `.log` unchanged. The bot
-       reads only `.log` files, so a file it reads is never written again. Under J it
-       appends the entries, flushes them to both journal copies and the witness (8.10
-       rule 1), and only then deletes a `.log` file, once every line in it is reflected in
-       an entry (a `removing` line counts once its copy's entry exists). A crash between
-       the append and the file deletion imports the file again; entries are de-duplicated
-       by request id, copy, run id and line. More exact evidence that arrives later (for
-       example a renamed `.part` file) is appended as a new entry for the same request and
-       copy; the latest is the record and earlier ones stay as history. Import runs when the
-       bot next holds J and at every start, before any handler.
+     - *Lateness:* bounds give `late` when the earliest time is after the deadline, on
+       time when the latest time is not, and `possibly_late` otherwise. `late`,
+       `possibly_late` and every unknown time raise `dsr_route_evidence_incomplete` or the
+       lateness to the owner. Bounds assume the host clock was not set back (item 6).
+     - *Import.* The bot reads only `.log` files, so a file it reads is never written
+       again. Under J it appends the entries, flushes them to both journal copies and the
+       witness (8.10 rule 1), and only then deletes a `.log` file, once every line in it is
+       reflected in an entry (a `removing` line counts once its copy's entry exists). A
+       crash between the append and the file deletion imports the file again; entries are
+       de-duplicated by request id, copy, generation, actor, run or boot id and line. An
+       entry is computed from all lines held for that copy and generation; lines that
+       arrive later (for example a renamed `.part` file) give a new entry for the same
+       request and copy; the latest is the record and earlier ones stay as history.
+       Import runs when the bot next holds J and at every start, before any handler.
   5. **Sweep health.** At start and once a day the bot checks both heartbeats. One older
      than two intervals, or missing, raises `dsr_route_sweep_stale` to the owner.
      Proposal: `DSR_MODE=live` does not start without a fresh heartbeat on both copies.
@@ -1498,8 +1532,8 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
      raises `dsr_route_delete_failed` to the owner. A crash at any step of item 4 is
      repaired by the next run or start: the record is removed if present, and the marker
      stays until evidence of that copy's removal is durable. Host time is UTC: a clock set
-     back delays removal; a clock set forward removes early, and the response is closed
-     under rule 5.
+     back delays removal and can make the bounds of item 4 wrong; a clock set forward
+     removes early, and the response is closed under rule 5. For the GDPR reviewer.
   7. **What is and is not guaranteed.** While the sweep runs at least once per interval,
      each copy is removed no later than its deadline, whether or not the bot runs. If the
      host is down, or the sweep and the bot are both stopped or failing, or a copy's
@@ -1627,7 +1661,8 @@ never wait for each other forever.
 The bot runs as one process and is the only writer while it runs; the offline operator
 commands (8.4, 8.5) run only while the bot is stopped. The route sweep (8.8) is not an
 operator command: it takes none of the locks below (only its own `sweep.lock`, which the bot
-never takes), touches only expired route files, their markers and its own log files, and
+never takes, and the per-copy `delete.lock` of 8.8, never held with S, J or D), touches
+only expired route files, their markers and its own log files, and
 may run while the bot runs. Three kinds of lock are used:
 
 | Lock | What it is | What it guards |
@@ -2141,7 +2176,11 @@ range. The list below names each of them and every other judgement in this contr
     its deadline whether or not the bot runs; the `route_record_deleted` evidence; `live`
     needing a fresh sweep heartbeat; and the stated outage exception: when neither the
     sweep nor the bot can run, or a copy cannot be written, removal is late and the delay
-    is journaled. Evidence is made durable before a marker is deleted; when it is lost
+    is journaled. The bot and the sweep remove a copy only under its `delete.lock`, each
+    writing a `removing` line first; only a `removed` line names the actor, and other
+    removals are journaled with actor `unknown` and bounds from those lines (bounds
+    assume the host clock was not set back). Evidence is made durable before a marker is
+    deleted; when it is lost
     (a crash or failed log write after deletion, lost storage) the entry records bounds or
     an unknown time and actor and the owner is told, rather than a guessed time; a due
     record is deleted even when its evidence cannot be written; content-free markers and
@@ -2232,7 +2271,8 @@ range. The list below names each of them and every other judgement in this contr
 - Confirm the route-record expiry rules (8.8, GDPR review item 60): a separate scheduled
   route sweep (supply the scheduler entry), its interval, that `live` needs a fresh sweep
   heartbeat, the outage exception when neither the sweep nor the bot can run, and that a
-  removal whose evidence was lost is journaled with bounds or as unknown. Confirm
+  removal whose evidence was lost, or that the other actor may have made, is journaled
+  with actor `unknown` and bounds or as unknown. Confirm
   that no storage snapshot keeps the `routes` directories longer than the limit.
 
 ## 13. Out of scope
