@@ -1,51 +1,378 @@
-# DSR1 data-subject request policy (pure core)
+Contract version: DSR-CONTRACT 2 (2026-12-18). Cards B to I cite this line. Any change to a
+value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
-Status: decision logic only, ships OFF (`DSR_MODE=off`). A later runtime card does
-the real reads and deletes. Source: LATER.md "DSR1 DATA-SUBJECT REQUEST TOOLS".
+# Data requests: policy contract
+
+This file and `DATA-REQUESTS-INVENTORY.md` are the single contract for data requests: what a
+member can ask for, how the bot checks who is asking, the clock, what is kept, the deletion
+record and the private messages. The inventory file holds the per-store tables. Later code
+cards build against this contract and do not choose these values themselves.
+
+Status: contract only. Nothing here registers a command, sends a message, reads a real store
+or deletes anything. The feature ships OFF (`DSR_MODE=off`). Today's code implements the older
+version 1 rules; section 10 lists every gap and the card that closes it.
+
+Sources: the data-request design (`design/w8/dsr-dm/DSR-DM-DESIGN.md`), the owner decisions
+for data requests, profiles and starboard controls (the starboard Corrections section applies),
+and the W8 owner decisions (Q4 amendment). Those files live outside this repository.
 
 ## Not a legal claim
 
-Every number below is a SETTING with a default. None is a legal position. The lawyer
-review (A3) is pending and the privacy notice must not quote these until it lands.
-GDPR gives one month; 30 days is a default to be confirmed by the lawyer.
+Nothing in this file says the bot meets a legal requirement. Every number is a setting with a
+proposed default. Legal judgements are marked **for the GDPR reviewer** and are collected in
+section 11. The privacy notice must not quote these values until that review is done.
 
-## Settings (`DSR_*`, bad value names the KEY only, unknown mode reads off)
+## 1. In plain words
 
-- `DSR_MODE` off|shadow|live, default off. Off plans nothing (inert); shadow builds
-  the plan but `applies()` is false; only live applies.
-- `DSR_DEADLINE_DAYS` default 30, 7..=90.
-- `DSR_REMINDER_DAYS_BEFORE` default 7, 1..=30, and not above the deadline.
-- `DSR_EXPORT_MAX_ROWS_PER_STORE` default 100_000, 100..=10_000_000.
-- `DSR_OPT_OUT_DEFAULT_SCOPE` stats|levels|both, default both.
+- A member, or a former member, can ask for a copy of their data and for their non-critical
+  data to be deleted. They do not have to come back, appeal, or make a new account.
+- Moderation cases and tickets are critical records. They are kept, and the member is told
+  what was kept and why.
+- The answer is due within one calendar month of receipt, not a fixed number of days.
+- After a deletion the bot keeps only a short record that a request arrived and was carried
+  out: times and store names, never content.
+- The bot sends at most one private message per event (join, bot kick or ban, departure),
+  each with a reference code. It never retries and never messages members in bulk.
 
-## Requests
+## 2. Request types and who may ask
 
-Received -> Verified -> InProgress -> Completed; any open state -> Refused. Completed
-and Refused are terminal. `due_at = received_at + deadline` (saturating). Timing:
-at or after the reminder start = ReminderDue, exactly at due still ReminderDue, one
-second later Overdue. Completed/refused never Overdue; a future `received_at` is
-Blocked(clock).
+| Request | Member for self | Owner for a member | Staff | Bot account |
+| --- | --- | --- | --- | --- |
+| Copy my data | yes | yes | no | refused |
+| Delete my non-critical data | yes (see 2.1) | yes | no | refused |
+| Stats/levels opt-out | yes | yes | no | refused |
+| Stats/levels opt-in | yes | yes today (see 12) | no | refused |
+| Starboard opt-out | yes | yes, may record | no | refused |
+| Starboard opt-in | yes | never | never | refused |
+| Remove a specific starboard post | yes, if author | yes | no | refused |
 
-Authorisation: the owner may act for anyone. A member may open or verify an export,
-opt-out or opt-in for THEMSELVES only. Erasure is owner-only to open and to verify
-(explicit owner event, two-step). Unknown owner status is refused. A bot subject is
-refused.
+- "Owner" means the configured server owner. An unknown owner status is refused.
+- Staff get no delegated data-request powers. Starboard staff controls (exclude, remove and
+  block) are moderation tools in the starboard cards, not data requests.
+- Nobody can opt a member in on their behalf (starboard decision D5). Whether the same applies
+  to stats/levels is open (section 12).
+- A request made for another person, for example by a representative, goes to the owner's
+  manual check (route 3). For the GDPR reviewer: what evidence of authority is needed.
+- Starboard opt-out and opt-in stay guild-only `/starboard` commands. A departed member's
+  starboard choices are handled through the erasure and per-post removal requests here.
 
-## Erasure plan (one step per store, fixed order)
+### 2.1 Erasure flow
 
-Order of rules: missing or duplicated facts -> `Retain(facts_missing)`; legal hold ->
-`Retain(legal_hold)` for every store; export/opt-in -> `Retain(not_erasure)`; then:
+1. The member opens the request for themselves and confirms it in a private interaction. The
+   bot stores that confirmation separately; it is never turned into an owner event.
+2. The profile step runs as soon as identity is confirmed and the member confirms: no hold can
+   apply to the profile store, and members can already delete a profile without staff.
+3. Every other step waits for the owner to release the plan in the restricted operator
+   surface, after checking holds, scope and plan version. The owner cannot release a deletion
+   of critical records through this path.
+4. At execution the bot checks holds and identity again, works store by store, records a
+   checkpoint per store, stops on conflicting facts and resumes without repeating finished
+   steps. It reports what was deleted, kept and unresolved, and never marks partial work done.
 
-- Moderation cases, tickets, ticket archives: active ban or ban lifted within its
-  tail -> `Retain(ban_evidence)`; open case -> `Retain(open_case)`; else Anonymize.
-- Verification: active ban -> `Retain(ban_evidence)`, else Delete.
-- Activity, levels, role memory, safeword, starboard, voice rooms, audit queue: Delete.
-- Opt-out: only activity/levels in scope are Anonymized; the rest `out_of_scope`.
-  The opt-out flag is never a store and is never deleted (`record_opt_out`).
-- Zero rows: a Delete no-op, still listed.
+Request states stay as today: Received, Verified, InProgress, Completed; any open state can
+become Refused. Completed and Refused are final. One open request per account, home server and
+kind; a repeat joins the open request and keeps its receipt time.
 
-## Judgment calls
+## 3. Identity routes, in order
 
-Live tickets follow the ticket-archive rule (the card did not list them). A member
-cannot open an erasure; the owner opens it. The facts are plain inputs: nothing here
-reads TR1 or any store. No id, text or per-member count is in any Debug or Display.
+The bot tries the routes in this order. A later route is used only when the earlier ones are
+not available to the person.
+
+1. **Reference code.** A valid code (issued, not expired, not used) quoted either
+   - in a one-to-one bot DM: the interacting Discord account must be the code's account; or
+   - in an email to the owner mailbox: the code opens the request and starts the clock.
+     Nothing is released or deleted on an email alone. The same Discord account confirms in a
+     bot DM or the appeals server (route 2), or the owner checks manually (route 3).
+     Nothing is ever sent to an email address because it quoted a code.
+2. **Same Discord account.** The person uses the data commands from the same Discord account
+   in the appeals server, or in a bot DM while a shared server still exists. Discord
+   authenticates the account; no code is needed. Joining the appeals server is not an appeal.
+3. **Owner's manual check (last resort).** The person emails the owner, who checks identity by
+   hand before anything is released or deleted. The owner records the date, the route and the
+   outcome, not copies of evidence. Never ask for passwords, Discord tokens or identity
+   documents by ordinary email. For the GDPR reviewer: what evidence is proportionate.
+
+Rules for every route:
+
+- Never require an appeal, rejoining the home server, a new account, a profile or age
+  verification to use these rights.
+- Bind the request to the configured home server and to the subject before any lookup. No
+  target or server option; a display name, message text, reply or email sender is not identity.
+- Reply the same way whether or not records exist. Invalid, expired, unknown and reused codes
+  all get the same generic reply. Never reveal another member's data or anyone's ban status.
+- A copy goes only to the confirmed Discord account in a private interaction, or by private
+  delivery the owner arranges after route 3. Never to a public channel or a staff channel.
+
+### 3.1 Reference codes
+
+- Issued with every notice in section 9 and on demand to a member who asks for one privately.
+- 128 bits from a cryptographic random source, written in base32 so it can be copied by hand.
+- Stored only as a keyed digest (key kept apart from the database) with account, home server,
+  purpose, issued, expiry and used times. The code carries no ban flag and no reason.
+- Lifetime `DSR_CODE_LIFETIME_DAYS`. Opening a request uses the code up. The owner may issue a
+  new code after route 3. Attempts are limited per sender and in total.
+
+## 4. Clocks
+
+### 4.1 One calendar month from receipt
+
+The answer is due within **one calendar month** of receipt. The older fixed 30-day setting is
+retired (`DSR_DEADLINE_DAYS`, card B).
+
+- Receipt is the first moment the request reaches the bot or the owner mailbox through any
+  route in section 3. The clock is never restarted by identity checks, confirmations or a move
+  to another route.
+- All dates are UTC calendar dates.
+- Due date: the same day number in the next month. If that month is shorter, the last day of
+  that month.
+- The answer is due by 23:59:59 UTC on the due date and is overdue from the next second.
+- A due date on a weekend or public holiday is not moved later.
+
+| Received (UTC date) | Due by the end of |
+| --- | --- |
+| 15 March 2027 | 15 April 2027 |
+| 30 January 2027 | 28 February 2027 |
+| 31 January 2027 | 28 February 2027 |
+| 31 January 2028 | 29 February 2028 (leap year) |
+| 29 February 2028 | 29 March 2028 |
+| 31 March 2027 | 30 April 2027 |
+| 31 August 2027 | 30 September 2027 |
+| 31 December 2027 | 31 January 2028 |
+
+Computing it: take the receipt date (y, m, d). Add n months to (y, m), carrying into the year.
+Clamp d to the number of days in the target month (28, 29, 30 or 31; February has 29 in leap
+years). Ordinary answer: n = 1. Always count from the receipt date, never from an earlier due
+date, so 31 January plus 3 months is 30 April, not 28 April.
+
+Reminder and status: the reminder is due from 00:00:00 UTC on the date
+`DSR_REMINDER_DAYS_BEFORE` days before the due date. Exactly at the due second the request is
+still "reminder due"; one second later it is overdue. A receipt time in the future is blocked
+as a clock fault. Completed and refused requests are never overdue. Approaching and overdue
+requests, including answers that could not be delivered, are raised to the owner.
+
+### 4.2 Extension (for the GDPR reviewer)
+
+- Only the owner can extend, never the bot on its own, and only where the request is complex
+  or there are many requests.
+- At most two further months: n = 3 in the rule above, counted from the receipt date.
+- The member is told within the first month, with the reason.
+- For the GDPR reviewer: confirm the conditions, the wording, and whether delays waiting for
+  identity proof affect the clock.
+
+### 4.3 Short-lived values
+
+| What | Setting | Proposed default |
+| --- | --- | --- |
+| Reference code lifetime | `DSR_CODE_LIFETIME_DAYS` | 90 days |
+| Confirmation step lifetime | `DSR_CONFIRM_LIFETIME_MINUTES` | 10 minutes |
+| Failed confirmations allowed | `DSR_CONFIRM_MAX_FAILURES` | 5 per window |
+| Window for failed confirmations | `DSR_CONFIRM_FAILURE_WINDOW_MINUTES` | 15 minutes |
+| Rebuilding a copy | `DSR_COPY_REBUILD_COOLDOWN_HOURS` | once per 24 hours |
+| Prepared copy kept for delivery | `DSR_EXPORT_STAGING_HOURS` | 24 hours |
+
+A confirmation is single use and bound to account, home server, kind, request and expiry. An
+expired confirmation can be renewed without changing the receipt time. Limits and cooldowns
+never turn into a refusal of the request, and status and owner contact stay available.
+
+## 5. Settings
+
+A bad value names the key only and never echoes the value. An unknown mode reads `off`. Ranges
+are inclusive. "Card" is the card that reads and registers the key.
+
+| Key | Default | Range or values | Change | Card |
+| --- | --- | --- | --- | --- |
+| `DSR_MODE` | off | off, shadow, live | unchanged | B |
+| `DSR_DEADLINE_DAYS` | removed | none | retired | B |
+| `DSR_REMINDER_DAYS_BEFORE` | 7 | 1 to 27 | was 1 to 30 | B |
+| `DSR_EXPORT_MAX_ROWS_PER_STORE` | 100,000 | 100 to 10,000,000 | unchanged | E |
+| `DSR_OPT_OUT_DEFAULT_SCOPE` | both | stats, levels, both | unchanged | B |
+| `DSR_CODE_LIFETIME_DAYS` | 90 | 7 to 365 | new | C |
+| `DSR_CONFIRM_LIFETIME_MINUTES` | 10 | 2 to 60 | new | B |
+| `DSR_CONFIRM_MAX_FAILURES` | 5 | 1 to 20 | new | B |
+| `DSR_CONFIRM_FAILURE_WINDOW_MINUTES` | 15 | 5 to 1,440 | new | B |
+| `DSR_COPY_REBUILD_COOLDOWN_HOURS` | 24 | 1 to 168 | new | E |
+| `DSR_EXPORT_STAGING_HOURS` | 24 | 1 to 72 | new | E |
+| `DSR_DELETION_RECORD_RETENTION_DAYS` | 365 | 30 to 1,095 | new | C |
+| `DSR_JOURNAL_RETENTION_DAYS` | 365 | 30 to 1,095 | new | C |
+| `DSR_OWNER_MAILBOX` | unset | [OWNER TO SUPPLY] | new | H |
+| `DSR_APPEALS_INVITE` | unset | [OWNER TO SUPPLY] | new | G, H |
+| `DSR_APPEALS_GUILD_ID` | unset | [OWNER TO SUPPLY] | new | G |
+
+- Mode `off`: no reads, sends or writes. `shadow`: plans on synthetic or offline data only, no
+  sends and no changes. Only `live` acts. The owner mailbox works in every mode.
+- The reminder range ends at 27 so the reminder always starts after receipt, even in February.
+- `DSR_DELETION_RECORD_RETENTION_DAYS` must not be shorter than the longest backup retention
+  in use, so a restored backup can still have deletions applied again (inventory section 5).
+- Without `DSR_OWNER_MAILBOX`, `live` sends no notices. Without the appeals invite or server
+  id, the appeals route is off and its sentence is left out; a placeholder is never shown.
+- Never invent an address, invite or server id. Profile retention after leaving (90 days) is
+  a profile setting owned by the profile cards; this contract only relies on its value.
+
+## 6. Erasure plan rules (order of checks)
+
+The per-store outcome is in `DATA-REQUESTS-INVENTORY.md` section 3. Checks run in this order;
+the first match decides each store.
+
+1. Missing or duplicated facts for the store: keep, `facts_missing`. Nothing is guessed.
+2. A hold on a holdable store (section 7): keep, `legal_hold`.
+3. Not an erasure (copy, opt-in): keep, `not_erasure`.
+4. Critical store (moderation cases, tickets, ticket archives): keep, `critical_record`
+   (new code, card F). These records follow their own retention clocks.
+5. Verification during an active ban: keep, `ban_evidence`.
+6. Otherwise the store outcome from the inventory: delete, or for starboard posts, keep as
+   shared history (`shared_history`, new code, card F).
+
+- Opt-out requests change only activity and levels within the chosen scope; other stores are
+  `out_of_scope`. The stats/levels opt-out flag is not deleted by erasure (see section 12).
+- A store with no rows is still listed as a no-op. That is not proof no data ever existed.
+
+## 7. Holds
+
+A hold stops deletion of a store for one member until the owner lifts it.
+
+- Only the owner places or lifts a hold, with a reason code and a next review date.
+- Holdable stores: moderation cases, tickets, ticket archives, verification.
+- Not holdable: the profile store (owner decision: nothing in a profile is kept as evidence,
+  so a profile deletion request always succeeds), and every other store in the inventory.
+- Holds are checked when the plan is made and again just before each store is changed.
+- The member is told which stores are held and the next review date, without case details.
+- For the GDPR reviewer: confirm the holdable list and the review interval.
+
+## 8. Deletion record and request journal
+
+**Deletion record.** Written when an erasure completes, including a profile deletion through
+`/profile`. Fields:
+
+- a random record id;
+- the subject as a keyed one-way token of the Discord user id (key stored apart);
+- request received time and completed time (UTC);
+- the names of the stores handled and one outcome code each (deleted, kept with reason code).
+
+It holds no content: no profile text, no messages, no counts, no free text, no reference code.
+It is kept for `DSR_DELETION_RECORD_RETENTION_DAYS` (proposed 365) and then deleted. It is not
+deleted by a later erasure request. For the GDPR reviewer: the period and whether a keyed token
+is enough.
+
+**Request journal.** The restricted, owner-only record of each request: request id, route,
+receipt, due, reminder and decision times, confirmations, approving operator, plan version,
+per-store outcome, delivery result and any extension. Kept while the request is open and for
+`DSR_JOURNAL_RETENTION_DAYS` (proposed 365) after it closes. Reads are logged. For the GDPR
+reviewer: the period.
+
+Ordinary logs hold only coarse event names, stable outcome codes and service totals. They
+never hold ids, codes or digests, addresses, message text, per-member counts, reasons,
+attachment names, confirmations or copies. No id, text or per-member count appears in any
+`Debug` or `Display` output.
+
+## 9. Private messages (DMs)
+
+Three notices. Each carries a reference code and the contact details. Each is one attempt at
+most: no retry, no other channel tried, no message to another account, and no notice to
+existing members in bulk at launch (they can ask for a code privately instead).
+
+| Notice | When | Notes |
+| --- | --- | --- |
+| Join | once per join | warns that closing DMs and leaving can make requests harder |
+| Action-time | bot kick or ban, after authorisation, before the action | never delays it |
+| Departure | voluntary leave, or a removal not made by the bot | after the leave event |
+
+- A bot kick or ban gets the action-time notice only; no second departure notice is sent for
+  the same removal. A removal is never guessed to be a kick.
+- A failed send (closed DMs, no shared server, rate limit, any error) is recorded as "not
+  delivered" with a coarse code and nothing else happens. It is not a failed moderation action
+  and says nothing about why it failed.
+- No notices in `off` or `shadow`. No reason, case detail or verdict in any notice.
+- Contact details come from settings only. Until the owner supplies them they are written as
+  [OWNER TO SUPPLY] in drafts and left out at runtime.
+
+### 9.1 Draft wording (for Ava and the GDPR reviewer; not approved)
+
+Join:
+
+> Welcome. You can ask for a copy of your data, or for your non-critical data to be deleted,
+> even after you leave. If you close your DMs and later leave, I may not be able to message
+> you again; you do not have to change your settings. Keep this reference: {code}.
+
+Action-time, bot kick:
+
+> A moderator is removing you from {server}. You can still ask about your data. This does not
+> depend on returning or appealing. Your reference: {code}.
+
+Action-time, bot ban:
+
+> A moderator is applying a ban in {server}. You can still ask for a copy of your data or for
+> non-critical data to be deleted. This is separate from any appeal. Your reference: {code}.
+
+Departure:
+
+> You are no longer in {server}. You can still ask about your data, and you do not need to
+> rejoin. Your reference: {code}.
+
+Appended to every notice:
+
+> To ask, use the data commands in a DM with this bot, or in the appeals server:
+> [OWNER TO SUPPLY: appeals invite]. Or email [OWNER TO SUPPLY: owner mailbox] and quote your
+> reference; do not send personal records. If you cannot use the reference, email the same
+> address and the owner will check who you are by hand. Moderation cases and tickets are kept
+> when needed to document decisions and handle appeals; we will tell you what we kept and why.
+> A profile is hidden at once when you leave and deleted after 90 days, or sooner if you ask.
+> Starboard copies of your messages stay on the board as server history unless you ask us to
+> remove specific posts.
+
+## 10. Gaps between today's code and this contract
+
+| Gap | Card |
+| --- | --- |
+| Fixed-day clock (`DSR_DEADLINE_DAYS`) becomes the calendar-month rule; reminder 1 to 27 | B |
+| A member may open and confirm their own erasure; owner release stays separate | B |
+| Reference codes, request journal and deletion record do not exist | C |
+| Typed per-store scope and hold facts, including profile and starboard stores | D |
+| Copy package with reviewed fields per store | E |
+| Holds apply to every store today; only holdable stores from now on | F |
+| Critical stores are anonymised today when no ban or open case; kept from now on | F |
+| Starboard is a plain delete today; posts kept, opt-out record deleted, per-post removal | F |
+| Private intake routes (bot DM, appeals server, owner queue) | G |
+| The three notices | H |
+| Registration and wiring, only after Directorate names the files | I |
+
+The profile and starboard steps can only be built after their own storage cards land.
+
+## 11. Values for the GDPR reviewer to check
+
+1. Calendar-month rule: UTC dates, end-of-day due time, no move for weekends or holidays.
+2. Clock start at receipt and its relation to identity-proof delays.
+3. Extension conditions, the two-month limit counted from receipt, and the member message.
+4. Route 1 by email: that a code alone never releases or deletes anything.
+5. Route 3: what evidence is proportionate for a manual identity check.
+6. Requests made on another person's behalf: evidence of authority.
+7. Keeping moderation cases, tickets and ticket archives as critical records on erasure.
+8. Keeping verification records during an active ban.
+9. Starboard posts kept as shared history on erasure. "Shared history" is not one of the
+   listed erasure exceptions; check that per-post removal is easy and the notice is clear.
+10. Erasing the starboard opt-out record, and telling the member future messages may be
+    starred again if they stay in or rejoin the server.
+11. Keeping the stats/levels opt-out flag after erasure.
+12. Profile retention of 90 days after leaving, and whether a ban should shorten it.
+13. The holdable store list and the hold review interval.
+14. Deletion record fields, the keyed token, and 365 days retention.
+15. Request journal retention of 365 days after closing.
+16. Code lifetime 90 days and confirmation lifetime 10 minutes.
+17. Deletions reaching backups only when they rotate out, with replay after a restore.
+18. Copies of data outside the database (board posts, staff log posts, ticket channels).
+19. The draft notice wording in section 9.1.
+
+## 12. Open decisions for Ava
+
+- Owner opt-in on a member's behalf for stats/levels: today's code allows it; starboard
+  forbids it. Proposal: forbid it for stats/levels too.
+- Whether erasure should also delete the stats/levels opt-out flag, as it does for starboard.
+- Confirm the holdable store list (section 7) and that profile deletion runs without owner
+  release (section 2.1).
+- Supply the owner mailbox, appeals invite and appeals server id when ready.
+- Confirm the proposed defaults in sections 4.3 and 5.
+
+## 13. Out of scope
+
+A web service or web link, Discord OAuth, commands in other people's DMs or group DMs, any
+bulk or repeated messaging, registration or activation, and any code change. Each needs its own
+card and owner approval.

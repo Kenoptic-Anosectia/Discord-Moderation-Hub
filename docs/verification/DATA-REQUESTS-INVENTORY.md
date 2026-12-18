@@ -1,38 +1,169 @@
-# DSR-INV: offline, counts-only inventory
+Contract version: DSR-CONTRACT 2 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+the two files change together.
 
-Status: unwired; ships OFF. The adapter itself stores nothing and has no config keys.
-Existing `DSR_MODE` and `DSR_EXPORT_MAX_ROWS_PER_STORE` are parsed by the DSR policy,
-not read here. This card does not register anything in `KNOWN_KEYS`.
+# Data requests: store inventory and per-store scope
 
-## What is counted
+This file says, store by store, what a copy contains, what an erasure deletes, what is kept and
+why, and whether a hold can apply. The rules for who may ask, identity, clocks, holds and the
+deletion record are in `DATA-REQUESTS-POLICY.md`. Section 6 describes the counts-only adapter
+that exists in code today.
 
-One entry per code below. Counts are physical rows, not messages, XP, or durations.
-The schema source is the migration DDL at base `2b33e4695`, not a live database scan.
+Not a legal claim. Lines marked **for the GDPR reviewer** are questions, not conclusions.
 
-| Code | `main` table | Scope besides guild |
+## 1. In plain words
+
+- Non-critical data (activity, levels, remembered roles, safeword state, voice rooms,
+  profiles, the starboard opt-out record) is deleted on request.
+- Moderation cases and tickets are critical records. They are kept on request and deleted
+  later by their own retention rules. The member is told what was kept and why.
+- Starboard posts already on the board stay as shared server history. A member can ask for
+  specific posts to be removed. For the GDPR reviewer.
+- A profile is hidden at once when its member leaves, deleted after 90 days, and deleted at
+  once on request. No hold can stop that.
+- A copy contains the member's own data only: never other members' ids, staff notes or
+  third-party messages.
+
+## 2. Stores
+
+"Today" is the inventory code counted by the adapter in section 6. "Planned" stores do not
+exist in code yet; card D adds their codes once their storage cards land.
+
+| Store | Source (table.column) | Inventory code | State |
+| --- | --- | --- | --- |
+| Activity | `activity_daily.user` | `activity_daily` | today |
+| Activity | `voice_sessions.user` | `voice_sessions` | today |
+| Levels | `xp_members.user` | `levels` | today |
+| Levels | `xp_left.user` | `xp_retention` | today |
+| Role memory | `role_memory.user` | `role_memory` | today |
+| Safeword | `safeword_state.user` | `safeword` | today |
+| Voice rooms | `voice_rooms.owner` | `voice_rooms` | today |
+| Voice rooms | `voice_room_deputies.user` | `voice_room_deputies` | today |
+| Moderation cases | `mod_cases.target` | `moderation_cases` | today |
+| Tickets | `tickets.opener` (ticket DB) | `tickets` | today |
+| Ticket archives | none (files) | `ticket_archives`: not_stored | today |
+| Verification | none | `verification`: not_stored | today |
+| Audit queue | none (`log_outbox`) | `audit_log_queue`: not_stored | today |
+| Starboard posts | `starboard_rows.author` | `starboard`: not_stored | planned |
+| Starboard opt-out | `starboard_opt_outs.user` | to be named by card D | planned |
+| Profile | draft, published, notice record | to be named by card D | planned |
+| Data-request records | codes, journal, deletion record | to be named by card C | planned |
+
+`starboard` stays `not_stored` until the starboard storage change adds the author column.
+
+## 3. Per-store scope (contract)
+
+### 3.1 Erasure
+
+| Store | On an erasure request | Hold possible |
 | --- | --- | --- |
-| `activity_daily` | `activity_daily` | `user` (also the per-member stats source) |
-| `voice_sessions` | `voice_sessions` | `user` (activity/stats session state) |
-| `levels` | `xp_members` | `user` |
-| `xp_retention` | `xp_left` | `user` |
-| `role_memory` | `role_memory` | `user` |
-| `moderation_cases` | `mod_cases` | `target`, not staff actor |
-| `tickets` | `tickets` | `opener`, not close actor; all statuses |
-| `ticket_archives` | — | `not_stored` (archive metadata/files are not member rows) |
-| `safeword` | `safeword_state` | `user` |
-| `starboard` | — | `not_stored` (`starboard_rows` is keyed by message) |
-| `voice_rooms` | `voice_rooms` | `owner` |
-| `voice_room_deputies` | `voice_room_deputies` | `user`; guild via the owning room |
-| `verification` | — | `not_stored` (no matching member table) |
-| `audit_log_queue` | — | `not_stored` (`log_outbox` has no member column) |
+| Activity | delete daily rows and voice sessions | no |
+| Levels | delete XP and left-retention rows; nothing restored on rejoin | no |
+| Role memory | delete; roles are not restored on rejoin | no |
+| Safeword | delete the member's state | no |
+| Voice rooms | delete own deputy rows; owned rooms closed or moved first | no |
+| Moderation cases | kept: `critical_record` | yes |
+| Tickets | kept: `critical_record` | yes |
+| Ticket archives | kept: `critical_record` | yes |
+| Verification | active ban: kept, `ban_evidence`; otherwise delete | yes |
+| Audit queue | not searched; entries leave the queue when delivered | no |
+| Starboard posts | kept: `shared_history`; named posts removed | no |
+| Starboard opt-out | delete the opt-out record | no |
+| Profile | delete draft, published copy and notice record at once | no (never) |
+| Data-request records | kept for their own retention settings | no |
+
+Notes:
+
+- Voice rooms: a room the member still owns is closed or handed over under the voice-room rules
+  before its owner row goes. Other members' rows are never deleted by this request.
+- Starboard posts: removing a named post deletes the board message and marks its row removed,
+  so it is never posted again. The row of a kept post keeps the author id; for the GDPR
+  reviewer whether that id should be cleared on erasure. The member can name posts in the same
+  request as the erasure.
+- Starboard opt-out: the member is told that once the record is deleted, future messages may
+  be starred again if they stay in or rejoin the server.
+- The stats/levels opt-out flag is not deleted by erasure (policy section 12).
+- A store with missing or duplicated facts is kept as `facts_missing`; nothing is guessed.
+
+### 3.2 Kept as critical, and why
+
+| Store | Why it is kept | Until |
+| --- | --- | --- |
+| Moderation cases | documents moderation decisions and appeals | not yet set (unknown) |
+| Tickets | record of reports, decisions and appeals | `TICKET-RETENTION-POLICY.md` |
+| Ticket archives | the closed ticket's transcript and files | `TICKET-RETENTION-POLICY.md` |
+| Verification (ban) | evidence while a ban is active | the ban ends |
+
+Kept records are not anonymised by the request. They are still part of the copy (section 3.3),
+and the member is told the category, the reason and the review point, never case details
+before identity is confirmed. For the GDPR reviewer: whether keeping these records on an
+erasure request is justified, and for how long.
+
+### 3.3 Copy
+
+A copy is a versioned JSON package with a manifest (scope, snapshot date, status per store,
+anything partial or withheld and why). Fields are allowlisted per store; an unknown field is
+refused, not copied.
+
+| Store | The copy contains | Left out |
+| --- | --- | --- |
+| Activity | own daily counts and voice-session totals with dates | other members |
+| Levels | own XP, level, left-retention date | other members |
+| Role memory | remembered roles and dates | staff actions |
+| Safeword | own state and dates | alert text, other members |
+| Voice rooms | rooms owned, own deputy roles, dates | other members' ids |
+| Moderation cases | date, action, status, reason shown to the member | staff, reporters, notes |
+| Tickets | opened and closed dates, category, status | transcript (see below) |
+| Ticket archives | owner-reviewed extract on request | other members' messages |
+| Verification | owner-reviewed explanation | verification evidence |
+| Starboard posts | own tracked posts: date, state, board link | other members |
+| Starboard opt-out | opt-out date | none |
+| Profile | draft, published copy, notice versions seen | none |
+| Data-request records | own requests: dates, routes, outcomes | codes, digests, keys |
+
+- Mixed records (tickets, archives, verification) need an owner-reviewed extract. A count is
+  never sent as the copy.
+- A profile copy goes to that member only. The owner can look at data if truly needed but does
+  not get a copy each time.
+- Over `DSR_EXPORT_MAX_ROWS_PER_STORE` the store is marked truncated; the owner sends the rest
+  by the original due date. Nothing is cut silently.
+
+## 4. Profile store
+
+- Leaving, removal or ban: the profile is hidden from everyone at once (not viewable, not in
+  any list, not exported to staff). It is kept hidden for 90 days (a profile setting) so a
+  returning member does not start again, then deleted by a scheduled job.
+- A deletion request deletes it at once, through `/profile` or through this data-request path.
+- No hold applies to the profile store. A profile deletion request always succeeds.
+- What remains is the deletion record only (policy section 8).
+- For the GDPR reviewer: 90 days after leaving, and whether a ban should shorten it.
+
+## 5. Copies outside these stores
+
+- **Backups.** A deletion leaves a backup only when that backup rotates out. Before a restored
+  backup is used, the bot applies the deletion records again, so the deletion record retention
+  must cover the longest backup retention. For the GDPR reviewer: whether this is enough.
+- **Discord copies.** Board posts, staff log channel posts and ticket channels live in Discord,
+  not in these tables. They are a manual item in the request, never reported as zero. For the
+  GDPR reviewer.
+- **Unknown.** Which stores are enabled, external copies, backup age and configured retention
+  values must be confirmed by the owner before full coverage is claimed.
+
+## 6. Counts-only adapter (code today)
+
+Status: unwired; ships OFF. The adapter stores nothing and has no config keys. `DSR_MODE` and
+`DSR_EXPORT_MAX_ROWS_PER_STORE` are parsed by the policy, not here. Nothing is registered in
+`KNOWN_KEYS`. It counts physical rows (not messages, XP or durations) for the "today" codes in
+section 2, using the migration DDL at base `2b33e4695`, not a live database scan. Scope besides
+guild: `moderation_cases` counts the target, not the staff actor; `tickets` counts the opener
+in all statuses, not the closer; `voice_room_deputies` finds its guild through the owning room.
 
 Other SQLite tables are `not_stored` for this inventory (no subject-row entry):
 `reaction_roles`, `role_menus`, `role_menu_options`, `managed_posts`, `bump_state`,
 `jobs`, `schema_versions`, `xp_left_sequence`, `ticket_schema`, `ticket_panels`,
 `ticket_interactions`, `ticket_history`, `ticket_audit`, `ticket_dm`, and SQLite
-bookkeeping. This does not assert their metadata, payloads or files contain no personal data.
+bookkeeping. This does not say their metadata, payloads or files contain no personal data.
 
-## Boundaries
+Boundaries:
 
 - Reads only the provided connection's `main`; no file open, attach, write, migration,
   runtime call, clock, or Discord types. Temp/attached names never substitute for `main`.
@@ -46,13 +177,14 @@ bookkeeping. This does not assert their metadata, payloads or files contain no p
 - `Debug` exposes the stable codes and counts only. Counts are still subject information:
   do not put this inventory into general-purpose logs or public replies.
 
-## Later wiring
+Later wiring:
 
-Authorize the request before reading. Supply a trusted schema and a read-only snapshot.
-Ticket rows live in the ticket DB: run against each intended connection separately and
-use only the entries assigned to that DB. Do not interpret absence on the wrong DB as zero.
-Map physical sources to policy stores (activity and voice each split into two here;
-XP retention accompanies levels) without treating unknown statuses as successful counts.
-Fetch legal holds and evidence separately. Neither the adapter nor its status codes
-authorize export/erasure. Later cards own mode gating, explicit failure handling, and any
-execution. Do not silently default missing facts, archive contents, or actor metadata to zero.
+- Authorize the request before reading. Supply a trusted schema and a read-only snapshot.
+- Ticket rows live in the ticket DB: run against each intended connection separately and use
+  only the entries assigned to that DB. Absence on the wrong DB is not zero.
+- Map physical sources to policy stores as in section 2 without treating unknown statuses as
+  successful counts. `store_absent`, `unreadable`, `too_large` and unassignable rows are not
+  zero.
+- Fetch holds and evidence separately. Neither the adapter nor its status codes authorize a
+  copy or an erasure. Do not silently default missing facts, archive contents, or actor
+  metadata to zero.
