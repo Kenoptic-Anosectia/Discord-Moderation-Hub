@@ -3,8 +3,8 @@
 use super::policy::{BumpConfig, MessageFacts};
 use super::repository::Repository;
 use super::runtime::{
-    BoxFuture, Clock, CommandOutcome, JobQueue, JobRequest, Reminder, ReminderChannel, ReminderJob,
-    Runtime, RuntimeError, ScheduleOutcome, StaffCheck, KIND_TABLE,
+    BoxFuture, Clock, CommandOutcome, ConfirmOutcome, JobQueue, JobRequest, RearmOutcome, Reminder,
+    ReminderChannel, ReminderJob, Runtime, RuntimeError, ScheduleOutcome, StaffCheck, KIND_TABLE,
 };
 use crate::features::{BumpPlan, Feature, FeaturePlan, JobSignal};
 use crate::jobs::{queue, runner};
@@ -159,15 +159,369 @@ struct Store {
     queue: Option<QueueAdapter>,
 }
 
+/// Owner decision D-1: one unresolved episode gets this many attempts, the first included.
+/// Attempts are counted, never elapsed time, and new traffic cannot buy a fresh budget.
+const MAX_ATTEMPTS: u32 = 10;
+/// The longest wait between two attempts of one debt.
+const MAX_BACKOFF_SECS: i64 = 300;
+const CONFIRMATION_DROPPED: &str = "bump_confirmation_dropped";
+const REPAIR_EXHAUSTED: &str = "bump_storage_retry_exhausted";
+const RETRY_EXHAUSTED: &str = "bump_reminder_retry_exhausted";
+/// The reply for a reset whose row committed but whose wake-up could not be scheduled: the
+/// schedule is repaired in the background, so staff must not repeat a committed reset.
+const RESET_COMMITTED_PENDING: &str = "bump_reset_committed_schedule_pending";
+
+/// What the retry worker reads: when the next attempt of any debt is due. It is derived from
+/// the debts by [`Owed::timer`] and never set on its own, so a timer can only exist while a
+/// debt does.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Retry {
     at: i64,
     delay: i64,
+}
+
+/// The one validated confirmation the owner holds because its row write has not committed.
+///
+/// It lives in memory only (owner decision D-3) and holds the least the policy needs to
+/// decide it again. `observed_at` fixes the cycle start and the deadline of the winner and is
+/// never compared with another time; the numeric message id alone decides precedence.
+struct Candidate {
+    facts: MessageFacts,
+    observed_at: i64,
+    /// Failed attempts so far, the first included.
+    failed: u32,
+    delay: i64,
+    next_at: i64,
+}
+
+/// A committed row whose wake-up could not be scheduled. Only the current row is repaired.
+struct Repair {
+    /// Failed `StorageBusy` attempts. A queue refusal keeps its own capped, uncounted backoff.
+    failed: u32,
+    delay: i64,
+    next_at: i64,
+}
+
+/// What the owner owes beyond its database row. Each debt has its own budget and its own
+/// terminal transition; neither resets the other.
+#[derive(Default)]
+struct Owed {
+    candidate: Option<Candidate>,
+    repair: Option<Repair>,
+    /// Failures to alert in `finish`, in the order they happened. Filled by the helpers so
+    /// that no failure is lost when a later step of the same operation succeeds.
+    errors: Vec<RuntimeError>,
+    /// Terminal diagnostics, each emitted once at its transition.
+    codes: Vec<&'static str>,
+}
+
+/// One operation's clock: the reading under the owner and a monotonic start, so the next
+/// attempt is timed from the COMPLETION of this one even when a busy wait took seconds.
+#[derive(Clone, Copy)]
+struct Tick {
+    now: i64,
+    started: std::time::Instant,
+    live: bool,
+}
+
+impl Tick {
+    fn done(&self) -> i64 {
+        let elapsed = i64::try_from(self.started.elapsed().as_secs()).unwrap_or(i64::MAX);
+        self.now.saturating_add(elapsed)
+    }
+}
+
+fn next_delay(previous: i64) -> i64 {
+    if previous <= 0 {
+        1
+    } else {
+        previous.saturating_mul(2).min(MAX_BACKOFF_SECS)
+    }
+}
+
+enum Attempt {
+    /// The candidate no longer owes anything: committed, already seen, or no longer valid.
+    Resolved,
+    /// Contention again, budget left: it stays and is timed from this attempt's completion.
+    Retained,
+    /// The episode ended: the budget ran out or the error is not retryable.
+    Lost,
+}
+
+impl Owed {
+    fn timer(&self) -> Option<Retry> {
+        // While a candidate waits it owns the timer: repair of the older row runs after it is
+        // resolved, so no timer may fire for work that cannot run yet.
+        if let Some(candidate) = &self.candidate {
+            return Some(Retry {
+                at: candidate.next_at,
+                delay: candidate.delay,
+            });
+        }
+        self.repair.as_ref().map(|repair| Retry {
+            at: repair.next_at,
+            delay: repair.delay,
+        })
+    }
+
+    /// Hold a repair debt for the current row that is due immediately.
+    fn reconcile(&mut self, now: i64) {
+        if self.repair.is_none() {
+            self.repair = Some(Repair {
+                failed: 0,
+                delay: 0,
+                next_at: now,
+            });
+        }
+    }
+
+    /// Apply one attempt of the candidate. The row commit alone discharges it, before any
+    /// scheduling is tried.
+    fn run_candidate(
+        &mut self,
+        rt: &mut Runtime<'_>,
+        mut candidate: Candidate,
+        tick: Tick,
+    ) -> Attempt {
+        match rt.confirm(&candidate.facts, candidate.observed_at) {
+            Ok(ConfirmOutcome::Written { schedule, .. }) => {
+                match schedule {
+                    Ok(()) => self.repair = None,
+                    Err(error) => self.schedule_failed(error, tick),
+                }
+                Attempt::Resolved
+            }
+            Ok(ConfirmOutcome::NotWritten { schedule, .. }) => {
+                if let Err(error) = schedule {
+                    self.schedule_failed(error, tick);
+                }
+                Attempt::Resolved
+            }
+            Err(RuntimeError::StorageBusy) => {
+                self.errors.push(RuntimeError::StorageBusy);
+                candidate.failed += 1;
+                if candidate.failed >= MAX_ATTEMPTS {
+                    // Terminal transition (D-3): the unpersisted candidate is given up. A row
+                    // that was persisted before it may still be owed, so repair it separately.
+                    self.codes.push(CONFIRMATION_DROPPED);
+                    self.reconcile(tick.now);
+                    return Attempt::Lost;
+                }
+                candidate.delay = next_delay(candidate.delay);
+                candidate.next_at = tick.done().saturating_add(candidate.delay);
+                self.candidate = Some(candidate);
+                Attempt::Retained
+            }
+            Err(error) => {
+                // Not retryable: reported once, never replayed, nothing claimed as persisted.
+                self.errors.push(error);
+                Attempt::Lost
+            }
+        }
+    }
+
+    /// The row committed and its wake-up could not be scheduled: that is schedule debt.
+    fn schedule_failed(&mut self, error: RuntimeError, tick: Tick) {
+        self.errors.push(error);
+        self.repair_failed(error, tick, false);
+    }
+
+    /// One failed attempt to schedule the current row. `grow` doubles an existing backoff
+    /// (the failed attempt was the debt's own retry); a first failure always starts at 1 s.
+    fn repair_failed(&mut self, error: RuntimeError, tick: Tick, grow: bool) {
+        match error {
+            RuntimeError::QueueRefused => match &mut self.repair {
+                Some(repair) => {
+                    if grow {
+                        repair.delay = next_delay(repair.delay);
+                        repair.next_at = tick.done().saturating_add(repair.delay);
+                    }
+                }
+                None => {
+                    self.repair = Some(Repair {
+                        failed: 0,
+                        delay: 1,
+                        next_at: tick.done().saturating_add(1),
+                    });
+                }
+            },
+            RuntimeError::StorageBusy => {
+                let repair = self.repair.get_or_insert(Repair {
+                    failed: 0,
+                    delay: 0,
+                    next_at: tick.now,
+                });
+                repair.failed += 1;
+                if repair.failed >= MAX_ATTEMPTS {
+                    // Terminal transition (D-2): the job stays unmarked for an explicit or
+                    // startup re-arm; no timer and no new generation is created.
+                    self.repair = None;
+                    self.codes.push(REPAIR_EXHAUSTED);
+                } else {
+                    repair.delay = next_delay(repair.delay);
+                    repair.next_at = tick.done().saturating_add(repair.delay);
+                }
+            }
+            // D-4: every other error is not retryable, so its retry stops.
+            _ => self.repair = None,
+        }
+    }
+
+    fn rearm_result(&mut self, result: &Result<RearmOutcome, RuntimeError>, tick: Tick) {
+        match result {
+            Ok(_) => self.repair = None,
+            Err(error) => self.repair_failed(*error, tick, true),
+        }
+    }
+
+    /// The debt bookkeeping of an operation that does not manage its own debts.
+    fn after_generic(&mut self, action: Action, error: Option<RuntimeError>, tick: Tick) {
+        match (action, error) {
+            (Action::Rearm, outcome) => match outcome {
+                None => self.repair = None,
+                Some(error) => self.repair_failed(error, tick, true),
+            },
+            (_, Some(RuntimeError::QueueRefused)) => {
+                self.repair_failed(RuntimeError::QueueRefused, tick, false);
+            }
+            _ => {}
+        }
+    }
+
+    /// Admit a message that reached the owner. Invalid traffic changes nothing. A valid id is
+    /// compared with the retained candidate by number alone, before any write is tried.
+    fn admit(
+        &mut self,
+        rt: &mut Runtime<'_>,
+        facts: MessageFacts,
+        observed_at: i64,
+        tick: Tick,
+    ) -> Result<(), RuntimeError> {
+        if !tick.live {
+            return rt.observe(&facts, observed_at).map(|_| ());
+        }
+        if rt.screen(&facts).is_some() {
+            return Ok(());
+        }
+        let facts = rt.minimal_facts(&facts);
+        if let Some(held) = self.candidate.as_mut() {
+            // Lower cannot overtake, equal keeps the original time, higher replaces as one
+            // justified supersession. No attempt, no new backoff, no new budget.
+            if facts.message_id > held.facts.message_id {
+                held.facts = facts;
+                held.observed_at = observed_at;
+            }
+            return Ok(());
+        }
+        let candidate = Candidate {
+            facts,
+            observed_at,
+            failed: 0,
+            delay: 0,
+            next_at: tick.now,
+        };
+        self.run_candidate(rt, candidate, tick);
+        Ok(())
+    }
+
+    /// A staff reset. Only a reset that wrote the row can supersede the candidate; the same
+    /// save absorbs its id, and the candidate is discharged even if scheduling then fails.
+    fn reset(
+        &mut self,
+        rt: &mut Runtime<'_>,
+        staff: StaffCheck,
+        guild: Option<u64>,
+        tick: Tick,
+    ) -> Result<CommandOutcome, RuntimeError> {
+        if !tick.live {
+            return rt.reset(staff, guild, tick.now);
+        }
+        let absorb = self.candidate.as_ref().map(|held| held.facts.message_id);
+        let report = rt.reset_absorbing(staff, guild, tick.now, absorb)?;
+        if !report.committed {
+            return Ok(report.outcome);
+        }
+        self.candidate = None;
+        match report.schedule {
+            Ok(()) => {
+                self.repair = None;
+                Ok(report.outcome)
+            }
+            Err(error) => {
+                self.schedule_failed(error, tick);
+                Ok(CommandOutcome::Done {
+                    reply: RESET_COMMITTED_PENDING.into(),
+                })
+            }
+        }
+    }
+
+    /// A claimed wake whose cycle would send now. A newer admitted confirmation has priority
+    /// over sending an older owed cycle: resolve it first, or make the wake wait.
+    fn before_send(&mut self, rt: &mut Runtime<'_>, tick: Tick) -> Result<(), RuntimeError> {
+        let Some(candidate) = self.candidate.take() else {
+            return Ok(());
+        };
+        if candidate.next_at > tick.now {
+            let retry_in = candidate.next_at - tick.now;
+            self.candidate = Some(candidate);
+            return Err(RuntimeError::ConfirmationPending { retry_in });
+        }
+        match self.run_candidate(rt, candidate, tick) {
+            Attempt::Resolved | Attempt::Lost => Ok(()),
+            Attempt::Retained => {
+                let at = self
+                    .candidate
+                    .as_ref()
+                    .map_or(tick.now, |held| held.next_at);
+                Err(RuntimeError::ConfirmationPending {
+                    retry_in: at.saturating_sub(tick.now).max(1),
+                })
+            }
+        }
+    }
+
+    /// One retry tick. The candidate goes first when it is due and its failure is kept
+    /// whatever the schedule repair then does. Repair of the older row waits until no
+    /// candidate is retained, unless the caller asked for an explicit re-arm.
+    fn step(
+        &mut self,
+        rt: &mut Runtime<'_>,
+        tick: Tick,
+        explicit: bool,
+    ) -> Result<RearmOutcome, RuntimeError> {
+        if !tick.live {
+            return rt.rearm(tick.now);
+        }
+        if self
+            .candidate
+            .as_ref()
+            .is_some_and(|held| held.next_at <= tick.now)
+        {
+            if let Some(candidate) = self.candidate.take() {
+                self.run_candidate(rt, candidate, tick);
+            }
+        }
+        if !explicit {
+            let repair_due = self
+                .repair
+                .as_ref()
+                .is_some_and(|repair| repair.next_at <= tick.now);
+            if self.candidate.is_some() || !repair_due {
+                return Ok(RearmOutcome::NothingToDo);
+            }
+        }
+        let result = rt.rearm(tick.now);
+        self.rearm_result(&result, tick);
+        result
+    }
 }
 
 struct Home {
     store: Option<Store>,
     alerts: FloodControlledAlerter<AlertClock, BumpPost>,
     retry: Option<Retry>,
+    owed: Owed,
 }
 
 struct Ports {
@@ -236,6 +590,7 @@ impl BumpRuntime {
                     },
                 ),
                 retry: None,
+                owed: Owed::default(),
             })),
             clock: ports.clock,
             wake: OnceLock::new(),
@@ -271,10 +626,28 @@ impl BumpRuntime {
         action: Action,
         f: impl FnOnce(&mut Runtime<'_>, i64) -> Result<T, RuntimeError> + Send + 'static,
     ) -> Result<T, RuntimeError> {
+        self.operate_owned(action, move |runtime, owed, tick| {
+            let result = f(runtime, tick.now);
+            if tick.live {
+                owed.after_generic(action, result.as_ref().err().copied(), tick);
+            }
+            result
+        })
+        .await
+    }
+
+    // The owner-aware form: the closure also sees what the owner owes. Used by the actions
+    // that retain, replay or supersede a confirmation; `operate` stays for the rest.
+    async fn operate_owned<T: Send + 'static>(
+        self: &Arc<Self>,
+        action: Action,
+        f: impl FnOnce(&mut Runtime<'_>, &mut Owed, Tick) -> Result<T, RuntimeError> + Send + 'static,
+    ) -> Result<T, RuntimeError> {
         let this = self.clone();
         let handle = tokio::runtime::Handle::current();
-        let mut home = self.home.clone().lock_owned().await;
+        let mut guard = self.home.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
+            let home: &mut Home = &mut guard;
             if home.store.is_none() && !this.live() {
                 // Shadow does not open or migrate the persistent database or start workers.
                 let conn = rusqlite::Connection::open_in_memory()
@@ -286,6 +659,11 @@ impl BumpRuntime {
             }
             let store = home.store.as_mut().ok_or(RuntimeError::Disabled)?;
             let now = this.clock.now();
+            let tick = Tick {
+                now,
+                started: std::time::Instant::now(),
+                live: this.live(),
+            };
             let queue = QueueAt {
                 queue: store.queue.as_ref(),
                 now,
@@ -298,11 +676,12 @@ impl BumpRuntime {
                     queue: &queue,
                     channel: this.channel.as_ref(),
                 },
-                now,
+                &mut home.owed,
+                tick,
             );
-            if this.live() {
+            if tick.live {
                 let _entered = handle.enter();
-                this.finish(&mut home, now, action, result.as_ref().err().copied());
+                this.finish(home, action, result.as_ref().err().copied());
             }
             result
         })
@@ -310,40 +689,59 @@ impl BumpRuntime {
         .map_err(|_| RuntimeError::CorruptState)?
     }
 
-    fn finish(&self, home: &mut Home, now: i64, action: Action, error: Option<RuntimeError>) {
-        if let Some(error) = error {
-            if !matches!(error, RuntimeError::NotYetDue { .. }) {
-                home.alerts
-                    .alert(self.alert_channel.unwrap_or(0), error.code());
+    fn finish(&self, home: &mut Home, action: Action, error: Option<RuntimeError>) {
+        let channel = self.alert_channel.unwrap_or(0);
+        let mut failed = false;
+        // Failures the helpers kept first, then the operation's own: none is swallowed
+        // because a later step of the same operation succeeded.
+        let kept = std::mem::take(&mut home.owed.errors);
+        for error in kept.into_iter().chain(error) {
+            failed = true;
+            if !matches!(
+                error,
+                RuntimeError::NotYetDue { .. } | RuntimeError::ConfirmationPending { .. }
+            ) {
+                home.alerts.alert(channel, error.code());
             }
         }
-        if error == Some(RuntimeError::QueueRefused)
-            || (action == Action::Rearm && error.is_some() && home.retry.is_some())
-        {
-            if home.retry.is_none() || action == Action::Rearm {
-                let delay = home
-                    .retry
-                    .as_ref()
-                    .map_or(1, |retry| (retry.delay * 2).min(300));
-                home.retry = Some(Retry {
-                    at: now.saturating_add(delay),
-                    delay,
-                });
-                self.retry_signal.notify_one();
-            }
-        } else if action == Action::Rearm && error.is_none() {
-            home.retry = None;
+        for code in std::mem::take(&mut home.owed.codes) {
+            home.alerts.alert(channel, code);
         }
-        if error.is_none() && action != Action::Read {
+        self.sync_timer(home);
+        if !failed && action != Action::Read {
             if let Some(wake) = self.wake.get() {
                 wake();
             }
         }
     }
 
+    /// Make the worker's timer reflect the debts. A timer exists only while a debt does.
+    fn sync_timer(&self, home: &mut Home) {
+        let timer = home.owed.timer();
+        if timer != home.retry {
+            home.retry = timer;
+            if timer.is_some() {
+                self.retry_signal.notify_one();
+            }
+        }
+    }
+
+    // The explicit re-arm (startup hook, tests): a repair attempt whether or not its timer is
+    // due, after any candidate that is due.
     async fn rearm(self: &Arc<Self>) {
+        self.run_step(true).await;
+    }
+
+    // The retry worker's tick: only what is due, in order, candidate before repair.
+    async fn retry_tick(self: &Arc<Self>) {
+        self.run_step(false).await;
+    }
+
+    async fn run_step(self: &Arc<Self>, explicit: bool) {
         let _ = self
-            .operate(Action::Rearm, |runtime, now| runtime.rearm(now))
+            .operate_owned(Action::Rearm, move |runtime, owed, tick| {
+                owed.step(runtime, tick, explicit)
+            })
             .await;
     }
 
@@ -355,9 +753,12 @@ impl BumpRuntime {
             return;
         }
         let facts = message_facts(msg);
+        // The arrival time is sampled once, on receipt, and fixes the deadline only. Its order
+        // against a reset or a claim is decided by admission to the owner, never by this value.
+        let observed_at = self.clock.now();
         let _ = self
-            .operate(Action::Change, move |runtime, now| {
-                runtime.observe(&facts, now)
+            .operate_owned(Action::Change, move |runtime, owed, tick| {
+                owed.admit(runtime, facts, observed_at, tick)
             })
             .await;
     }
@@ -367,14 +768,19 @@ impl BumpRuntime {
             return Ok(());
         };
         let handle = tokio::runtime::Handle::current();
-        self.operate(Action::Read, move |runtime, now| {
-            handle.block_on(runtime.run_reminder(now, &job))
+        self.operate_owned(Action::Read, move |runtime, owed, tick| {
+            // A newer admitted confirmation takes priority over sending an older owed cycle.
+            if tick.live && owed.candidate.is_some() && runtime.wake_owes_send(tick.now, &job)? {
+                owed.before_send(runtime, tick)?;
+            }
+            handle.block_on(runtime.run_reminder(tick.now, &job))
         })
         .await
         .map(|_| ())
         .map_err(|err| match err {
             RuntimeError::StorageBusy => runner::HandlerError::retry_after(err.code(), 1),
-            RuntimeError::NotYetDue { retry_in } => {
+            RuntimeError::NotYetDue { retry_in }
+            | RuntimeError::ConfirmationPending { retry_in } => {
                 runner::HandlerError::retry_after(err.code(), retry_in.max(1))
             }
             other => runner::HandlerError::terminal(other.code()),
@@ -385,18 +791,25 @@ impl BumpRuntime {
         let runner::FinalOutcome::Failed { code } = outcome else {
             return;
         };
+        let waiting = code == (RuntimeError::ConfirmationPending { retry_in: 0 }).code();
         if code != RuntimeError::StorageBusy.code()
             && code != (RuntimeError::NotYetDue { retry_in: 0 }).code()
+            && !waiting
         {
             return;
         }
         let runtime = self.clone();
         tokio::spawn(async move {
             let mut home = runtime.home.lock().await;
-            home.alerts.alert(
-                runtime.alert_channel.unwrap_or(0),
-                "bump_reminder_retry_exhausted",
-            );
+            home.alerts
+                .alert(runtime.alert_channel.unwrap_or(0), RETRY_EXHAUSTED);
+            if waiting {
+                // The wake gave up while a newer confirmation was still unresolved. Its cycle
+                // is still owed, so repair it once the candidate is resolved: the timer that
+                // existed for the failed job is gone, and nothing else would.
+                home.owed.reconcile(runtime.clock.now());
+                runtime.sync_timer(&mut home);
+            }
         });
     }
 }
@@ -515,7 +928,24 @@ impl<X: Sync, D: Sync> Feature<X, D> for BumpHook {
                     .map(|retry| retry.at);
                 match at {
                     None => runtime.retry_signal.notified().await,
-                    Some(at) if at <= runtime.clock.now() => runtime.rearm().await,
+                    Some(at) if at <= runtime.clock.now() => {
+                        runtime.retry_tick().await;
+                        // A wall clock that stepped back can leave a timer no tick can serve
+                        // yet. Never spin on it: wait for a nudge or a second.
+                        let unchanged = runtime
+                            .home
+                            .lock()
+                            .await
+                            .retry
+                            .as_ref()
+                            .is_some_and(|retry| retry.at == at);
+                        if unchanged {
+                            tokio::select! {
+                                () = runtime.retry_signal.notified() => {},
+                                () = tokio::time::sleep(Duration::from_secs(1)) => {},
+                            }
+                        }
+                    }
                     Some(at) => {
                         let delay = at.saturating_sub(runtime.clock.now()).clamp(1, 300);
                         tokio::select! {
@@ -573,17 +1003,21 @@ pub async fn reply(
     if matches!(call, Call::Reset) && staff == StaffCheck::NotStaff {
         return super::runtime::reset_reply_not_staff();
     }
-    let action = match call {
-        Call::Status => Action::Read,
-        Call::Reset => Action::Change,
+    let result = match call {
+        Call::Status => {
+            runtime
+                .operate(Action::Read, move |runtime, now| runtime.status(guild, now))
+                .await
+        }
+        Call::Reset => {
+            runtime
+                .operate_owned(Action::Change, move |runtime, owed, tick| {
+                    owed.reset(runtime, staff, guild, tick)
+                })
+                .await
+        }
     };
-    match runtime
-        .operate(action, move |runtime, now| match call {
-            Call::Status => runtime.status(guild, now),
-            Call::Reset => runtime.reset(staff, guild, now),
-        })
-        .await
-    {
+    match result {
         Ok(
             CommandOutcome::Done { reply }
             | CommandOutcome::WrongGuild { reply }
@@ -1166,7 +1600,7 @@ mod tests {
                 Call::Reset,
             )
             .await,
-            "queue_refused"
+            RESET_COMMITTED_PENDING
         );
         for delay in [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300] {
             let deadline = rig.clock.now() + delay;
@@ -1316,7 +1750,7 @@ mod tests {
             }
             let reset = reply(Some(&runtime), Some(GUILD), &staff, Call::Reset).await;
             if refusal {
-                assert_eq!(reset, "queue_refused");
+                assert_eq!(reset, RESET_COMMITTED_PENDING);
                 assert_eq!(rig.job_count(), cycle - 1);
                 conn.execute_batch("DROP TRIGGER refuse_wake").unwrap();
                 rig.clock.0.fetch_add(1, SeqCst);
