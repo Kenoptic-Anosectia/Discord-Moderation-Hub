@@ -91,6 +91,37 @@ fn voice_current_restart_has_zero_write_trace() {
 }
 
 #[test]
+fn voice_current_with_live_wal_has_zero_write_trace() {
+    let fixture = Fixture::new();
+    let writer = current(&fixture.db(), true);
+    assert_eq!(fixture.snapshot().len(), 3, "fixture has both WAL sidecars");
+    let reports = fixture.probe_untouched();
+    assert_eq!(selected(&reports, "voice_rooms"), ProbeStatus::Current);
+    writer
+        .execute_batch("UPDATE schema_versions SET version = 3 WHERE feature = 'voice_rooms';")
+        .unwrap();
+    assert_eq!(
+        selected(&fixture.probe_untouched(), "voice_rooms"),
+        ProbeStatus::Refused(ProbeRefusal::NewerVersion)
+    );
+}
+
+#[test]
+fn voice_pending_with_live_wal_is_refused_without_writes() {
+    let fixture = Fixture::new();
+    let writer = current(&fixture.db(), true);
+    writer
+        .execute_batch("UPDATE schema_versions SET version = 1 WHERE feature = 'voice_rooms';")
+        .unwrap();
+    let reports = fixture.probe_untouched();
+    assert_eq!(selected(&reports, "jobs"), ProbeStatus::Current);
+    assert_eq!(
+        selected(&reports, "voice_rooms"),
+        ProbeStatus::Refused(ProbeRefusal::AmbiguousWal)
+    );
+}
+
+#[test]
 fn voice_probe_refuses_leftover_wal_and_shm_without_touching_either() {
     let source = Fixture::new();
     let writer = current(&source.db(), true);
