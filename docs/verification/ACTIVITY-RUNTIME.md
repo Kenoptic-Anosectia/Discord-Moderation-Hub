@@ -51,7 +51,7 @@ Owner decision D13 (including privacy sign-off) is required before activation.
 - AC1 forfeits sessions requiring more than 366 records (`MAX_SESSION_RECORDS`).
 - The synchronous event-handler lock can block for the duration of a SQLite commit.
 - Changing the home guild leaves old guild checkpoint rows in place; AC2 does not read them.
-- `Store::commit` checks that the guild's `voice_sessions` rows inside its `IMMEDIATE` transaction match the runtime's last observed `expected` set, returning `RepoError::Stale` (`activity_stale`) without writing on mismatch. On `Stale`, the runtime stops (`stopped = true`), drops its unflushed `pending` batch (preferring one lost delta over double counting), and does not retry. Because equal session sets (for example both empty) cannot be told apart, this fences a restart overlap rather than two concurrently live processes; the full fence is a single-writer rule for wiring (or a lease/generation schema migration under Q1).
+- `Store::commit` checks that the guild's `voice_sessions` rows inside its `IMMEDIATE` transaction match the runtime's last observed `expected: &[SessionRow]` set across all five persisted columns (`user`, `channel`, `started_at`, `last_seen_at`, `segments`), including any malformed rows, returning `RepoError::Stale` (`activity_stale`) without writing on mismatch. On `Stale`, the runtime stops (`stopped = true`), drops its unflushed `pending` batch (preferring one lost delta over double counting), and does not retry. Because equal session sets (for example both empty) cannot be told apart, this fences a restart overlap rather than two concurrently live processes; the full fence is a single-writer rule for wiring (or a lease/generation schema migration under Q1).
 
 ## Offline evidence
 

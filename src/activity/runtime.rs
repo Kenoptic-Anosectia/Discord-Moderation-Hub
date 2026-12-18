@@ -5,7 +5,9 @@ use super::{
         self, AnomalyKind, Ledger, MessageEvent, MessageOutcome, VoiceEvent, VoiceOutcome,
         MAX_SNAPSHOT_SEGMENTS,
     },
-    repository::{Batch, DailyKey, RepoError, Repository, SavedSession, Store},
+    repository::{
+        encode_session, Batch, DailyKey, RepoError, Repository, SavedSession, SessionRow, Store,
+    },
 };
 use crate::{features::Feature, jobs::runner::BoxFuture, settings::Mode};
 use poise::serenity_prelude as serenity;
@@ -34,7 +36,7 @@ pub struct Runtime {
     settings: Settings,
     ledger: Ledger,
     pending: Batch,
-    expected_sessions: Vec<SavedSession>,
+    expected_sessions: Vec<SessionRow>,
     checkpoint: Option<i64>,
     stopped: bool,
 }
@@ -246,7 +248,10 @@ impl Runtime {
             self.stopped = true;
         } else {
             store.commit(guild, &self.pending, &open, &self.expected_sessions)?;
-            self.expected_sessions = open;
+            self.expected_sessions = open
+                .iter()
+                .map(|row| encode_session(guild, row))
+                .collect::<Result<_, _>>()?;
             // Stay on the original cadence after a late wake or a retry.
             self.checkpoint = Some(now - elapsed % CHECKPOINT_SECS);
         }
@@ -265,15 +270,12 @@ impl Runtime {
         let mut codes = Vec::new();
         let mut seen = BTreeSet::new();
         let loaded = store.load(guild)?;
-        let expected: Vec<SavedSession> = loaded
-            .iter()
-            .filter_map(|row| row.as_ref().ok().cloned())
-            .collect();
+        let expected: Vec<SessionRow> = loaded.iter().map(|row| row.raw.clone()).collect();
         for row in loaded {
             let SavedSession {
                 snapshot,
                 last_seen_at,
-            } = match row {
+            } = match row.decoded {
                 Ok(saved) => saved,
                 Err(code) => {
                     codes.push(code);
