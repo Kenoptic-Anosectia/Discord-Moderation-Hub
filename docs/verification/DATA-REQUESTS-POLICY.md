@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 22 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 23 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -541,10 +541,11 @@ while the journal keeps the step's intent.
   written `abandoned` with the reason. A `failed` intent holds the mark (8.3) until then.
 
 A durable withdrawal blocks new destructive intents for that request; a durable hold blocks
-new deletion intents for its subject and store. The journal writer decides which came first
-(8.10 rule 3). Neither reverses an earlier intent: existing local intents that must roll
-forward still do, open external intents are reconciled under 8.4, and the owner is told.
-A known rollback (`failed` for a local intent) is new processing, not roll-forward.
+new deletion intents for its subject and store. A stop awaiting verification or recording
+also pauses new destructive processing (8.10 rules 3 and 9). Neither reverses an earlier
+intent: existing local intents that must roll forward still do, open external intents are
+reconciled under 8.4, and the owner is told. A known rollback (`failed` for a local intent)
+is new processing, not roll-forward.
 
 A withdrawn request cannot be resumed or reconfirmed under the same id. The bot finishes
 reconciliation and any `stopped` voice-room coverage, then closes it with
@@ -981,8 +982,10 @@ apply every entry above M, in order:
 - for the request-journal database, any unapplied request entry: apply it by sequence
   (8.2). Rebuild and check the stop and hold index against the reconciled database before
   accepting any new intent. Apply withdrawals and hold placements and lifts even if an
-  old confirmation or release survived. A `response_intent` with no final outcome goes to
-  the lookup or the owner (8.2); the response is never resent.
+  old confirmation or release survived. Even a verified journal with no stop is not
+  proof that all stops were recorded: start with new destructive work paused under 8.10
+  rule 9. A `response_intent` with no final outcome goes to the lookup or the owner (8.2);
+  the response is never resent.
 
 Then M is raised (8.3). Every replayed or rolled-forward change acts only on the rows its
 intent's selector names (8.6), never on a wider set. Replay and rolling forward finish before
@@ -1460,7 +1463,11 @@ transaction has ended, so no step holds D while it appends.
    with the right reference. A refused entry is never retried blindly with the same values.
 3. **Authorisation and stops in one section.** Inside J, before opening `room_scope`,
    writing `complete` coverage or appending any new destructive intent, check 2.1 rule 5
-   against both the request database and the journal index.
+   against both the request database and the journal index. After these checks and
+   immediately before the append, obtain admission under rule 9. Owner release issuance
+   also requires admission and the stop and hold checks, but no prior release. An owner
+   performing a manual destructive item must use the same admission and intent boundary;
+   an item without that boundary stays unresolved.
    - `request_withdrawn` and `request_refused` block new destructive intents for their
      request as soon as written. Check completion and withdrawal under the same J: a
      withdrawal applies only to a still-open request, and an earlier withdrawal blocks
@@ -1500,8 +1507,9 @@ transaction has ended, so no step holds D while it appends.
    partial append is finished, not discarded, whenever one copy holds the entry complete
    with a valid chain: it is copied to the other copy and the witness is moved to it (8.2
    table). Only an entry that is complete on neither copy is cut off as never written; no
-   step ran for it, because nothing after the append starts before the entry is written. An
-   appended entry is valid at its sequence because it was appended under J after its
+   step ran for it, because nothing after the append starts before the entry is written.
+   Cutting a stop entry off does not prove there was no stop: rule 9 still holds new work.
+   An appended entry is valid at its sequence because it was appended under J after its
    checks. An uncommitted writer transaction rolls back. At
    start the index and the open scopes are rebuilt from the verified journal, after replay
    and before any handler, job or command runs (8.5), so no writer is in flight while they
@@ -1521,17 +1529,17 @@ transaction has ended, so no step holds D while it appends.
 
    | Phase | What fails | Already durable | Result |
    | --- | --- | --- | --- |
-   | a. Before the append | S or J wait | nothing | not started; retried, checks again |
-   | b. During the append | copy or witness write | N on 0 to 2 copies | same bytes again, or stop |
+   | a. Before the append | S or J wait | no new entry | ordinary retry; stops use rule 9 |
+   | b. During the append | copy or witness write | N on 0 to 2 copies | retry or stop; rule 9 |
    | c. After the append | D wait, step | intent N | no outcome; N rolled forward later |
    | d. In the step transaction | commit | N, maybe the change | `uncertain` or `failed` (8.1) |
    | e. After the commit | J wait, outcome | N and its step entry | outcome retried; no rerun |
    | f. After coverage commits | S wait, close | coverage step entry | open; close retried |
    | g. Apply stop or lift | D wait under J | withdrawal, refusal, hold event | keep blocked |
 
-   - **a.** Nothing for this step is in the journal or any database: it has no sequence, it
-     releases what it holds and is tried again later, with the checks of rule 1 and rule 3
-     made again at that time. This is the only phase in which "nothing was written" is true.
+   - **a.** No new journal entry or sequence exists. Ordinary work releases its locks and
+     is tried again later with the current checks of rules 1 and 3. A stop retains its
+     admission block even without a sequence (rule 9).
    - **b.** Not a timeout. The writer keeps J (and S, if the append is a `room_scope` intent
      under rule 4) and retries the remaining writes of the same entry, with the same bytes
      and the same sequence, up to `DSR_JOURNAL_APPEND_RETRIES` (3) times; it never writes a
@@ -1567,13 +1575,73 @@ transaction has ended, so no step holds D while it appends.
      application by the same sequence, not by appending a second entry. No success reply
      is sent before application. After a crash, even with a backup containing an older
      confirmation, replay applies the entries before any handler or new intent runs (8.5).
-     If the append itself did not finish, use phase b; do not acknowledge a stop that
-     cannot be recovered. A fully applied lift removes the hold, not the release checks.
+     If the append itself did not finish, use phase b and rule 9. Do not acknowledge an
+     unapplied stop. A fully applied lift removes the hold, not the release checks.
 
-For the GDPR reviewer: a withdrawal takes effect at one point in the journal's order (rule
-3), so a step is either authorised before it or never runs. Phase b may stop the bot when a
-journal location is unwritable; that is the fail-closed choice, and it needs Ava's approval
-(section 12).
+9. **Pause before a stop can be lost.** A stop here is a candidate withdrawal on a supported
+   route or a candidate hold placement from the owner. A hold lift is not a stop: losing a
+   lift leaves the placement active. The pause applies to new destructive data-request
+   work on this installation, not routine store retention, and is not a legal hold.
+   - **While running.** At intake, before verification or any wait for S, J or D, publish a
+     pending stop in memory. This is the first action on dispatch to stop intake; do not
+     send the event to a worker that can time out before publishing it. For a withdrawal
+     received outside the bot, the owner submits it to the same gate upon discovery;
+     owner hold commands enter through that gate too. If the gate cannot be reached,
+     stop destructive processing rather than continuing on an unchecked queue.
+   - Publish and admit using one atomic gate state (paused flag, pending stops, and a
+     revision changed whenever a stop enters). Publishing waits on no database or journal
+     lock. Admission under J checks that the pause is off and there is no pending stop.
+     If admission wins the race, it permits only the single append or release already in
+     flight under J, not a batch or a future retry. If publication wins, no new such work
+     is admitted. J still orders durable stops and intents, and a stop can be written while
+     the gate is paused. `request_completed` and any closure not already ordered by a
+     durable stop also require admission under J, so a missing stop cannot lose an open
+     request through closure. Applying an existing closure during replay is not admission.
+   - **Timeout or failed write.** Keep each pending stop until verified and durably
+     recorded and applied, or positively shown invalid or inapplicable. A canceled task,
+     timeout, inaccessible proof or failed verification service does not clear it. If J
+     times out before append, report `dsr_stop_state_unresolved` to the owner and retry
+     the stop, not the blocked work. If a partial append exhausts phase b retries, stop
+     the bot. Neither a clean log nor an unsent success reply clears this gate.
+   - **Every start and restore.** Default to a global pause on new destructive data-request
+     work, including new owner releases, before exposing any path that can start it. No
+     persisted enable flag, previous clearance, healthy journal or apparently clean
+     shutdown bypasses this. Reconcile earlier intents under 8.2 and 8.5 as usual. This
+     also covers a crash before intake publishes anything and a torn stop in neither
+     copy; in these cases there may be no evidence in the bot that a stop arrived.
+   - **Owner recovery.** In the paused process, after replay, the owner checks independent
+     source records for each enabled stop route (retrievable Discord messages, mailbox
+     receipt records and the owner's hold records as applicable). The check must cover
+     the interval since the last proven reconciliation (or first enablement if none is
+     provable) through the recovery intake cut, including downtime, and show continuity,
+     not just an empty search of partial logs. The cut is a per-source point through
+     which the owner has accounted for all arrivals. After the cut, stop ingress must
+     use the live gate before it can accept another stop; keep the global pause on
+     if this handoff cannot be guaranteed.
+     A verified stop is re-entered for its original request or hold key and applied via
+     rule 3, using its evidenced receipt time; never guess a request id, store or time.
+     If a source is missing, incomplete or cannot prove coverage, or a known stop cannot
+     be resolved, global pause stays on. A missing interaction receipt or a request for
+     members to resend is not evidence that no stop arrived. Fresh consent does not
+     clear this pause or an unresolved hold.
+   - Reopen only after the owner explicitly confirms the checks for the current process,
+     under J, the stop index agrees with the database, and no pending or in-flight stop
+     remains. Snapshot the gate revision at the recovery intake cut; compare it and clear
+     the pause atomically. A new stop invalidates clearance; extend the evidence review
+     through a new cut. If continuity cannot be established, leave destructive processing
+     disabled and escalate to Ava; there is no override based on a restored confirmation.
+     After reopening, open work needs fresh confirmation and any required fresh release
+     for this run. None can revive a withdrawn request or override an active hold.
+   - The pause does not move receipt dates or deadlines, or prevent an otherwise safe
+     status response or required replay. Persist no new message content, contacts or
+     identifiers for the pause; discard the in-memory stop after resolution and use only
+     the existing content-free journal entries for verified stops (8.6). Review sources
+     in place rather than copying them. See GDPR review item 57 for the availability and
+     evidence-retention trade-off.
+
+For the GDPR reviewer: durable stops order against new intents under rule 3. The pre-append
+pause and restart rule deliberately prefer delaying work to acting on possibly withdrawn
+authority. They and the shutdown on journal write failure need Ava's approval (section 12).
 
 ## 9. Private messages (DMs)
 
@@ -1655,7 +1723,7 @@ Appended to every notice:
 | Voice-room quarantine of an open scope: no use, cleanup or transfer of those rows (8.4) | F |
 | Deputy step `room_deputies`, deputy-grant fence, deputy check in coverage (8.4) | F |
 | Conditional journal appends and the lock order S, J, D (8.10) | C |
-| Durable withdrawal and hold placement/lift; release invalidation (7, 8.2, 8.10) | C, F |
+| Durable stops and pre-append pause/recovery (7, 8.2, 8.10) | C, F |
 | Timeouts and partial journal writes by phase (8.10 rule 8) | C |
 | Scope gate held by voice-room writers and controls (8.10 rules 4 to 6) | F |
 | Request entries in the journal and the sealed route record (8.2, 8.8) | C |
@@ -1828,6 +1896,11 @@ range. The list below names each of them and every other judgement in this contr
     requests, no automatic expiry, release invalidation and the fresh-release rule after
     a lift, legacy hold reconciliation, and retention (active placements, paired pruning
     after lift, and delayed pruning of unrelated entries).
+57. Unrecorded stops (8.10 rule 9, inventory 5): review the global pause at stop intake
+    and every restart, owner evidence coverage and source retention, how long new erasure
+    can remain paused, and fresh confirmation/release after recovery. Review the risk of
+    an unusable stop route and the decision not to persist new content or identifiers.
+    The response clock keeps running and the pause does not make profile data holdable.
 
 ## 12. Open decisions for Ava
 
@@ -1898,6 +1971,9 @@ range. The list below names each of them and every other judgement in this contr
   complete journal.
 - Confirm the durable withdrawal and hold rules (GDPR review item 56), including the
   legacy hold baseline and that active or not-yet-prunable stops can delay journal pruning.
+- Confirm the recovery pause (8.10 rule 9, GDPR review item 57). Choose which stop routes
+  can prove continuity without storing message content, and approve leaving destructive
+  processing disabled when the owner cannot establish that a stop was not lost.
 
 ## 13. Out of scope
 

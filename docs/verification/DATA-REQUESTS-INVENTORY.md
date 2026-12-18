@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 22 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 23 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -287,6 +287,15 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   A lift must name the active hold, and a fresh owner release is required after application.
   Active holds are retained; a placement and its lift are retained and pruned together
   under policy 8.6. No hold can apply to profile data. For the GDPR reviewer: policy item 56.
+  **Unrecorded stops.** A candidate withdrawal or hold placement pauses new destructive
+  data-request work before it waits for the journal lock. A timeout does not clear it.
+  Every start or restore begins with that work paused, even with a healthy journal, since
+  a crash can lose a stop before the first write or on both copies. Reconcile earlier
+  intents as above. Resume only after the owner reconciles the source records without
+  gaps and applies all verified stops; if evidence is missing, stay paused. Resumed work
+  needs fresh confirmation and any required fresh release. The response clock keeps
+  running; no new contact or message data is retained for the pause. See policy 8.10
+  rule 9 and GDPR review item 57. This pause is not a legal hold on a store.
   Each replayed step acts only on the rows its selector names (3.4): a closed room by channel id
   (a handed-over room is never deleted by replay; an older backup that still shows the
   member as a room owner, from before voice-room coverage ended, stops the bot through
