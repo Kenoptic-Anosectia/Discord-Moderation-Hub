@@ -3052,6 +3052,13 @@ mod w8_log_routing_tests;
 #[cfg(test)]
 mod w8_voice_rooms_tests;
 
+// ---------------------------------------------------------------------------
+// W8-MIG-C: migration settings carried into startup, inert and redacted.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod w8_migration_tests;
+
 #[cfg(test)]
 mod w3c_tests {
     use super::*;
