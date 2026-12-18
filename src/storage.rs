@@ -831,6 +831,9 @@ pub enum ProbeRefusal {
     NewerVersion,
     /// A write-ahead log or rollback journal is left in a state the probe cannot read safely.
     AmbiguousWal,
+    /// A `-wal` or `-shm` file exists beside the store. Reading a WAL database writes its
+    /// shared-memory index, so the probe does not open the database at all.
+    WalPresent,
     /// A competing writer holds a lock that blocks a read.
     Busy,
     /// The file or its sidecars changed while the probe read an immutable view.
@@ -848,6 +851,7 @@ impl ProbeRefusal {
             ProbeRefusal::CorruptVersion => "corrupt_stored_version",
             ProbeRefusal::NewerVersion => "stored_version_newer",
             ProbeRefusal::AmbiguousWal => "ambiguous_wal",
+            ProbeRefusal::WalPresent => "wal_present",
             ProbeRefusal::Busy => "busy",
             ProbeRefusal::ChangedDuringProbe => "changed_during_probe",
         }
@@ -2665,24 +2669,74 @@ mod probe_tests {
 
     #[test]
     fn competing_immediate_writer_does_not_block_or_leak_uncommitted_version() {
-        for wal in [false, true] {
-            let dir = Scratch::new(if wal { "writer-wal" } else { "writer-journal" });
-            let writer = writer_with_uncommitted_bump(&dir.db(), wal);
-            let reports = probe(MigrationFamily::Core, &dir.db());
-            let activity = report(&reports, "activity");
-            assert_eq!(activity.status, ProbeStatus::Current, "wal={wal}");
-            assert_eq!(activity.from, Some(1), "wal={wal}");
-            // The writer still owns the lock: the probe never took or released it.
-            writer.execute_batch("COMMIT").unwrap();
-            let after = probe(MigrationFamily::Core, &dir.db());
-            let activity = report(&after, "activity");
-            assert_eq!(
-                activity.status,
-                refused(ProbeRefusal::NewerVersion),
-                "wal={wal}"
-            );
-            assert_eq!(activity.from, Some(2), "wal={wal}");
+        // A live WAL writer is covered by `live_wal_writer_is_refused_without_any_change`:
+        // reading a WAL database writes its shared-memory file, so it is never opened.
+        let dir = Scratch::new("writer-journal");
+        let writer = writer_with_uncommitted_bump(&dir.db(), false);
+        let reports = probe(MigrationFamily::Core, &dir.db());
+        let activity = report(&reports, "activity");
+        assert_eq!(activity.status, ProbeStatus::Current);
+        assert_eq!(activity.from, Some(1));
+        // The writer still owns the lock: the probe never took or released it.
+        writer.execute_batch("COMMIT").unwrap();
+        let after = probe(MigrationFamily::Core, &dir.db());
+        let activity = report(&after, "activity");
+        assert_eq!(activity.status, refused(ProbeRefusal::NewerVersion));
+        assert_eq!(activity.from, Some(2));
+    }
+
+    /// Name, length, modified time and bytes of every entry. Windows refuses to read a
+    /// `-shm` file while a transaction holds its lock; those bytes are `None`.
+    fn contents(dir: &Path) -> Vec<(String, u64, SystemTime, Option<Vec<u8>>)> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let meta = entry.metadata().unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    meta.len(),
+                    meta.modified().unwrap(),
+                    std::fs::read(entry.path()).ok(),
+                )
+            })
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    #[test]
+    fn live_wal_writer_is_refused_without_any_change() {
+        let dir = Scratch::new("writer-wal-refused");
+        let writer = writer_with_uncommitted_bump(&dir.db(), true);
+        assert_eq!(
+            names(&dir.0),
+            ["store.sqlite", "store.sqlite-shm", "store.sqlite-wal"],
+            "fixture must hold all three files"
+        );
+        let before = contents(&dir.0);
+        for family in [
+            MigrationFamily::Core,
+            MigrationFamily::Ticket,
+            MigrationFamily::ReactionRole,
+        ] {
+            all_refused(&probe(family, &dir.db()), ProbeRefusal::WalPresent);
         }
+        assert!(
+            contents(&dir.0) == before,
+            "bytes, mtimes or listing changed"
+        );
+        // A committed change does not make the sidecars harmless.
+        writer.execute_batch("COMMIT").unwrap();
+        let before = contents(&dir.0);
+        all_refused(
+            &probe(MigrationFamily::Core, &dir.db()),
+            ProbeRefusal::WalPresent,
+        );
+        assert!(
+            contents(&dir.0) == before,
+            "bytes, mtimes or listing changed"
+        );
     }
 
     #[test]
@@ -2709,7 +2763,7 @@ mod probe_tests {
         );
         let before = listing(&crashed.0);
         let reports = probe(MigrationFamily::Core, &crashed.db());
-        all_refused(&reports, ProbeRefusal::AmbiguousWal);
+        all_refused(&reports, ProbeRefusal::WalPresent);
         assert_eq!(listing(&crashed.0), before, "no sidecar may be created");
         drop(writer);
     }
@@ -2734,7 +2788,7 @@ mod probe_tests {
         let before = listing(&rollback.0);
         all_refused(
             &probe(MigrationFamily::Core, &rollback.db()),
-            ProbeRefusal::AmbiguousWal,
+            ProbeRefusal::WalPresent,
         );
         assert_eq!(listing(&rollback.0), before);
 
@@ -2757,7 +2811,7 @@ mod probe_tests {
         std::fs::write(&log, b"orphan log").unwrap();
         all_refused(
             &probe(MigrationFamily::ReactionRole, &empty.db()),
-            ProbeRefusal::AmbiguousWal,
+            ProbeRefusal::WalPresent,
         );
     }
 
@@ -2771,6 +2825,7 @@ mod probe_tests {
             ProbeRefusal::CorruptVersion,
             ProbeRefusal::NewerVersion,
             ProbeRefusal::AmbiguousWal,
+            ProbeRefusal::WalPresent,
             ProbeRefusal::Busy,
             ProbeRefusal::ChangedDuringProbe,
         ];
