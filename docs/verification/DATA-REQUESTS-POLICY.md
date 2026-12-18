@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 31 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 32 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -1554,20 +1554,38 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
        `removed` line is journaled with actor `unknown` and bounds, and a removal after
        the deadline is journaled late or `possibly_late` as below.
      - *Removal order, the same for both actors, per copy, under `delete.lock`:* (a) check
-       that the record is present; if it is, append a `removing` line (request id, copy,
-       generation, deadline, actor, run, boot or helper id, UTC time) to the actor's own
+       that the record is present and keep that UTC time in memory as the presence time;
+       if it is present, append a `removing` line (request id, copy, generation, deadline,
+       actor, run, boot or helper id, acquisition id, presence time) to the actor's own
        log and flush it. The line proves the record was present at that time. (b) Delete
        the record, flush the directory and check it is gone. (c) Append a `removed` line
-       with the time it was seen gone, flush it, and release the lock. (d) Once its helper
+       with the same identifiers, the same presence time, the time it was seen gone and
+       `pre=ok` or `pre=failed` (whether the (a) write and flush both reported success),
+       flush it, and release the lock. A failed (c) write may be retried with the same
+       content while the hold limit allows. (d) Once its helper
        has exited, the bot appends its entry under J (8.10); the marker is deleted only
        once a durable `removed` or
        `found_absent` line, or the entry, names that copy. If the record is already
        absent at (a), the actor appends a `found_absent` line (time found) instead,
-       deletes nothing and releases the lock. Each line carries a checksum; a torn or bad
-       line is not evidence.
-     - *Actor and bounds.* Only a `removed` line names an actor (`bot` or `sweep`): that
-       actor saw the record present and its own delete succeeded while it held the lock.
-       Its bounds are its `removing` and `removed` times. Every other entry has actor
+       deletes nothing and releases the lock.
+     - *Line format and partial writes.* Each line is one newline-ended record with its
+       own checksum. A line that is torn, cut short, has a bad checksum or has no final
+       newline is not evidence and is ignored; reading resumes after the next newline.
+       After any failed write the writer starts its next line with a newline, so a torn
+       line never joins a later valid one. Torn lines are counted as `log_torn` at import
+       and raise `dsr_route_log_unwritable`. A line is never repaired or completed from
+       another line.
+     - *Actor and bounds.* A valid `removed` line is complete evidence on its own: that
+       actor saw the record present at its presence time and its own delete succeeded
+       while it held the lock. It names the actor (`bot` or `sweep`), and its bounds are
+       its presence time and its seen-gone time, whether or not a valid `removing` line
+       with the same acquisition id survives (`pre=failed`, or a torn or missing (a)
+       line). The presence time is the actor's own clock reading at (a), carried in
+       memory to (c); it is not taken from another line and is not invented. If a valid
+       `removing` line with the same acquisition id is also held, its presence time must
+       be equal; if it is not, neither line names an actor, the copy is treated as having
+       no `removed` line, and the mismatch raises `dsr_route_evidence_incomplete`.
+       Every entry without a valid `removed` line has actor
        `unknown`; its latest time is the earliest `found_absent` time, and its earliest
        time is the latest `removing` time of that copy and generation held from either
        actor (the record was present then, and nobody else could delete it before that
@@ -1581,9 +1599,13 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
        comes first) without a `removing` line and its marker is kept. A record is due in
        the sweep's two-interval window (item 2) and at the bot's limit; a log that cannot
        be written never moves a due removal to a later pass, so a persistent log failure
-       does not make a removal late. Such a removal has no presence line: its entry has
+       does not make a removal late. If the log is writable again by (c), the `removed`
+       line (`pre=failed`) is the evidence as above and the marker is then deleted. Only
+       when no valid `removed` line survives either does the removal lack evidence of
+       its own: its entry has
        actor `unknown`, no earliest time, and a latest time from the first later
-       `found_absent` line or start-up check. Each actor counts these as `log_unwritable`
+       `found_absent` line or start-up check. Each actor counts every failed or
+       unconfirmed write as `log_unwritable`, also when a later line succeeded
        (the sweep in its heartbeat, a helper in its exit status to the bot), which raises
        `dsr_route_log_unwritable` (item 5). Each file ends with an `end` line and is
        renamed to `.log` when its writer closes it. The bot renames the file of a helper
@@ -1591,6 +1613,18 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
        `.part` files, to `.log` unchanged; a sweep run, holding `sweep.lock`, does the same
        for leftover sweep files. A `.part` file whose writer is still alive is never
        renamed.
+     - *Partial-log results, per copy.* The result depends only on the valid lines held
+       at import, so each row also holds after a crash, restart and repeated import.
+
+       | (a) `removing` line | (c) `removed` line | Actor | Earliest | Latest |
+       |---|---|---|---|---|
+       | valid | valid | that actor | presence time | seen-gone time |
+       | failed or torn | valid, `pre=failed` | that actor | presence time | seen-gone time |
+       | valid | failed, torn, or crash | `unknown` | latest `removing` | first `found_absent` |
+       | failed or torn | failed, torn, or crash | `unknown` | unknown | first `found_absent` |
+
+       In the first two rows the marker is deleted after (c); in the last two it is kept
+       until the `found_absent` line or the entry is durable.
      - *Example, the bot and the sweep racing:* the bot deletes a record and crashes
        before its entry; its `removing` line is durable. The sweep then finds the record
        absent and writes `found_absent`. The entry has actor `unknown`, earliest time the
@@ -1614,6 +1648,9 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
        arrive later (for example a renamed `.part` file) give a new entry for the same
        request and copy; the latest is the record and earlier ones stay as history.
        Import runs when the bot next holds J and at every start, before any handler.
+       An `unknown` entry is followed by one with the actor and exact bounds only when a
+       valid `removed` line for that copy and generation turns up later (for example in
+       a renamed `.part` file); a torn line never changes an entry.
   5. **Sweep health.** At start and once per interval while running, the bot checks both
      heartbeats. One older than two intervals, or missing, raises `dsr_route_sweep_stale`
      to the owner. A fresh heartbeat is not proof of progress: an overdue count above
@@ -1680,7 +1717,14 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
      deadline (with an hourly interval and a deadline one minute after a run, the record
      is deleted at the first run that finds it due, before the deadline; its marker is
      kept, `dsr_route_log_unwritable` is raised, and the entry later has actor `unknown`
-     and no earliest time).
+     and no earliest time); and partial log recovery: a failed (a) write then a
+     successful (c) (the entry names the actor with the presence time from the `removed`
+     line, the marker is deleted, `log_unwritable` is counted); a torn (a) line then a
+     valid (c) line in the same file (the torn line is skipped and the next is read); a
+     (c) write that fails and then succeeds on retry; a crash after a failed (a) and a
+     successful (c), then restart and import twice (one entry, de-duplicated); a
+     `removing` line whose presence time differs from its `removed` line (no actor,
+     mismatch raised); and a torn last line with no newline.
 - **Missing or unreadable record** (a fault: it must exist from receipt to the final
   delivery outcome, or until its removal under the expiry rules above; checked at start-up
   and before each send). The response for that
@@ -2319,7 +2363,9 @@ range. The list below names each of them and every other judgement in this contr
     proven current holder is ended and a waiter or a former holder never is; and a due
     removal that a
     log write failure does not delay (the `dsr_route_log_unwritable` alert and the
-    weaker evidence). The bot and the sweep remove a copy only
+    weaker evidence); a valid `removed` line that carries its own presence time and
+    names the actor even when its `removing` line failed or is torn (`pre=failed`); and
+    torn lines skipped, never used as evidence. The bot and the sweep remove a copy only
     under its `delete.lock`, each
     writing a `removing` line first; only a `removed` line names the actor, and other
     removals are journaled with actor `unknown` and bounds from those lines (bounds

@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 31 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 32 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -348,8 +348,10 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   to two sweep intervals early, so one missed or stalled pass still meets the deadline,
   and a sweep that runs on time but makes no progress is reported, not counted as
   healthy. A log that cannot be written never
-  delays a due removal: the record is still deleted on time, the evidence is weaker
-  (actor and earliest time unknown) and the owner is told.
+  delays a due removal: the record is still deleted on time and the owner is told. If
+  the line written after deleting survives, it carries the time the record was seen
+  present and names the actor; if not, the actor and earliest time are unknown. A torn
+  log line is skipped and is never evidence.
   The bot and the sweep remove a copy one at a time, under a shared per-copy lock, each
   writing a line before deleting; only a line proving its own deletion names the actor,
   otherwise the actor is unknown. Each removal is journaled with its time or bounds; the
