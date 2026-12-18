@@ -8,7 +8,7 @@ use crate::features::{
 use crate::jobs::queue::JobState;
 use crate::jobs::runner::{Runner, RunnerConfig};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use tokio::sync::watch;
 
 const GUILD: u64 = 930_101;
@@ -29,6 +29,11 @@ struct TestTime {
     lock_reads_left: AtomicI64,
     last_lock_at: AtomicI64,
     locks_taken: AtomicUsize,
+    /// Wall-clock delay after a helper lock is taken, before `now` returns.
+    /// The helper lock lasts a fixed 6s from that take, while the real
+    /// connection gives up after 5s, so a delay here lets the write outlast
+    /// the lock. Zero except where a test is reproducing that gap.
+    stall_after_lock_ms: AtomicU64,
 }
 
 impl TestTime {
@@ -41,6 +46,7 @@ impl TestTime {
             lock_reads_left: AtomicI64::new(0),
             last_lock_at: AtomicI64::new(i64::MIN),
             locks_taken: AtomicUsize::new(0),
+            stall_after_lock_ms: AtomicU64::new(0),
         })
     }
 
@@ -63,12 +69,12 @@ impl TestTime {
             .unwrap_or_else(|| self.runner_secs())
     }
 
-    fn maybe_lock(&self, runner: i64) {
+    fn maybe_lock(&self, runner: i64) -> bool {
         if self.lock_reads_left.load(SeqCst) <= 0 || self.last_lock_at.load(SeqCst) == runner {
-            return;
+            return false;
         }
         let Some(path) = self.db_path.lock().unwrap().clone() else {
-            return;
+            return false;
         };
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.busy_timeout(Duration::from_secs(10)).unwrap();
@@ -80,6 +86,7 @@ impl TestTime {
             std::thread::sleep(Duration::from_millis(6_000));
             let _ = conn.execute_batch("ROLLBACK");
         });
+        true
     }
 
     fn wait_until(&self, target: i64) -> BoxFuture<'_, ()> {
@@ -100,7 +107,12 @@ impl TestTime {
 impl Clock for TestTime {
     fn now(&self) -> i64 {
         let runner = self.runner_secs();
-        self.maybe_lock(runner);
+        if self.maybe_lock(runner) {
+            let stall = self.stall_after_lock_ms.load(SeqCst);
+            if stall > 0 {
+                std::thread::sleep(Duration::from_millis(stall));
+            }
+        }
         if let Some(v) = *self.bump_freeze.lock().unwrap() {
             return v;
         }
@@ -506,6 +518,9 @@ async fn r1_busy_mark_is_retried_by_the_runner_and_posts_once() {
     );
     let job_id = initial_jobs[0].id;
 
+    // Longer than the 1s margin between the 6s helper lock and the 5s busy
+    // timeout, so a late write commits unless the lock is held on purpose.
+    rig.time.stall_after_lock_ms.store(4_500, SeqCst);
     rig.time.lock_reads_left.store(1, SeqCst);
     rig.time.set(due);
     assert!(
@@ -516,7 +531,14 @@ async fn r1_busy_mark_is_retried_by_the_runner_and_posts_once() {
     let after_first = rig.jobs();
     assert_eq!(after_first.len(), 1);
     assert_eq!(after_first[0].id, job_id);
-    assert_eq!(after_first[0].state, JobState::Pending);
+    assert_eq!(
+        after_first[0].state,
+        JobState::Pending,
+        "busy claim must stay pending until the clock advances; job={:?} reminded={:?} sent={}",
+        after_first[0],
+        rig.row().map(|row| row.reminded),
+        rig.sent().len()
+    );
     assert_eq!(after_first[0].attempts, 1);
     assert_eq!(
         after_first[0].last_error_code.as_deref(),
@@ -703,6 +725,7 @@ async fn r6c_mixed_early_and_busy_failures_share_one_claim_budget() {
     assert_eq!(after_first.attempts, 1);
     assert_eq!(after_first.last_error_code.as_deref(), Some("not_yet_due"));
 
+    rig.time.stall_after_lock_ms.store(4_500, SeqCst);
     rig.time.lock_reads_left.store(1, SeqCst);
     rig.time.set(after_first.due_at);
     assert!(
@@ -711,8 +734,22 @@ async fn r6c_mixed_early_and_busy_failures_share_one_claim_budget() {
     );
     rig.settle(job_id).await;
     let after_second = rig.job(job_id).unwrap();
-    assert_eq!(after_second.attempts, 2);
-    assert_eq!(after_second.state, JobState::Pending);
+    assert_eq!(
+        after_second.attempts,
+        2,
+        "job={:?} reminded={:?} sent={}",
+        after_second,
+        rig.row().map(|row| row.reminded),
+        rig.sent().len()
+    );
+    assert_eq!(
+        after_second.state,
+        JobState::Pending,
+        "busy claim must stay pending until the clock advances; job={:?} reminded={:?} sent={}",
+        after_second,
+        rig.row().map(|row| row.reminded),
+        rig.sent().len()
+    );
     assert_eq!(
         after_second.last_error_code.as_deref(),
         Some("storage_busy")
