@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 19 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 20 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -119,6 +119,9 @@ Notes:
   any deputy intent uses `deputies_kept`: it skips both deputy checks (live and on replay)
   once the journal shows no deputy intent for the checkpoint that could have deleted a
   row. Coverage records checks, not a deletion, so its success outcome is always `done`.
+  The `deputies_kept` check and the coverage intent are one conditional journal append, and
+  every deputy intent is refused once a live coverage intent exists, so whichever comes
+  first wins and the other writes nothing (policy 8.10).
   Every restored database
   without its step entry is checked, including a backup taken after the checkpoint while
   a close was still racing the scan; only a database from after coverage is
@@ -134,6 +137,9 @@ Notes:
   `stopped` coverage. A quarantined row present at start-up may be stale from a restore:
   it is closed automatically only if its channel is gone; otherwise the owner records
   `owner_set`, `still_owned` or `closed`. Nothing closes another member's room by guesswork.
+  Voice-room writes and controls hold the home server's scope gate from their check to
+  their commit, and the checkpoint is written with that gate held exclusive, so a transfer
+  or deputy grant in flight finishes before the checkpoint or is refused (policy 8.10).
   The member's deputy rows stay quarantined until coverage, and coverage cannot complete
   before the deputy step: a crash or restore before that step, or a lost confirmation,
   leaves them quarantined (not usable, not grantable again) until the deletion runs with

@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 19 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 20 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -416,7 +416,8 @@ does not start. It never assumes that nothing needs replaying.
 ### 8.1 Journal entries (the deletion record)
 
 All entries are content-free and append-only. A single writer appends them one at a time, so
-sequence numbers are unique and ordered even when several steps run at once. Each entry has:
+sequence numbers are unique and ordered even when several steps run at once. An append and
+the checks it depends on run together in the writer's critical section (8.10). Each entry has:
 a random entry id, a sequence number (one higher than the entry before), a digest of the
 previous entry, the entry kind, the installation id (8.5), the request id (none for a
 `/profile` deletion), the home server id, the subject as a keyed one-way token of the Discord
@@ -524,8 +525,9 @@ while the journal keeps the step's intent.
 
 A hold or withdrawal recorded while an intent is open without a final outcome does not stop
 that step: it is rolled forward and the owner is told. Holds and withdrawals apply to every
-step whose intent is not yet written. For the GDPR reviewer: finishing an authorised step
-after a restore without asking again.
+step whose intent is not yet written; which of the two came first is decided inside the
+journal writer's critical section (8.10 rule 3). For the GDPR reviewer: finishing an
+authorised step after a restore without asking again.
 
 This covers the profile step, the other local stores, and the local half of an external step.
 An owner's removal of audit-queue entries is made through the restricted operator surface and
@@ -694,10 +696,13 @@ external step has a fixed order, named per store in inventory section 3.1:
       `abandoned` after `failed` (the transaction is known to have rolled back, so nothing
       was deleted). An intent with no outcome, `uncertain`, `done` or `already_absent` is
       rolled forward (8.2) and must be referenced instead; a `failed` one is first written
-      `abandoned` (reason `withdrawn` or `refused`). The bot checks this in the journal before
-      it writes the coverage intent. The single journal writer (8.6) then refuses any new
-      `room_deputies` intent for a checkpoint that has a coverage intent not ended
-      `abandoned`, so no deputy intent can appear after the check. A `deputies_kept`
+      `abandoned` (reason `withdrawn` or `refused`). The journal writer makes this check and
+      appends the coverage intent in one critical section, and makes the matching fence
+      check (no coverage intent of the checkpoint not ended `abandoned`) before every
+      `room_deputies` intent in that same section (8.10). Whichever is appended first wins;
+      the other is refused and writes nothing, so no deputy intent can appear between the
+      check and the coverage intent. A `room_deputies` reference is checked to name the
+      latest deputy intent in that section too. A `deputies_kept`
       coverage does neither deputy check in its transaction (below): the member's deputy
       rows stay unchanged as theirs. No intent is invented, and no deputy row of any member
       is deleted for it.
@@ -758,12 +763,14 @@ external step has a fixed order, named per store in inventory section 3.1:
     of this section and the owner's `room_resolved` act on it.
   - The member cannot create or claim a room in that home server, and no one can add the
     member as a deputy there (`/vc` deputy add or any other path to `voice_room_deputies`).
-  - Every voice-room write that changes ownership or adds a deputy row checks the open
-    scopes inside its own write transaction. The subject is added when the `room_scope`
-    intent is flushed, before the checkpoint's transaction takes the write lock, so a
-    transfer or deputy grant either committed before the checkpoint (the row exists and is
-    covered by the per-room or `room_deputies` step) or is refused. Removing a deputy row
-    is not fenced: it only removes data.
+  - Every voice-room write that changes ownership or adds a deputy row, and every command
+    that reads ownership or deputyship to allow an action, holds the home server's scope
+    gate shared from its check of the open scopes to its commit (8.10). The `room_scope`
+    intent is appended, and the subject added to the open scopes, with that gate held
+    exclusive. So a transfer or deputy grant in flight either commits before the intent is
+    appended (the row exists and is covered by the per-room or `room_deputies` step) or
+    starts after the subject is in the set and is refused; no check can pass while the
+    intent is being written. Removing a deputy row is not fenced: it only removes data.
   - **Rows found at start-up.** At every start, after replay and before any handler, the
     bot lists the quarantined owner rows (channel ids, in memory only). Such a row may be
     stale from a restore while the live room belongs to someone else, and the bot cannot
@@ -783,7 +790,8 @@ external step has a fixed order, named per store in inventory section 3.1:
     uncertain transfer is settled by the row the database holds: a row that still names the
     member stays quarantined and is handled as above.
   - When the coverage step entry commits, the scope closes and the quarantine of that
-    subject ends for that database. Because a `complete` coverage needs the
+    subject ends for that database (the subject leaves the open scopes under the scope gate
+    once the transaction is done, 8.10 rule 6). Because a `complete` coverage needs the
     `room_deputies` step entry in that database (above), the quarantine of the member's
     deputy rows never ends before they are deleted, and a `stopped` coverage ends it only
     with the rows kept as the member's after a withdrawal or refusal. Example: A is deputy
@@ -970,6 +978,9 @@ restored; only their local halves are replayed, from their own intents.
   `room_deputies` intent of that checkpoint not ended `abandoned` after `failed`; or a
   `room_deputies` intent of that checkpoint was written after a coverage intent not ended
   `abandoned` (`dsr_room_deputy_unresolved`);
+- two `room_coverage` intents of one checkpoint, neither ended `abandoned`, or a coverage
+  intent written before its referenced `room_deputies` intent had outcome `done` or
+  `already_absent` (8.10 rule 1; `dsr_room_deputy_unresolved`);
 - a `room_coverage` intent with outcome `already_absent` (its only success outcome is
   `done`, 8.2);
 - a restored voice-room owner row cannot be reconciled from the journal (8.4) and no
@@ -1340,6 +1351,90 @@ For the GDPR reviewer: the fault row holding a Discord user id inside the databa
 short time, the evidence the owner relies on in rule 4, taking the member's stated date when
 a claim can be neither established nor ruled out, and the undetectable unmentioned attempt.
 
+### 8.10 Locks: checks and the writes that depend on them
+
+In plain words: a check and the write that depends on it happen under one lock, so no other
+step can slip in between them. Locks are always taken in one fixed order, so two steps can
+never wait for each other forever.
+
+The bot runs as one process and is the only writer while it runs; the offline operator
+commands (8.4, 8.5) run only while the bot is stopped. Three kinds of lock are used:
+
+| Lock | What it is | What it guards |
+| --- | --- | --- |
+| S, scope gate | in memory, one per home server, shared or exclusive | the open scopes (8.4) |
+| J, journal lock | in memory, the single writer's critical section | every journal append |
+| D, write lock | SQLite's lock from `BEGIN IMMEDIATE`, one per database | that database |
+
+**Lock order.** Locks are taken only in the order S, then J, then D, and never in reverse: a
+holder of D never waits for J or S, a holder of J never waits for S, and no step holds two
+D locks at once. A cycle of waits therefore cannot form. Every wait has a timeout; a step
+that times out has written nothing (no entry, no row), releases what it holds and is
+retried later. In 8.2 an intent is appended before its step transaction takes D and its
+outcome after that transaction has ended, so no step holds D while it appends.
+
+1. **Conditional append.** Inside J the writer checks the entry's journal preconditions
+   against the journal as it stands (an in-memory index of the entries, rebuilt at start
+   from the verified journal), then appends and flushes the entry to both copies and the
+   witness (8.6), and only then releases J. If a precondition fails, nothing is appended
+   and the caller gets a refusal code (not journaled). Preconditions in this contract:
+   - a `room_deputies` intent: its checkpoint has no `room_coverage` intent whose outcome
+     is not `abandoned`;
+   - a `room_coverage` intent: no other coverage intent of the checkpoint whose outcome is
+     not `abandoned`; with a `room_deputies` reference, it names the latest deputy intent
+     of the checkpoint and that intent has outcome `done` or `already_absent`; with
+     `deputies_kept`, the end code is `stopped` and the checkpoint has no deputy intent
+     except ones `abandoned` after `failed` (8.4);
+   - every intent that is new processing: the checks of rule 3.
+2. **The loser of a race.** Whichever of two conflicting entries reaches J first is appended;
+   the second is refused. A deputy intent refused because a coverage intent exists deletes
+   nothing, and the member's deputy rows stay as they are (kept as the member's after a
+   `stopped` coverage). A coverage intent refused because a deputy intent came first, or
+   because its reference is no longer the latest, writes nothing: the scope stays open and
+   the quarantine stays; the bot waits for that deputy intent's final outcome (it is rolled
+   forward, 8.2, or written `abandoned` after `failed`) and then appends a coverage intent
+   with the right reference. A refused entry is never retried blindly with the same values.
+3. **Authorisation and withdrawal in one section.** For an intent that is new processing,
+   the checks of 2.1 rule 5 (kind, scope, holds, identity, release) are made again inside J
+   just before its append, by reading the request-journal database. Recording a
+   withdrawal, a refusal or a hold also takes J and commits its database write (taking that
+   database's D) before J is released. So a withdrawal is either recorded first, and the
+   intent is refused, or recorded after the intent is written, and that step is rolled
+   forward and the owner is told (8.2). This is the only case in which J is held while a D
+   is taken.
+4. **Opening a scope.** The `room_scope` intent is appended with S held exclusive for its
+   home server: take S exclusive, take J, run rule 3 and append the intent, release J, add
+   the subject to the open scopes, release S. Only then does the checkpoint's own step
+   transaction take D.
+5. **Voice-room writers and controls.** Every voice-room write that changes ownership or adds
+   a deputy row (new room, claim, transfer, deputy add, or any other path) holds S shared
+   for its home server from its check of the open scopes to its commit: take S shared,
+   `BEGIN IMMEDIATE`, check, write, commit, release D, release S. Every command that reads
+   ownership or deputyship to allow an action holds S shared from that check until its
+   action, including any Discord call, has finished or timed out. A writer or command in
+   flight when a scope opens therefore finishes before the `room_scope` intent is appended
+   (S exclusive waits for it), or starts after the subject is in the set and is refused.
+   No interval exists in which the intent is in the journal and a check can still pass.
+6. **Closing a scope.** After the coverage step entry commits and D is released, the bot
+   takes S exclusive and removes the subject from the open scopes. Between the commit and
+   the removal, writers and commands are still refused, which only delays them.
+7. **Crash and restart.** A crash releases every lock; none is held across a restart. An
+   entry counts as written only once it is on both copies and the witness (8.6), and a torn
+   append is repaired at start (8.2 table); because it was appended under J after its
+   checks, it is valid at its sequence. An uncommitted writer transaction rolls back. At
+   start the index and the open scopes are rebuilt from the verified journal, after replay
+   and before any handler, job or command runs (8.5), so no writer is in flight while they
+   are built. Replay checks the journal preconditions of rule 1 in sequence order (the
+   checks of rule 3 read the database and are not made again; the intent is their proof,
+   8.2); a history
+   that breaks them (for example a `room_deputies` intent after a coverage intent of its
+   checkpoint that is not `abandoned`, or a `deputies_kept` coverage after a deputy intent
+   that could have deleted a row) can come only from a change outside these rules and
+   stops the bot (`dsr_room_deputy_unresolved`).
+
+For the GDPR reviewer: a withdrawal takes effect at one point in the journal's order (rule
+3), so a step is either authorised before it or never runs.
+
 ## 9. Private messages (DMs)
 
 Three kinds of notice. Each carries a reference code and the contact details. Each is sent
@@ -1419,6 +1514,8 @@ Appended to every notice:
 | Discord steps with intent, lookup-before-retry and `uncertain` outcome (8.4) | F |
 | Voice-room quarantine of an open scope: no use, cleanup or transfer of those rows (8.4) | F |
 | Deputy step `room_deputies`, deputy-grant fence, deputy check in coverage (8.4) | F |
+| Conditional journal appends and the lock order S, J, D (8.10) | C |
+| Scope gate held by voice-room writers and controls (8.10 rules 4 to 6) | F |
 | Request entries in the journal and the sealed route record (8.2, 8.8) | C |
 | Intake fault row, `receipt_unsettled`, route-record limit (8.8, 8.9) | C, G |
 | Intake and verified response contacts, `contact_unverified` hold (8.8) | C, G |
@@ -1572,6 +1669,11 @@ range. The list below names each of them and every other judgement in this contr
     checkpoint except one `abandoned` after `failed`; it then checks only owner rows, live
     and on replay, and the member's deputy rows stay theirs. Coverage succeeds only with
     `done`, also when no row ever named the member; `already_absent` is never used for it.
+54. Ordering of checks and writes (8.10, inventory 3.1): a withdrawal, refusal or hold and
+    each new intent are ordered inside one journal critical section, so a step is either
+    authorised before a withdrawal or never runs; `deputies_kept` and the deputy fence are
+    decided in that section too; voice-room controls wait while a scope opens and are
+    refused once it is open.
 
 ## 12. Open decisions for Ava
 
@@ -1633,6 +1735,9 @@ range. The list below names each of them and every other judgement in this contr
 - Confirm the deputy step (8.4): the member's deputy rows are deleted by one journaled
   `room_deputies` step, deputy grants to the member are refused while the scope is open,
   and coverage cannot complete before that step; a withdrawal before it keeps the rows.
+- Confirm the lock rules (8.10): the bot runs as one process, offline commands only while it
+  is stopped, voice-room controls wait briefly while a member's scope opens, and the fixed
+  lock order S, J, D.
 
 ## 13. Out of scope
 
