@@ -904,4 +904,93 @@ mod tests {
             assert_eq!(totals(&conn), (durable + owed, 0));
         }
     }
+
+    #[tokio::test]
+    async fn a1_stale_commit_stops_feature_with_code_and_no_retry() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        #[derive(Clone, Default)]
+        struct TestPorts {
+            clock: Arc<AtomicI64>,
+            codes: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl Ports for TestPorts {
+            fn now(&self) -> i64 {
+                self.clock.load(Ordering::Relaxed)
+            }
+            fn channel_allowed(&self, _: u64, _: u64) -> bool {
+                true
+            }
+            fn report(&self, code: &'static str) {
+                self.codes.lock().unwrap().push(code);
+            }
+        }
+
+        let db = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let ports1 = TestPorts::default();
+        let settings1 =
+            config::parse(|k| (k == p::KEY_MODE).then(|| "live".into()), Some(1)).unwrap();
+        let f1 = ActivityFeature::new(settings1, ports1.clone());
+        f1.tick(Some(&db)).await.unwrap();
+
+        let mut join: serenity::VoiceState = serde_json::from_value(serde_json::json!({
+            "guild_id": "1", "user_id": "2", "channel_id": "3",
+            "session_id": "s", "deaf": false, "mute": false,
+            "self_deaf": false, "self_mute": false, "self_video": false, "suppress": false,
+            "member": {
+                "user": {"id": "2", "username": "u", "bot": false},
+                "roles": [], "deaf": false, "mute": false, "flags": 0,
+                "joined_at": "2020-01-01T00:00:00Z", "guild_id": "1"
+            }
+        }))
+        .unwrap();
+        ports1.clock.store(0, Ordering::Relaxed);
+        f1.accept(
+            &serenity::FullEvent::VoiceStateUpdate {
+                old: None,
+                new: join.clone(),
+            },
+            Some(1),
+        );
+        ports1.clock.store(100, Ordering::Relaxed);
+        f1.tick(Some(&db)).await.unwrap();
+
+        // Second runtime reconciles the persisted session and credits 100s.
+        let ports2 = TestPorts::default();
+        let settings2 =
+            config::parse(|k| (k == p::KEY_MODE).then(|| "live".into()), Some(1)).unwrap();
+        let f2 = ActivityFeature::new(settings2, ports2);
+        f2.tick(Some(&db)).await.unwrap();
+
+        // First runtime has a pending message and tries to shutdown (or checkpoint).
+        let mut msg = serenity::Message::default();
+        msg.guild_id = Some(serenity::GuildId::new(1));
+        msg.channel_id = serenity::ChannelId::new(3);
+        msg.author.id = serenity::UserId::new(2);
+        msg.timestamp = serenity::Timestamp::from_unix_timestamp(101).unwrap();
+        f1.accept(&serenity::FullEvent::Message { new_message: msg }, Some(1));
+        join.channel_id = None;
+        ports1.clock.store(100, Ordering::Relaxed);
+
+        let res = f1.shutdown(Some(&db)).await;
+        assert!(
+            res.is_err(),
+            "stale shutdown must fail instead of double-counting"
+        );
+        // Subsequent ticks/shutdowns must not retry or report again.
+        assert!(f1.tick(Some(&db)).await.is_ok());
+        assert!(f1.shutdown(Some(&db)).await.is_ok());
+        assert_eq!(ports1.codes.lock().unwrap().len(), 1);
+
+        let (msgs, voice): (i64, i64) = db
+            .call(|conn| {
+                conn.query_row(
+                    "SELECT coalesce(sum(messages),0), coalesce(sum(voice_secs),0) FROM activity_daily",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!((msgs, voice), (0, 100));
+    }
 }

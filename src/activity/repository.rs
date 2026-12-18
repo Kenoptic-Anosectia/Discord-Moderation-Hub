@@ -309,4 +309,148 @@ mod tests {
             )
             .is_err());
     }
+
+    const TEST_GUILD: u64 = 42;
+    const TEST_CHANNEL: u64 = 9;
+
+    fn test_session(user: u64, start: i64, end: i64) -> SavedSession {
+        SavedSession {
+            snapshot: OpenSnapshot {
+                guild_id: TEST_GUILD,
+                user_id: user,
+                channel_id: TEST_CHANNEL,
+                segments: vec![SegmentSnapshot {
+                    start,
+                    end,
+                    self_deaf: false,
+                }],
+            },
+            last_seen_at: end,
+        }
+    }
+
+    fn voice_delta(user: u64, secs: i64) -> Batch {
+        let mut batch = Batch::new();
+        batch.insert(
+            DailyKey {
+                day: "2026-01-01".to_string(),
+                user,
+                channel: TEST_CHANNEL,
+            },
+            Counts {
+                messages: 0,
+                voice_secs: secs,
+            },
+        );
+        batch
+    }
+
+    fn loaded_user_ids(loaded: &[LoadedSession]) -> Vec<u64> {
+        loaded
+            .iter()
+            .filter_map(|row| row.as_ref().ok())
+            .map(|saved| saved.snapshot.user_id)
+            .collect()
+    }
+
+    fn voice_total(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT COALESCE(SUM(voice_secs), 0) FROM activity_daily",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a1_stale_reconcile_must_not_drop_or_double_count() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let users = {
+            let mut repo = Repository::new(&mut conn);
+            repo.migrate().unwrap();
+            repo.commit(TEST_GUILD, &Batch::new(), &[test_session(1, 0, 100)])
+                .unwrap();
+            let observed = repo.load(TEST_GUILD).unwrap();
+            assert_eq!(loaded_user_ids(&observed), vec![1]);
+            let flushed = voice_delta(1, 100);
+            repo.commit(
+                TEST_GUILD,
+                &flushed,
+                &[test_session(1, 100, 150), test_session(2, 0, 40)],
+            )
+            .unwrap();
+            let stale = voice_delta(1, 100);
+            let _ = repo.commit(TEST_GUILD, &stale, &[]);
+            loaded_user_ids(&repo.load(TEST_GUILD).unwrap())
+        };
+        let voice = voice_total(&conn);
+        assert!(
+            voice == 100 && users == vec![1, 2],
+            "stale reconcile voice={voice} users={users:?}; expected voice=100 and users [1, 2]"
+        );
+    }
+
+    #[test]
+    fn x1_atomic_reconcile_then_old_shutdown_must_not_double_count() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        {
+            let mut repo = Repository::new(&mut conn);
+            repo.migrate().unwrap();
+            repo.commit(TEST_GUILD, &Batch::new(), &[test_session(1, 0, 100)])
+                .unwrap();
+            let loaded = repo.load(TEST_GUILD).unwrap();
+            assert_eq!(loaded.len(), 1);
+            repo.commit(TEST_GUILD, &voice_delta(1, 100), &[]).unwrap();
+            let _ = repo.commit(TEST_GUILD, &voice_delta(1, 100), &[]);
+        }
+        let voice = voice_total(&conn);
+        assert_eq!(
+            voice, 100,
+            "old shutdown credited the reconciled session again"
+        );
+    }
+
+    #[test]
+    fn s1_single_writer_reconcile_credits_once() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let users = {
+            let mut repo = Repository::new(&mut conn);
+            repo.migrate().unwrap();
+            repo.commit(TEST_GUILD, &Batch::new(), &[test_session(1, 0, 100)])
+                .unwrap();
+            let observed = repo.load(TEST_GUILD).unwrap();
+            assert_eq!(loaded_user_ids(&observed), vec![1]);
+            repo.commit(TEST_GUILD, &voice_delta(1, 100), &[]).unwrap();
+            loaded_user_ids(&repo.load(TEST_GUILD).unwrap())
+        };
+        assert_eq!(voice_total(&conn), 100);
+        assert!(users.is_empty());
+    }
+
+    #[test]
+    fn k4_failed_session_insert_rolls_back_delta_and_delete() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        {
+            let mut repo = Repository::new(&mut conn);
+            repo.migrate().unwrap();
+            repo.commit(TEST_GUILD, &Batch::new(), &[test_session(1, 0, 100)])
+                .unwrap();
+        }
+        conn.execute_batch(
+            "CREATE TRIGGER reject BEFORE INSERT ON voice_sessions BEGIN SELECT raise(FAIL,'fault'); END;",
+        )
+        .unwrap();
+        let res = Repository::new(&mut conn).commit(
+            TEST_GUILD,
+            &voice_delta(1, 100),
+            &[test_session(2, 0, 50)],
+        );
+        let voice = voice_total(&conn);
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM voice_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert!(res.is_err());
+        assert_eq!(voice, 0);
+        assert_eq!(kept, 1);
+    }
 }
