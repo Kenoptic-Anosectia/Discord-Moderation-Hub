@@ -148,6 +148,33 @@ fn voice_probe_refuses_leftover_wal_and_shm_without_touching_either() {
 }
 
 #[test]
+fn voice_probe_identity_changes_when_header_changes_at_same_size_and_mtime() {
+    let fixture = Fixture::new();
+    let path = fixture.db();
+    drop(current(&path, false));
+    let before = super::snapshot(&path).unwrap();
+    let metadata = fs::metadata(&path).unwrap();
+    let writer = Connection::open(&path).unwrap();
+    writer.execute_batch("PRAGMA user_version = 1").unwrap();
+    drop(writer);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(metadata.modified().unwrap())
+        .unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), metadata.len());
+    assert_eq!(
+        fs::metadata(&path).unwrap().modified().unwrap(),
+        metadata.modified().unwrap()
+    );
+    assert!(
+        before != super::snapshot(&path).unwrap(),
+        "identity missed changed header"
+    );
+}
+
+#[test]
 fn voice_probe_refuses_orphan_table_even_with_a_marker_for_jobs() {
     let fixture = Fixture::new();
     let conn = current(&fixture.db(), false);
