@@ -329,11 +329,65 @@ separate card with its own port and its own owner gate.
    the observer out of `data` itself, so the choice of observer is inside the executed
    code, not in the hand-off.
 
+## Voice rooms shadow — SHADOW ONLY (counting hub joins, no rooms)
+
+The voice-room feature replaces the old Chai bot. This card composes **the base shadow
+only**: with `VC_MODE=shadow` the existing runtime counts, per event, that a human in the home
+guild joined a configured hub channel and a room *would* have been created. **Nothing is
+created, moved, renamed or deleted, no category is read, no staff alert is sent, no database is
+opened, no `vc_cleanup` job exists, no job runner is started and no `/vc` command is
+registered.** The bot's startup registers nothing new with Discord. Chai stays running.
+
+Three steps are different things and only the first one is in the bot:
+
+| Step | What it does | State |
+|---|---|---|
+| **Base shadow** (this card, `VC_MODE=shadow`) | counts hub joins as `would_create`; one in-memory tally; no Discord call at all | composed and started when the setting is on |
+| **VC2** (the later in-room controls: `src/voice_rooms/states.rs` setup and states, `src/voice_rooms/sorting.rs` sorting, the buttons and the name modal, the `/vc` command in `src/voice_rooms/command.rs`) | lets an owner lock, limit, permit, rename and sort a room; writes to Discord | BUILT, NOT WIRED; a separate card; **turning the shadow on does not enable any of it** |
+| **Live** (`VC_MODE=live`) | creates, moves and deletes real channels, keeps the `voice_rooms` table in the core database, schedules `vc_cleanup`, reconciles at `CacheReady` | **refused** here with the code `mode_not_supported`; separate cards (database move, live composition) and owner gates; the old bot's own gates must be met first |
+
+1. **Pre-checks:** Set `GUILD_ID` to the home guild (one guild; joins elsewhere never count),
+   `VC_HUB_CHANNEL_IDS` to the hub channel id or ids and `VC_CATEGORY_ID` to the one category
+   rooms would go under. Optional `VC_CREATE_COOLDOWN_SECS` (0–86400), `VC_MAX_ROOMS` (1–500) and
+   `VC_EMPTY_GRACE_SECS` (0–3600): they are read and checked but the shadow does not use them.
+2. **Shadow:** `VC_MODE=shadow`. Expect the line `Feature voice_rooms planned: mode=shadow.`
+   and the preflight line `Preflight voice_rooms: ready`. The tally is
+   `shadow_summary` on the runtime (`would_create=<n>`); no line prints it yet, so there is
+   nothing to read at startup beyond the two lines above.
+3. **Preflight:** the voice-room feature is asked like every other feature, even in shadow:
+   the bot needs `MANAGE_ROLES` in the guild and `MANAGE_CHANNELS`, `MOVE_MEMBERS` and `CONNECT`
+   in the category. A missing right or a lookup that failed drops **only** the voice-room
+   feature with `Feature voice_rooms stays off: preflight disabled (<codes>)`; every other
+   feature starts as before. The shadow itself uses none of these rights, so a refusal is a
+   finding about the later live step: do not widen the bot's rights to make the shadow start.
+4. **Handover:** none. The shadow has no Discord side effect, so there is no old writer to
+   disable and no handover. Chai keeps making the rooms.
+5. **Verify:** the two lines above. A refusal gives one line naming the key and a stable code
+   and never the value: `VC_MODE: invalid_setting` (a mode word that is not off/shadow),
+   `VC_MODE: mode_not_supported` (live), a `VC_*` key with `invalid_setting` or `out_of_range`,
+   `not ready (category_unset)` or `not ready (no_hub_channel)`, or `home_guild_missing` when
+   `GUILD_ID` is unset or unusable. None of them stops the bot from starting.
+6. **Rollback:** `VC_MODE=off`, restart. The tally lives in memory only: there is no persisted
+   state, no database row, no file and no channel, so nothing is left behind.
+7. **Evidence:** `src/features.rs`: `plan_voice_rooms` (line 2283), the request in
+   `preflight_requests` (line 1294), the drop in `gate_plan` (line 1405), `compose_voice_rooms`
+   (line 2478), `VoiceRoomsHook` (line 2435) and the registration in `start_gated` (line 2639);
+   `src/voice_rooms/runtime.rs`: `process` (the shadow branch), `classify` (the guild, bot and
+   unknown-member rules). The tests are `src/features/w8_voice_rooms_tests.rs`: they drive
+   the real `Features::dispatch` with recording room ports and assert no port call, no
+   database file and no runner.
+8. **Not changed and not executed:** `src/main.rs` is unchanged: voice-state updates already
+   reach `Features::dispatch` (`src/main.rs:3394`) first, and `start_gated` registers the hook
+   from the gated plan. No test executes a real gateway event or `SerenityRoomPorts` against
+   Discord; the shadow never calls those ports.
+
 ## Other bots — BUILT, NOT WIRED (wiring is planned; keep the old bot)
 - Pronoun Picker, role menus: `src/role_menus/interactions.rs`: `handle_press`; no component
   route in `src/main.rs`: `log_event_body`. Save the old menus and role lists.
 - Chai, voice rooms: `src/voice_rooms/command.rs`: `VcCommandHandler::handle`; no `/vc` in
-  `framework_commands`. Record the old hub, category and room settings.
+  `framework_commands`. Record the old hub, category and room settings. Only the base
+  **shadow** is started (`VC_MODE=shadow`, see "Voice rooms shadow" above): it counts hub
+  joins and creates nothing, so keep Chai.
 - Lurkr, levels: `src/levels/command.rs`: `rank`, `leaderboard`; absent from `framework_commands`.
   Record XP and rewards; no history is imported.
 - Statbot, `/stats`: `src/stats/command.rs`: `stats_me`, `stats_user`, `stats_server` over
@@ -523,8 +577,9 @@ must produce before the owner can approve a staged switch.
   `CODE_JOB_NOT_SCHEDULED`) and claims no effect. Treat a registered kind as "the runner can
   hold this row", not as "this cleanup runs on a schedule".
 - **One kind is deliberately absent.** `vc_cleanup` (`src/voice_rooms/runtime.rs`:
-  `KIND_CLEANUP`) is **not** runner-owned: voice rooms is unwired on this base, its feature
-  never reaches the registry, and the kind is referenced only inside `src/voice_rooms/`. Do
+  `KIND_CLEANUP`) is **not** runner-owned: only the voice-room **shadow** reaches the
+  registry (`src/features.rs`: `VoiceRoomsHook`), and the hook needs no core database and
+  registers no job kind, so the kind is still referenced only inside `src/voice_rooms/`. Do
   not add it to a runner-owned list, and do not expect a cleanup it would drive.
 - A new wiring card that registers a job kind must extend this list in the same change; a
   kind that is missing here will look like a mis-wiring at cutover.
