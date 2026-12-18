@@ -515,6 +515,7 @@ mod feature_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::activity::repository::LoadedSession;
     use crate::activity::{config, policy as p};
     use rusqlite::Connection;
 
@@ -610,7 +611,7 @@ mod tests {
         tick(&mut rt, 30, &mut conn);
         let rows = Repository::new(&mut conn).load(1).unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].as_ref().unwrap().snapshot.channel_id, 3);
+        assert_eq!(rows[0].decoded.as_ref().unwrap().snapshot.channel_id, 3);
         assert_eq!(totals(&conn), (0, 0));
     }
 
@@ -865,10 +866,7 @@ mod tests {
     fn ac2_unset_or_zero_home_does_not_touch_store() {
         struct ForbiddenStore;
         impl Store for ForbiddenStore {
-            fn load(
-                &mut self,
-                _: u64,
-            ) -> Result<Vec<Result<SavedSession, &'static str>>, RepoError> {
+            fn load(&mut self, _: u64) -> Result<Vec<LoadedSession>, RepoError> {
                 panic!("unexpected read")
             }
             fn commit(
@@ -876,7 +874,7 @@ mod tests {
                 _: u64,
                 _: &Batch,
                 _: &[SavedSession],
-                _: &[SavedSession],
+                _: &[SessionRow],
             ) -> Result<(), RepoError> {
                 panic!("unexpected write")
             }

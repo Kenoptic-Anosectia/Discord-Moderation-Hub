@@ -475,15 +475,17 @@ mod tests {
             repo.commit(TEST_GUILD, &Batch::new(), &old_open, &[])
                 .unwrap();
             let loaded = repo.load(TEST_GUILD).unwrap();
-            let expected: Vec<SavedSession> = loaded
-                .iter()
-                .filter_map(|r| r.as_ref().ok().cloned())
-                .collect();
+            let expected = expected_rows(&loaded);
             assert_eq!(loaded.len(), 1);
             repo.commit(TEST_GUILD, &voice_delta(1, 100), &[], &expected)
                 .unwrap();
             assert_eq!(
-                repo.commit(TEST_GUILD, &voice_delta(1, 100), &[], &old_open),
+                repo.commit(
+                    TEST_GUILD,
+                    &voice_delta(1, 100),
+                    &[],
+                    &encoded_sessions(&old_open),
+                ),
                 Err(RepoError::Stale)
             );
         }
@@ -503,10 +505,7 @@ mod tests {
             repo.commit(TEST_GUILD, &Batch::new(), &[test_session(1, 0, 100)], &[])
                 .unwrap();
             let observed = repo.load(TEST_GUILD).unwrap();
-            let expected: Vec<SavedSession> = observed
-                .iter()
-                .filter_map(|r| r.as_ref().ok().cloned())
-                .collect();
+            let expected = expected_rows(&observed);
             assert_eq!(loaded_user_ids(&observed), vec![1]);
             repo.commit(TEST_GUILD, &voice_delta(1, 100), &[], &expected)
                 .unwrap();
@@ -533,7 +532,7 @@ mod tests {
             TEST_GUILD,
             &voice_delta(1, 100),
             &[test_session(2, 0, 50)],
-            &seed,
+            &encoded_sessions(&seed),
         );
         let voice = voice_total(&conn);
         let kept: i64 = conn
