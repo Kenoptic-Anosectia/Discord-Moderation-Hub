@@ -2545,7 +2545,9 @@ async fn a_dropped_candidate_leaves_the_older_owed_cycle_to_its_own_repair() {
     let blocker = rig.hold_write_lock();
     runtime.observe(&message(MESSAGE + 1)).await; // attempt 1
     for _ in 2..=D1_ATTEMPTS {
-        rig.step(&runtime).await; // attempt 10 drops it; the queue is blocked as well
+        // Worker-style ticks only: nothing explicit may create the repair debt for us.
+        rig.time.advance(300);
+        runtime.retry_tick().await; // attempt 10 drops it; the queue is blocked as well
     }
     assert_eq!(rig.count_alerts(DROPPED), 1);
     assert!(candidate(&runtime).await.is_none());
@@ -2720,9 +2722,11 @@ async fn the_runner_defers_an_old_wake_behind_a_pending_candidate_then_completes
     rig.time.set(due);
     assert!(
         wait_for(
-            || rig
-                .job(old_id)
-                .is_some_and(|job| { job.attempts == 1 && job.state == JobState::Pending }),
+            || rig.job(old_id).is_some_and(|job| {
+                job.attempts == 1
+                    && job.state == JobState::Pending
+                    && job.last_error_code.as_deref() == Some("confirmation_pending")
+            }),
             10
         )
         .await,
@@ -2877,4 +2881,180 @@ async fn shadow_and_off_never_retain_a_candidate_or_touch_the_database() {
             "{mode}: no persistent database"
         );
     }
+}
+
+// ---- more ordering and ownership guards ---------------------------------------------------------
+
+/// Stateless predicates run before the fallible row load: with a corrupt row, invalid traffic
+/// must not even reach the load (no alert, nothing retained), while genuine traffic does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_traffic_is_screened_before_any_row_load() {
+    let rig = Rig::new();
+    let runtime = rig.manual().await;
+    runtime.observe(&message(MESSAGE)).await;
+    rig.inspect()
+        .execute("UPDATE bump_state SET last_bumper = 'not-a-number'", [])
+        .unwrap();
+    for (offset, kind) in [
+        (1, Invalid::NoMarker),
+        (2, Invalid::Webhook),
+        (3, Invalid::NotBotAccount),
+    ] {
+        runtime
+            .observe(&invalid_message(MESSAGE + offset, kind))
+            .await;
+    }
+    assert!(
+        rig.alerts().is_empty(),
+        "invalid traffic must not touch the row: {:?}",
+        rig.alerts()
+    );
+    assert!(candidate(&runtime).await.is_none());
+    runtime.observe(&message(MESSAGE + 4)).await;
+    assert_eq!(
+        rig.count_alerts("corrupt_state"),
+        1,
+        "genuine traffic does load"
+    );
+    assert!(
+        candidate(&runtime).await.is_none(),
+        "a nonretryable load error retains nothing"
+    );
+    assert!(!retry_armed(&runtime).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_absorbed_message_redelivered_never_creates_a_cycle() {
+    let rig = Rig::new();
+    let runtime = rig.manual().await;
+    let blocker = rig.hold_write_lock();
+    runtime.observe(&message(MESSAGE)).await;
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+    let reply = staff_reset(&runtime).await;
+    assert!(reply.starts_with("Bump cycle reset: cycle 1"), "{reply}");
+    let after_reset = rig.full_row().unwrap();
+    for _ in 0..3 {
+        rig.time.advance(40);
+        runtime.observe(&message(MESSAGE)).await; // gateway redelivery
+        runtime.rearm().await;
+    }
+    assert_eq!(rig.full_row().unwrap(), after_reset, "no second cycle");
+    assert!(candidate(&runtime).await.is_none(), "nothing is retained");
+    assert_eq!(rig.jobs().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unrelated_work_cannot_disarm_a_pending_candidate() {
+    let rig = Rig::new();
+    let runtime = rig.manual().await;
+    let blocker = rig.hold_write_lock();
+    runtime.observe(&message(MESSAGE)).await;
+    let before = candidate(&runtime).await.unwrap();
+    let timer_before = {
+        let home = runtime.home.lock().await;
+        home.retry.as_ref().map(|timer| (timer.at, timer.delay))
+    };
+    // A successful read, a successful (empty) re-arm and a denied reset run meanwhile.
+    let status = reply(Some(&runtime), Some(GUILD), &[], Call::Status).await;
+    assert!(status.starts_with("Bump status (cycle 0)"), "{status}");
+    runtime.rearm().await;
+    runtime.retry_tick().await;
+    let denied = reply(Some(&runtime), Some(GUILD), &[], Call::Reset).await;
+    assert_eq!(denied, crate::bump::runtime::reset_reply_not_staff());
+    assert_eq!(candidate(&runtime).await.unwrap(), before);
+    {
+        let home = runtime.home.lock().await;
+        assert_eq!(
+            home.retry.as_ref().map(|timer| (timer.at, timer.delay)),
+            timer_before,
+            "the candidate's timer is untouched"
+        );
+    }
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+    rig.step(&runtime).await;
+    assert_eq!(
+        rig.full_row().unwrap().last_bumper,
+        Some(MESSAGE.to_string())
+    );
+}
+
+/// The startup hook runs the same explicit re-arm: terminal repair debt in one process life is
+/// recovered by the next, with no automatic generation in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_rearm_recovers_a_cycle_whose_repair_debt_went_terminal() {
+    let rig = Rig::new();
+    let first = rig.manual().await;
+    first.observe(&message(MESSAGE)).await;
+    let due = rig.t0 + INTERVAL;
+    rig.inspect()
+        .execute("UPDATE bump_state SET next_due_at = next_due_at + 1", [])
+        .unwrap();
+    let blocker = rig.hold_write_lock();
+    for _ in 0..D1_ATTEMPTS {
+        rig.step(&first).await;
+    }
+    assert_eq!(rig.count_alerts(REPAIR_EXHAUSTED), 1);
+    assert_eq!(rig.jobs().len(), 1, "no automatic new generation");
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+    drop(first);
+
+    rig.time.set(rig.t0);
+    let second = rig.runtime();
+    let registry = rig.start(&second).await; // before_claims -> the explicit re-arm
+    assert_eq!(
+        rig.full_row().unwrap().next_due_at,
+        Some(due),
+        "the startup re-arm repaired the stored due time"
+    );
+    let job_id = rig.jobs()[0].id;
+    rig.time.set(due);
+    assert!(
+        wait_for(
+            || rig
+                .job(job_id)
+                .is_some_and(|job| job.state == JobState::Done),
+            10
+        )
+        .await,
+        "the recovered wake did not complete"
+    );
+    registry.stop().await;
+    assert_eq!(rig.sent().len(), 1, "recovered exactly once");
+    assert_eq!(rig.row().unwrap().reminded, 1);
+}
+
+/// A reset that wrote nothing (here: the staff check refuses it at the owner) neither absorbs
+/// nor discharges the candidate. `reply` filters most of these earlier; the owner must not rely
+/// on that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_level_refusal_keeps_the_candidate_and_its_budget() {
+    let rig = Rig::new();
+    let runtime = rig.manual().await;
+    let blocker = rig.hold_write_lock();
+    runtime.observe(&message(MESSAGE)).await;
+    let before = candidate(&runtime).await.unwrap();
+    let refused = runtime
+        .operate_owned(Action::Change, |rt, owed, tick| {
+            owed.reset(rt, StaffCheck::NotStaff, Some(GUILD), tick)
+        })
+        .await;
+    assert!(matches!(refused, Ok(CommandOutcome::NotStaff { .. })));
+    let wrong_guild = runtime
+        .operate_owned(Action::Change, |rt, owed, tick| {
+            owed.reset(rt, StaffCheck::Staff, Some(GUILD + 1), tick)
+        })
+        .await;
+    assert!(matches!(wrong_guild, Ok(CommandOutcome::WrongGuild { .. })));
+    assert_eq!(candidate(&runtime).await.unwrap(), before);
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+    rig.step(&runtime).await;
+    assert_eq!(
+        rig.full_row().unwrap().last_bumper,
+        Some(MESSAGE.to_string())
+    );
+    assert_eq!(rig.full_row().unwrap().cycle, 1, "no reset happened");
 }
