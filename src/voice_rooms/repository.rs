@@ -571,6 +571,160 @@ mod tests {
         );
     }
 
+    #[derive(Debug, Clone, Copy)]
+    enum Mutation {
+        Lock,
+        Limit,
+        Transfer,
+        AddDeputy,
+        RemoveDeputy,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Drift {
+        OwnerChanged,
+        DeputyRevoked,
+        WrongGuild,
+    }
+
+    fn mutations_that_wrote_after_drift(drift: Drift) -> Vec<Mutation> {
+        [
+            Mutation::Lock,
+            Mutation::Limit,
+            Mutation::Transfer,
+            Mutation::AddDeputy,
+            Mutation::RemoveDeputy,
+        ]
+        .into_iter()
+        .filter(|mutation| {
+            let conn = mem();
+            assert!(insert(&conn, &row(CH_A, GUILD, 10)).unwrap());
+            assert_eq!(
+                add_deputy(&conn, CH_A, DEP_1, 1, 5).unwrap(),
+                AddDeputy::Added
+            );
+            assert_eq!(
+                add_deputy(&conn, CH_A, DEP_2, 2, 5).unwrap(),
+                AddDeputy::Added
+            );
+            let observed = get(&conn, CH_A).unwrap().unwrap();
+            let guild = match drift {
+                Drift::OwnerChanged => {
+                    assert!(update_owner(&conn, CH_A, GUILD, OWNER + 1).unwrap());
+                    observed.guild
+                }
+                Drift::DeputyRevoked => {
+                    assert!(is_deputy(&conn, CH_A, DEP_1).unwrap());
+                    assert!(remove_deputy(&conn, CH_A, DEP_1).unwrap());
+                    observed.guild
+                }
+                Drift::WrongGuild => OTHER_GUILD,
+            };
+            let before = (get(&conn, CH_A).unwrap(), deputies(&conn, CH_A).unwrap());
+            let wrote = match mutation {
+                Mutation::Lock => update_locked(&conn, CH_A, guild, true).unwrap(),
+                Mutation::Limit => update_user_limit(&conn, CH_A, guild, 4).unwrap(),
+                Mutation::Transfer => update_owner(&conn, CH_A, guild, OWNER + 2).unwrap(),
+                Mutation::AddDeputy => {
+                    add_deputy(&conn, CH_A, DEP_3, 3, 5).unwrap() == AddDeputy::Added
+                }
+                Mutation::RemoveDeputy => remove_deputy(&conn, CH_A, DEP_2).unwrap(),
+            };
+            let after = (get(&conn, CH_A).unwrap(), deputies(&conn, CH_A).unwrap());
+            wrote || before != after
+        })
+        .collect()
+    }
+
+    #[test]
+    fn v2_all_mutations_refuse_an_observed_owner_that_changed() {
+        let wrote = mutations_that_wrote_after_drift(Drift::OwnerChanged);
+        assert!(wrote.is_empty(), "mutations after owner change: {wrote:?}");
+    }
+
+    #[test]
+    fn v2_all_mutations_refuse_a_revoked_deputy_even_if_the_owner_matches() {
+        let wrote = mutations_that_wrote_after_drift(Drift::DeputyRevoked);
+        assert!(
+            wrote.is_empty(),
+            "mutations after deputy revocation: {wrote:?}"
+        );
+    }
+
+    #[test]
+    fn v2_all_mutations_refuse_a_room_in_another_guild_even_if_the_owner_matches() {
+        let wrote = mutations_that_wrote_after_drift(Drift::WrongGuild);
+        assert!(wrote.is_empty(), "mutations in another guild: {wrote:?}");
+    }
+
+    #[test]
+    fn v2_lock_still_accepts_the_matching_owner_and_a_current_deputy() {
+        let conn = mem();
+        assert!(insert(&conn, &row(CH_A, GUILD, 10)).unwrap());
+        assert!(update_locked(&conn, CH_A, GUILD, true).unwrap());
+        assert!(get(&conn, CH_A).unwrap().unwrap().locked);
+
+        assert_eq!(
+            add_deputy(&conn, CH_A, DEP_1, 1, 5).unwrap(),
+            AddDeputy::Added
+        );
+        assert!(is_deputy(&conn, CH_A, DEP_1).unwrap());
+        assert!(update_locked(&conn, CH_A, GUILD, false).unwrap());
+        assert!(update_locked(&conn, CH_A, GUILD, true).unwrap());
+        assert!(get(&conn, CH_A).unwrap().unwrap().locked);
+    }
+
+    #[test]
+    fn v2_two_connections_adding_deputies_share_one_cap() {
+        struct ScratchDb(std::path::PathBuf);
+        impl Drop for ScratchDb {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!("voice-v2-cap-{}.sqlite", std::process::id()));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let db = ScratchDb(path);
+        let mut conn = Connection::open(&db.0).unwrap();
+        migrate(&mut conn).unwrap();
+        assert!(insert(&conn, &row(CH_A, GUILD, 10)).unwrap());
+
+        let workers = [DEP_1, DEP_2].map(|user| {
+            let conn = Connection::open(&db.0).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            (conn, user)
+        });
+        let ready = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let ready = &ready;
+            workers
+                .map(|(conn, user)| {
+                    scope.spawn(move || {
+                        ready.wait();
+                        add_deputy(&conn, CH_A, user, 1, 1).unwrap()
+                    })
+                })
+                .map(|worker| worker.join().unwrap())
+        });
+        assert!(results.contains(&AddDeputy::Added), "{results:?}");
+        assert!(results.contains(&AddDeputy::CapReached), "{results:?}");
+        let stored = deputies(&conn, CH_A).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(
+            stored[0],
+            if results[0] == AddDeputy::Added {
+                DEP_1
+            } else {
+                DEP_2
+            }
+        );
+    }
+
     fn deputy_row_count(conn: &Connection) -> i64 {
         conn.query_row("SELECT COUNT(*) FROM voice_room_deputies", [], |r| r.get(0))
             .unwrap()
