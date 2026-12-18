@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 5 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 6 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -274,6 +274,7 @@ are inclusive. "Card" is the card that reads and registers the key.
 | `DSR_DELETION_JOURNAL_DIR` | unset | [OWNER TO SUPPLY] | new | C |
 | `DSR_DELETION_JOURNAL_MIRROR_DIR` | unset | [OWNER TO SUPPLY] | new | C |
 | `DSR_JOURNAL_KEY_FILE` | unset | [OWNER TO SUPPLY] | new | C |
+| `DSR_JOURNAL_WITNESS_FILE` | unset | [OWNER TO SUPPLY] | new | C |
 | `DSR_EXTERNAL_STEP_MAX_ATTEMPTS` | 3 | 1 to 10 | new | F |
 | `DSR_OWNER_MAILBOX` | unset | [OWNER TO SUPPLY] | new | H |
 | `DSR_APPEALS_INVITE` | unset | [OWNER TO SUPPLY] | new | G, H |
@@ -288,7 +289,9 @@ are inclusive. "Card" is the card that reads and registers the key.
   in use, so a restored backup can still have deletions applied again (8.5, inventory 5).
 - The two journal directories must be on different storage, outside the database directory
   and every database backup set (8.6). The token key file is also outside the database
-  directory and every backup set. Never invent a path; they stay [OWNER TO SUPPLY].
+  directory and every backup set. The tail witness file is on a third storage, apart from
+  both journal copies, and is never restored from a backup. Never invent a path; they stay
+  [OWNER TO SUPPLY].
 - Without `DSR_OWNER_MAILBOX`, `live` sends no notices. Without the appeals invite or server
   id, the appeals route is off and its sentence is left out; a placeholder is never shown.
 - Never invent an address, invite or server id. Profile retention after leaving (90 days) is
@@ -342,7 +345,9 @@ One rule for copy and erasure alike:
 - A Discord step with outcome `failed` or `uncertain`, or an intent without an outcome, is
   not final either (section 8.4); it is reconciled or the owner records the final outcome.
 - The request record (section 8.1) is written only at Completed and lists final outcomes
-  only. Journal entries are written earlier, at each destructive step, so a deletion done
+  only. It is written to the journal first; the request becomes Completed in the request
+  journal from that entry (8.2, request completion), so a crash cannot skip it. Journal
+  entries are written earlier, at each destructive step, so a deletion done
   while other items are still `unresolved` is durably recorded outside the database. They
   never mark the request or any other item as done.
 
@@ -387,7 +392,8 @@ reviewer). Entry kinds:
   replaces an earlier non-final one.
 - `request_completed` (the request record): written when an erasure, opt-out or post-removal
   request becomes Completed. It holds the received and completed times (UTC) and the names
-  of the stores handled with one final outcome each (deleted, kept with reason code).
+  of the stores handled with one final outcome each (deleted, kept with reason code). Its
+  target is the request-journal database (named by card C); it is settled as in 8.3.
 - `anchor`: left by pruning (8.6).
 
 No entry holds content: no profile text, no messages, no counts, no free text, no reference
@@ -396,8 +402,9 @@ happened.
 
 ### 8.2 Local steps (a store in a database the bot owns)
 
-1. Write intent N to the journal and flush it to both copies (8.6). If that fails, the step
-   does not run and is retried later; nothing is deleted without its journal entry.
+1. Write intent N to the journal: flush it to both copies, then update the tail witness
+   (8.6). If that fails, the step does not run and is retried later; nothing is deleted
+   without its journal entry.
 2. In one transaction on the database that holds the store: make the change and write an
    in-database step entry carrying N. Both commit or neither. The step entry is written even
    when no rows were found. This transaction does not change the high-water mark.
@@ -410,6 +417,7 @@ change is idempotent, so applying it again finds no rows and does no harm. Crash
 | Crash or restore point | Survives | Reconciliation (8.5) |
 | --- | --- | --- |
 | Intent not yet on both copies | one copy at most | repair the copy; then row 2 |
+| Intent on both copies, witness old | intent N | move the witness to N; then row 3 |
 | After intent, before commit | intent N | check again; run 2-3 or abandon |
 | After commit, before outcome | intent, step entry | write `done`; no second change |
 | After outcome, before mark | all | raise the mark |
@@ -424,22 +432,48 @@ An owner's removal of audit-queue entries is made through the restricted operato
 is a local step too. Same-transaction atomicity is claimed only for changes inside one local
 database, never for anything outside it.
 
+**Request completion** follows the same pattern, with the journal as the authority:
+
+1. When every in-scope item has a final outcome (6.1), write `request_completed` N to the
+   journal (both copies and the tail witness, 8.6).
+2. In one transaction on the request-journal database: set the request Completed and store
+   N with the received and completed times and the per-store outcomes from entry N. This
+   transaction does not change the mark.
+3. Raise that database's mark if it can move (8.3).
+4. Send the final response (6.1) and record the delivery result.
+
+| Crash or restore point | Survives | Reconciliation (8.5) |
+| --- | --- | --- |
+| After entry N, before commit | entry N | write Completed from N; list response for owner |
+| After commit, before mark | entry, Completed row | raise the mark; then row 3 |
+| After commit, before delivery result | entry, Completed row | list response for owner |
+| Backup from before commit restored | entry N | as the first row |
+
+Replay never decides completion again: entry N was written only after every item was final,
+so it writes what N says. If the restored database predates the request, replay creates a
+content-free request row from N alone. A final response without a recorded delivery result
+is never sent again automatically; it is listed for the owner, who checks and sends it
+through the request's route.
+
 ### 8.3 What the high-water mark means
 
 Each database stores its installation id and its high-water mark M: the highest sequence
 number such that every journal entry up to and including it is **settled** for that database.
 An entry is settled for a database when either:
 
-- it is not a local intent for that database (an entry for another database, an external
-  intent, an outcome, a request record, `genesis` or `anchor`); or
+- it is not a local intent or request record for that database (an entry for another
+  database, an external intent, an outcome, `genesis` or `anchor`); or
 - it is a local intent for that database with a final outcome in the journal, and, unless the
-  outcome is `abandoned`, the database holds its step entry.
+  outcome is `abandoned`, the database holds its step entry; or
+- it is a request record and this is the request-journal database, which holds that request
+  as Completed with sequence N. A request record is never settled there merely by existing.
 
 So M only moves forward over a contiguous run of settled entries. If intent 7 is still open
 while intents 8 and 9 for the same database are done, M stays at 6 until 7 settles. Every
 entry at or below M is settled; everything that still needs work is above M. M is raised in
 its own small transaction after the outcome is written, and at start-up, never by the step
-transaction itself.
+or completion transaction itself. The same small transaction also stores the journal head
+the database last saw (sequence and digest of the journal's last entry), used in 8.5.
 
 External intents do not hold back any mark. Open external intents (no final outcome) are
 found by scanning the whole retained journal, not only the part above a mark. Pruning never
@@ -507,7 +541,8 @@ order:
   older backup): apply the change again and write the step entry;
 - a local intent with no outcome and no step entry: check again (8.2), then run or abandon;
 - a local intent with outcome `abandoned`: nothing to apply;
-- a request record: restored into the request journal.
+- for the request-journal database, a request record whose request is not stored as
+  Completed with that sequence: write it from the entry (8.2, request completion).
 
 Then M is raised (8.3). Open external intents found in the whole journal go to the lookup in
 8.4, but only in `live`; in `off` and `shadow` they are listed for the owner and no Discord
@@ -525,11 +560,26 @@ their local halves are replayed, from their own intents.
   neither is a prefix of the other;
 - a database's mark, or any step entry in it, is above the journal's last sequence number;
 - a database's mark (zero if unbound) is below the anchor: entries it never saw were pruned;
-- the token key (8.6) is missing or unreadable while the journal has entries.
+- the token key (8.6) is missing or unreadable while the journal has entries;
+- the tail witness (8.6) is missing or unreadable while any database is bound or the
+  journal holds any entry after `genesis`, or it names a different installation id;
+- the witness's sequence is above the journal's last sequence, or the journal entry at that
+  sequence has a different digest: the end of the journal has been lost from both copies;
+- the journal is more than one entry ahead of the witness (the witness was rolled back);
+- a database's stored journal head (8.3) is above the journal's last sequence, or the journal
+  entry at that sequence has a different digest.
+
+The witness and stored-head checks do not depend on any mark, so they also cover a restored
+database whose mark is zero. Example: a bound backup with M = 0 is restored after a profile
+deletion was journaled, and both journal copies have lost the same trailing entries, leaving
+a valid `genesis`-only prefix. The chain and the copies agree, but the witness still names
+the lost deletion's sequence, so the bot stops.
 
 No setting, flag or mode skips this check. The owner fixes it by supplying a valid journal
-copy, the key, or a newer backup. Recovering when both journal copies are lost is an open
-decision for Ava (section 12); until then the bot stays stopped. Reconciliation in `off` and
+copy (one that reaches the witness's sequence with the same digest), the key, or a newer
+backup. No command lowers the witness to match a shorter journal. Recovering when both
+journal copies have lost entries is an open decision for Ava (section 12); until then the
+bot stays stopped. Reconciliation in `off` and
 `shadow` is the one exception to "no writes" in those modes: it only re-applies deletions
 that already happened.
 
@@ -538,8 +588,25 @@ that already happened.
 - Two copies: `DSR_DELETION_JOURNAL_DIR` and `DSR_DELETION_JOURNAL_MIRROR_DIR`, both
   [OWNER TO SUPPLY], on different storage, outside the database files' directory and outside
   every database backup set. A database restore never overwrites them.
-- An entry counts as written only when it is flushed to both copies. If either write fails,
-  the step does not run.
+- An entry counts as written only when it is flushed to both copies and the tail witness has
+  been updated to it. If any of these writes fails, the step does not run.
+- **Tail witness.** A hash chain proves the order of the entries present, not that none are
+  missing from the end. So a third, small file, `DSR_JOURNAL_WITNESS_FILE` [OWNER TO SUPPLY],
+  holds only the installation id and the last entry's sequence and digest. It is on storage
+  separate from both journal copies, outside the database directory and every database
+  backup set, and is never restored from a backup. For every entry N: (1) append N and flush
+  it to both copies; (2) replace the witness atomically (write a temporary file, flush it,
+  rename it over the old one, flush the directory) with N and its digest; (3) only then is N
+  written. The single writer appends nothing more until (2) succeeds, so after a crash the
+  journal is at most one entry ahead of the witness; start-up checks that entry's chain and
+  moves the witness forward. The witness is created right after `genesis`, before any
+  database is bound; a crash between the two leaves a `genesis`-only journal with no bound
+  database, and only then is a missing witness created again.
+- **Limit (for the GDPR reviewer and Ava).** The bot cannot detect the same trailing entries
+  being lost from both copies and the witness together, for example when one snapshot of a
+  single host rolls all three back. The three locations must therefore not share one disk,
+  volume or snapshot. Each database's stored journal head (8.3) is a further check that
+  catches the loss while any database that saw the newer entries is still in place.
 - The token key is read from `DSR_JOURNAL_KEY_FILE` [OWNER TO SUPPLY], kept outside the
   database directory and every database backup set, apart from the reference-code key. It is
   not rotated while retained entries use it; rotation needs its own card.
@@ -549,7 +616,7 @@ that already happened.
   matches. It needs only the key and the restored rows, never a mapping that an erasure has
   removed. A named starboard post is found by its post id.
 - A feature that deletes a journaled store (data requests in `live`, profile deletion) is
-  not enabled while any of the three settings is unset. A configuration gap stops the
+  not enabled while any of the four settings is unset. A configuration gap stops the
   feature, not one member's request; the request waits and its clock keeps running.
 - Entries are kept for `DSR_DELETION_RECORD_RETENTION_DAYS` (proposed 365), counted from the
   later of their write and the request closing, and then pruned. Pruning never removes an
@@ -721,6 +788,11 @@ range. The list below names each of them and every other judgement in this contr
     database and its backups, and replay finding rows by recomputing the token (8.6).
 37. Voice rooms: the owner row is kept until a lookup shows the room closed or handed over,
     and the owner records the outcome after the retry limit (8.4, inventory 3.1).
+38. The tail witness `DSR_JOURNAL_WITNESS_FILE` on a third storage (8.6), the fail-closed
+    checks that use it (8.5), and the stated limit: loss of the same trailing entries from
+    both copies and the witness together cannot be detected.
+39. Request completion written to the journal before the request journal, and a final
+    response with no recorded delivery result listed for the owner, not resent (8.2).
 
 ## 12. Open decisions for Ava
 
@@ -742,6 +814,9 @@ range. The list below names each of them and every other judgement in this contr
   fix is a valid journal copy or a newer backup.
 - Supply the token key file location, and confirm the offline first-enable step (8.5) that
   starts the journal on an installation that already holds data.
+- Supply the tail witness location on storage that shares no disk, volume or snapshot with
+  either journal copy (8.6), and decide the recovery step if the witness shows that entries
+  were lost from both copies; until then the bot stays stopped.
 
 ## 13. Out of scope
 

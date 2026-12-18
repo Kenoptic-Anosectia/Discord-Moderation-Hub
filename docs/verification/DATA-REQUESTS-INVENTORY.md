@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 5 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 6 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -182,7 +182,12 @@ refused, not copied.
   journal is missing for a bound database (even with mark zero), broken, behind the
   database, or already pruned past the restored backup, the bot does not start. It also
   does not start while a database holds data with no journal and no binding, until the
-  owner's first-enable step (policy 8.5). The deletion record retention must cover the
+  owner's first-enable step (policy 8.5). A separate tail witness on a third storage
+  records the journal's last entry, so losing the same trailing entries from both copies
+  also stops the bot, even for a restored database with mark zero; losing them from all
+  three locations together cannot be detected (policy 8.6). A request's completion is
+  journaled first and written into the request journal from that entry, so a crash or a
+  restore cannot skip it (policy 8.2). The deletion record retention must cover the
   longest backup retention. For the GDPR reviewer: whether this is enough.
 - **Discord copies.** Board posts, staff log channel posts and ticket channels live in Discord,
   not in these tables. They are a manual item in the request, never reported as zero. For the
