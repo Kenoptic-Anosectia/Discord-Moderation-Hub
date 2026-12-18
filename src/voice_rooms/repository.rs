@@ -138,50 +138,86 @@ pub fn delete(conn: &Connection, channel: u64) -> Result<bool, RepoError> {
     Ok(n == 1)
 }
 
-/// Updates the recorded owner of `channel` in `guild`. Returns whether a row was updated.
+/// Room authority as observed before the mutation. A claim checks only the observed owner;
+/// a command authorized by a deputy row must also check that same deputy at write time.
+#[derive(Debug, Clone, Copy)]
+pub struct ObservedAuthority {
+    owner: u64,
+    deputy: Option<u64>,
+}
+
+impl ObservedAuthority {
+    /// Only the owner in the observed room row is required (including for claims).
+    pub fn owner(owner: u64) -> Self {
+        Self {
+            owner,
+            deputy: None,
+        }
+    }
+
+    /// The observed owner and the caller's deputy row must both still match.
+    pub fn deputy(owner: u64, caller: u64) -> Self {
+        Self {
+            owner,
+            deputy: Some(caller),
+        }
+    }
+}
+
+/// Updates the recorded owner only if the room still matches the observed authority.
 pub fn update_owner(
     conn: &Connection,
     channel: u64,
     guild: u64,
+    observed: ObservedAuthority,
     owner: u64,
 ) -> Result<bool, RepoError> {
     if owner == 0 {
         return Err(RepoError::CorruptRow);
     }
     let n = conn.execute(
-        "UPDATE voice_rooms SET owner = ?1 WHERE channel = ?2 AND guild = ?3",
-        params![owner.to_string(), channel.to_string(), guild.to_string()],
+        "UPDATE voice_rooms SET owner = ?5 WHERE channel = ?1 AND guild = ?2 AND owner = ?3 \
+         AND (?4 IS NULL OR EXISTS (SELECT 1 FROM voice_room_deputies WHERE channel = ?1 AND user = ?4))",
+        params![channel.to_string(), guild.to_string(), observed.owner.to_string(),
+            observed.deputy.map(|id| id.to_string()), owner.to_string()],
     )?;
     Ok(n == 1)
 }
 
-/// Updates the locked flag of `channel` in `guild`. Returns whether a row was updated.
+/// Updates the locked flag only if the room still matches the observed authority.
 pub fn update_locked(
     conn: &Connection,
     channel: u64,
     guild: u64,
+    observed: ObservedAuthority,
     locked: bool,
 ) -> Result<bool, RepoError> {
     let n = conn.execute(
-        "UPDATE voice_rooms SET locked = ?1 WHERE channel = ?2 AND guild = ?3",
-        params![i64::from(locked), channel.to_string(), guild.to_string()],
+        "UPDATE voice_rooms SET locked = ?5 WHERE channel = ?1 AND guild = ?2 AND owner = ?3 \
+         AND (?4 IS NULL OR EXISTS (SELECT 1 FROM voice_room_deputies WHERE channel = ?1 AND user = ?4))",
+        params![channel.to_string(), guild.to_string(), observed.owner.to_string(),
+            observed.deputy.map(|id| id.to_string()), i64::from(locked)],
     )?;
     Ok(n == 1)
 }
 
-/// Updates the member limit of `channel` in `guild`. Returns whether a row was updated.
+/// Updates the member limit only if the room still matches the observed authority.
 pub fn update_user_limit(
     conn: &Connection,
     channel: u64,
     guild: u64,
+    observed: ObservedAuthority,
     user_limit: u32,
 ) -> Result<bool, RepoError> {
     let n = conn.execute(
-        "UPDATE voice_rooms SET user_limit = ?1 WHERE channel = ?2 AND guild = ?3",
+        "UPDATE voice_rooms SET user_limit = ?5 WHERE channel = ?1 AND guild = ?2 AND owner = ?3 \
+         AND (?4 IS NULL OR EXISTS (SELECT 1 FROM voice_room_deputies WHERE channel = ?1 AND user = ?4))",
         params![
-            i64::from(user_limit),
             channel.to_string(),
-            guild.to_string()
+            guild.to_string(),
+            observed.owner.to_string(),
+            observed.deputy.map(|id| id.to_string()),
+            i64::from(user_limit),
         ],
     )?;
     Ok(n == 1)
@@ -237,14 +273,17 @@ pub enum AddDeputy {
     CapReached,
     /// The channel has no room row; nothing was written.
     RoomMissing,
+    /// The room no longer matches the observed authority; nothing was written.
+    AuthorityChanged,
 }
 
-/// Adds `user` as a deputy of `channel` unless the room is missing, the user already is one or
-/// the room already has `cap` deputies. One statement checks all three, so the cap holds even
-/// if two callers race; the row is never written for a channel without a room row.
+/// Adds `user` only if the room still matches the observed authority, there is room under `cap`,
+/// and the user is not already a deputy. The checks and insert are one statement.
 pub fn add_deputy(
     conn: &Connection,
     channel: u64,
+    guild: u64,
+    observed: ObservedAuthority,
     user: u64,
     now: i64,
     cap: usize,
@@ -252,35 +291,54 @@ pub fn add_deputy(
     if user == 0 {
         return Err(RepoError::CorruptRow);
     }
-    let channel_text = channel.to_string();
-    let user_text = user.to_string();
     let cap = i64::try_from(cap).unwrap_or(i64::MAX);
     let n = conn.execute(
         "INSERT INTO voice_room_deputies (channel, user, added_at) \
-         SELECT ?1, ?2, ?3 \
-         WHERE EXISTS (SELECT 1 FROM voice_rooms WHERE channel = ?1) \
-         AND (SELECT COUNT(*) FROM voice_room_deputies WHERE channel = ?1) < ?4 \
+         SELECT ?1, ?5, ?6 \
+         WHERE EXISTS (SELECT 1 FROM voice_rooms WHERE channel = ?1 AND guild = ?2 AND owner = ?3) \
+         AND (?4 IS NULL OR EXISTS (SELECT 1 FROM voice_room_deputies WHERE channel = ?1 AND user = ?4)) \
+         AND (SELECT COUNT(*) FROM voice_room_deputies WHERE channel = ?1) < ?7 \
          ON CONFLICT(channel, user) DO NOTHING",
-        params![channel_text, user_text, now, cap],
+        params![channel.to_string(), guild.to_string(), observed.owner.to_string(),
+            observed.deputy.map(|id| id.to_string()), user.to_string(), now, cap],
     )?;
     if n == 1 {
         return Ok(AddDeputy::Added);
     }
-    // Nothing was written: say why.
-    if get(conn, channel)?.is_none() {
-        Ok(AddDeputy::RoomMissing)
-    } else if is_deputy(conn, channel, user)? {
+    // A zero-row insert is always a refusal. These follow-up reads only diagnose the refusal
+    // from the current state; they cannot authorize another write.
+    let Some(room) = get(conn, channel)? else {
+        return Ok(AddDeputy::RoomMissing);
+    };
+    if room.guild != guild || room.owner != observed.owner {
+        return Ok(AddDeputy::AuthorityChanged);
+    }
+    if let Some(deputy) = observed.deputy {
+        if !is_deputy(conn, channel, deputy)? {
+            return Ok(AddDeputy::AuthorityChanged);
+        }
+    }
+    if is_deputy(conn, channel, user)? {
         Ok(AddDeputy::AlreadyDeputy)
     } else {
         Ok(AddDeputy::CapReached)
     }
 }
 
-/// Removes one deputy row. Returns whether a row was there.
-pub fn remove_deputy(conn: &Connection, channel: u64, user: u64) -> Result<bool, RepoError> {
+/// Removes one deputy row only if the room still matches the observed authority.
+pub fn remove_deputy(
+    conn: &Connection,
+    channel: u64,
+    guild: u64,
+    observed: ObservedAuthority,
+    user: u64,
+) -> Result<bool, RepoError> {
     let n = conn.execute(
-        "DELETE FROM voice_room_deputies WHERE channel = ?1 AND user = ?2",
-        params![channel.to_string(), user.to_string()],
+        "DELETE FROM voice_room_deputies WHERE channel = ?1 AND user = ?5 \
+         AND EXISTS (SELECT 1 FROM voice_rooms WHERE channel = ?1 AND guild = ?2 AND owner = ?3) \
+         AND (?4 IS NULL OR EXISTS (SELECT 1 FROM voice_room_deputies WHERE channel = ?1 AND user = ?4))",
+        params![channel.to_string(), guild.to_string(), observed.owner.to_string(),
+            observed.deputy.map(|id| id.to_string()), user.to_string()],
     )?;
     Ok(n == 1)
 }
@@ -493,9 +551,17 @@ mod tests {
         insert(&conn, &row(CH_A, GUILD, 10)).unwrap();
         insert(&conn, &row(CH_B, OTHER_GUILD, 20)).unwrap();
 
-        assert!(update_owner(&conn, CH_A, GUILD, next_owner).unwrap());
-        assert!(update_locked(&conn, CH_A, GUILD, true).unwrap());
-        assert!(update_user_limit(&conn, CH_A, GUILD, 12).unwrap());
+        assert!(update_owner(
+            &conn,
+            CH_A,
+            GUILD,
+            ObservedAuthority::owner(OWNER),
+            next_owner
+        )
+        .unwrap());
+        let observed = ObservedAuthority::owner(next_owner);
+        assert!(update_locked(&conn, CH_A, GUILD, observed, true).unwrap());
+        assert!(update_user_limit(&conn, CH_A, GUILD, observed, 12).unwrap());
 
         let updated = get(&conn, CH_A).unwrap().unwrap();
         assert_eq!(updated.owner, next_owner);
@@ -503,10 +569,10 @@ mod tests {
         assert_eq!(updated.user_limit, 12);
 
         // Wrong guild or untracked channel updates nothing.
-        assert!(!update_owner(&conn, CH_A, OTHER_GUILD, OWNER).unwrap());
-        assert!(!update_locked(&conn, CH_A, OTHER_GUILD, false).unwrap());
-        assert!(!update_user_limit(&conn, CH_A, OTHER_GUILD, 3).unwrap());
-        assert!(!update_owner(&conn, CH_B + 50, GUILD, OWNER).unwrap());
+        assert!(!update_owner(&conn, CH_A, OTHER_GUILD, observed, OWNER).unwrap());
+        assert!(!update_locked(&conn, CH_A, OTHER_GUILD, observed, false).unwrap());
+        assert!(!update_user_limit(&conn, CH_A, OTHER_GUILD, observed, 3).unwrap());
+        assert!(!update_owner(&conn, CH_B + 50, GUILD, observed, OWNER).unwrap());
         assert_eq!(get(&conn, CH_A).unwrap().unwrap(), updated);
         assert_eq!(
             get(&conn, CH_B).unwrap().unwrap(),
@@ -515,7 +581,7 @@ mod tests {
 
         // Zero owner is refused with CorruptRow and leaves the row intact.
         assert_eq!(
-            update_owner(&conn, CH_A, GUILD, 0),
+            update_owner(&conn, CH_A, GUILD, observed, 0),
             Err(RepoError::CorruptRow)
         );
         assert_eq!(get(&conn, CH_A).unwrap().unwrap(), updated);
@@ -528,26 +594,27 @@ mod tests {
     #[test]
     fn deputy_rows_round_trip_with_cap_duplicates_and_missing_room() {
         let mut conn = mem();
+        let observed = ObservedAuthority::owner(OWNER);
         insert(&conn, &row(CH_A, GUILD, 10)).unwrap();
         assert_eq!(
-            add_deputy(&conn, CH_A, DEP_1, 100, 2).unwrap(),
+            add_deputy(&conn, CH_A, GUILD, observed, DEP_1, 100, 2).unwrap(),
             AddDeputy::Added
         );
         assert_eq!(
-            add_deputy(&conn, CH_A, DEP_1, 101, 2).unwrap(),
+            add_deputy(&conn, CH_A, GUILD, observed, DEP_1, 101, 2).unwrap(),
             AddDeputy::AlreadyDeputy
         );
         assert_eq!(
-            add_deputy(&conn, CH_A, DEP_2, 102, 2).unwrap(),
+            add_deputy(&conn, CH_A, GUILD, observed, DEP_2, 102, 2).unwrap(),
             AddDeputy::Added
         );
         assert_eq!(
-            add_deputy(&conn, CH_A, DEP_3, 103, 2).unwrap(),
+            add_deputy(&conn, CH_A, GUILD, observed, DEP_3, 103, 2).unwrap(),
             AddDeputy::CapReached
         );
         // A room with no row never gets a deputy row.
         assert_eq!(
-            add_deputy(&conn, CH_B, DEP_1, 104, 2).unwrap(),
+            add_deputy(&conn, CH_B, GUILD, observed, DEP_1, 104, 2).unwrap(),
             AddDeputy::RoomMissing
         );
         // Migrating again keeps the rows; they are oldest first.
@@ -557,17 +624,197 @@ mod tests {
         assert!(is_deputy(&conn, CH_A, DEP_2).unwrap());
         assert!(!is_deputy(&conn, CH_A, DEP_3).unwrap());
         assert!(!is_deputy(&conn, CH_B, DEP_1).unwrap());
-        assert!(remove_deputy(&conn, CH_A, DEP_1).unwrap());
-        assert!(!remove_deputy(&conn, CH_A, DEP_1).unwrap());
+        assert!(remove_deputy(&conn, CH_A, GUILD, observed, DEP_1).unwrap());
+        assert!(!remove_deputy(&conn, CH_A, GUILD, observed, DEP_1).unwrap());
         assert_eq!(deputies(&conn, CH_A).unwrap(), [DEP_2]);
         // A freed slot can be used again.
         assert_eq!(
-            add_deputy(&conn, CH_A, DEP_3, 105, 2).unwrap(),
+            add_deputy(&conn, CH_A, GUILD, observed, DEP_3, 105, 2).unwrap(),
             AddDeputy::Added
         );
         assert_eq!(
-            add_deputy(&conn, CH_A, 0, 106, 9),
+            add_deputy(&conn, CH_A, GUILD, observed, 0, 106, 9),
             Err(RepoError::CorruptRow)
+        );
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Mutation {
+        Lock,
+        Limit,
+        Transfer,
+        AddDeputy,
+        RemoveDeputy,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Drift {
+        OwnerChanged,
+        DeputyRevoked,
+        WrongGuild,
+    }
+
+    fn mutations_that_wrote_after_drift(drift: Drift) -> Vec<Mutation> {
+        [
+            Mutation::Lock,
+            Mutation::Limit,
+            Mutation::Transfer,
+            Mutation::AddDeputy,
+            Mutation::RemoveDeputy,
+        ]
+        .into_iter()
+        .filter(|mutation| {
+            let conn = mem();
+            assert!(insert(&conn, &row(CH_A, GUILD, 10)).unwrap());
+            let initial = ObservedAuthority::owner(OWNER);
+            // A matching owner or deputy of a different room does not authorize this write.
+            let other_guild = if matches!(drift, Drift::WrongGuild) {
+                OTHER_GUILD
+            } else {
+                GUILD
+            };
+            let other_room = row(CH_B, other_guild, 11);
+            assert!(insert(&conn, &other_room).unwrap());
+            assert_eq!(
+                add_deputy(&conn, CH_B, other_guild, initial, DEP_1, 1, 5).unwrap(),
+                AddDeputy::Added
+            );
+            assert_eq!(
+                add_deputy(&conn, CH_A, GUILD, initial, DEP_1, 1, 5).unwrap(),
+                AddDeputy::Added
+            );
+            assert_eq!(
+                add_deputy(&conn, CH_A, GUILD, initial, DEP_2, 2, 5).unwrap(),
+                AddDeputy::Added
+            );
+            let observed = get(&conn, CH_A).unwrap().unwrap();
+            let (guild, authority) = match drift {
+                Drift::OwnerChanged => {
+                    let authority = ObservedAuthority::owner(observed.owner);
+                    assert!(update_owner(&conn, CH_A, GUILD, authority, OWNER + 1).unwrap());
+                    (observed.guild, authority)
+                }
+                Drift::DeputyRevoked => {
+                    assert!(is_deputy(&conn, CH_A, DEP_1).unwrap());
+                    let authority = ObservedAuthority::deputy(observed.owner, DEP_1);
+                    assert!(remove_deputy(&conn, CH_A, GUILD, initial, DEP_1).unwrap());
+                    (observed.guild, authority)
+                }
+                Drift::WrongGuild => (OTHER_GUILD, ObservedAuthority::owner(observed.owner)),
+            };
+            let before = (get(&conn, CH_A).unwrap(), deputies(&conn, CH_A).unwrap());
+            let wrote = match mutation {
+                Mutation::Lock => update_locked(&conn, CH_A, guild, authority, true).unwrap(),
+                Mutation::Limit => update_user_limit(&conn, CH_A, guild, authority, 4).unwrap(),
+                Mutation::Transfer => {
+                    update_owner(&conn, CH_A, guild, authority, OWNER + 2).unwrap()
+                }
+                Mutation::AddDeputy => {
+                    add_deputy(&conn, CH_A, guild, authority, DEP_3, 3, 5).unwrap()
+                        == AddDeputy::Added
+                }
+                Mutation::RemoveDeputy => {
+                    remove_deputy(&conn, CH_A, guild, authority, DEP_2).unwrap()
+                }
+            };
+            let after = (get(&conn, CH_A).unwrap(), deputies(&conn, CH_A).unwrap());
+            assert_eq!(get(&conn, CH_B).unwrap(), Some(other_room));
+            assert_eq!(deputies(&conn, CH_B).unwrap(), [DEP_1]);
+            wrote || before != after
+        })
+        .collect()
+    }
+
+    #[test]
+    fn v2_all_mutations_refuse_an_observed_owner_that_changed() {
+        let wrote = mutations_that_wrote_after_drift(Drift::OwnerChanged);
+        assert!(wrote.is_empty(), "mutations after owner change: {wrote:?}");
+    }
+
+    #[test]
+    fn v2_all_mutations_refuse_a_revoked_deputy_even_if_the_owner_matches() {
+        let wrote = mutations_that_wrote_after_drift(Drift::DeputyRevoked);
+        assert!(
+            wrote.is_empty(),
+            "mutations after deputy revocation: {wrote:?}"
+        );
+    }
+
+    #[test]
+    fn v2_all_mutations_refuse_a_room_in_another_guild_even_if_the_owner_matches() {
+        let wrote = mutations_that_wrote_after_drift(Drift::WrongGuild);
+        assert!(wrote.is_empty(), "mutations in another guild: {wrote:?}");
+    }
+
+    #[test]
+    fn v2_lock_still_accepts_the_matching_owner_and_a_current_deputy() {
+        let conn = mem();
+        assert!(insert(&conn, &row(CH_A, GUILD, 10)).unwrap());
+        let observed = get(&conn, CH_A).unwrap().unwrap();
+        let owner = ObservedAuthority::owner(observed.owner);
+        assert!(update_locked(&conn, CH_A, GUILD, owner, true).unwrap());
+        assert!(get(&conn, CH_A).unwrap().unwrap().locked);
+
+        assert_eq!(
+            add_deputy(&conn, CH_A, GUILD, owner, DEP_1, 1, 5).unwrap(),
+            AddDeputy::Added
+        );
+        assert!(is_deputy(&conn, CH_A, DEP_1).unwrap());
+        let deputy = ObservedAuthority::deputy(observed.owner, DEP_1);
+        assert!(update_locked(&conn, CH_A, GUILD, owner, false).unwrap());
+        assert!(update_locked(&conn, CH_A, GUILD, deputy, true).unwrap());
+        assert!(get(&conn, CH_A).unwrap().unwrap().locked);
+    }
+
+    #[test]
+    fn v2_two_connections_adding_deputies_share_one_cap() {
+        struct ScratchDb(std::path::PathBuf);
+        impl Drop for ScratchDb {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!("voice-v2-cap-{}.sqlite", std::process::id()));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let db = ScratchDb(path);
+        let mut conn = Connection::open(&db.0).unwrap();
+        migrate(&mut conn).unwrap();
+        assert!(insert(&conn, &row(CH_A, GUILD, 10)).unwrap());
+
+        let observed = ObservedAuthority::owner(OWNER);
+        let workers = [DEP_1, DEP_2].map(|user| {
+            let conn = Connection::open(&db.0).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            (conn, user)
+        });
+        let ready = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let ready = &ready;
+            workers
+                .map(|(conn, user)| {
+                    scope.spawn(move || {
+                        ready.wait();
+                        add_deputy(&conn, CH_A, GUILD, observed, user, 1, 1).unwrap()
+                    })
+                })
+                .map(|worker| worker.join().unwrap())
+        });
+        assert!(results.contains(&AddDeputy::Added), "{results:?}");
+        assert!(results.contains(&AddDeputy::CapReached), "{results:?}");
+        let stored = deputies(&conn, CH_A).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(
+            stored[0],
+            if results[0] == AddDeputy::Added {
+                DEP_1
+            } else {
+                DEP_2
+            }
         );
     }
 
@@ -579,10 +826,11 @@ mod tests {
     #[test]
     fn deleting_a_room_row_removes_its_deputies_and_a_recreated_channel_inherits_none() {
         let conn = mem();
+        let observed = ObservedAuthority::owner(OWNER);
         insert(&conn, &row(CH_A, GUILD, 10)).unwrap();
         insert(&conn, &row(CH_B, GUILD, 11)).unwrap();
-        add_deputy(&conn, CH_A, DEP_1, 1, 5).unwrap();
-        add_deputy(&conn, CH_B, DEP_2, 1, 5).unwrap();
+        add_deputy(&conn, CH_A, GUILD, observed, DEP_1, 1, 5).unwrap();
+        add_deputy(&conn, CH_B, GUILD, observed, DEP_2, 1, 5).unwrap();
         assert!(delete(&conn, CH_A).unwrap());
         assert_eq!(
             deputy_row_count(&conn),
@@ -594,7 +842,7 @@ mod tests {
         insert(&conn, &row(CH_A, GUILD, 20)).unwrap();
         assert!(deputies(&conn, CH_A).unwrap().is_empty());
         // Any other way of removing the row (a raw statement) removes the deputies too.
-        add_deputy(&conn, CH_A, DEP_1, 2, 5).unwrap();
+        add_deputy(&conn, CH_A, GUILD, observed, DEP_1, 2, 5).unwrap();
         conn.execute("DELETE FROM voice_rooms", []).unwrap();
         assert_eq!(deputy_row_count(&conn), 0);
     }
@@ -603,7 +851,16 @@ mod tests {
     fn a_failed_room_delete_leaves_the_deputies_alone() {
         let conn = mem();
         insert(&conn, &row(CH_A, GUILD, 10)).unwrap();
-        add_deputy(&conn, CH_A, DEP_1, 1, 5).unwrap();
+        add_deputy(
+            &conn,
+            CH_A,
+            GUILD,
+            ObservedAuthority::owner(OWNER),
+            DEP_1,
+            1,
+            5,
+        )
+        .unwrap();
         conn.execute(
             "CREATE TRIGGER no_delete BEFORE DELETE ON voice_rooms \
              BEGIN SELECT RAISE(ABORT, 'x'); END;",
@@ -618,15 +875,16 @@ mod tests {
     #[test]
     fn a_new_owner_stops_being_a_deputy_in_the_same_update_and_others_stay() {
         let conn = mem();
+        let observed = ObservedAuthority::owner(OWNER);
         insert(&conn, &row(CH_A, GUILD, 10)).unwrap();
         insert(&conn, &row(CH_B, GUILD, 11)).unwrap();
-        add_deputy(&conn, CH_A, DEP_1, 1, 5).unwrap();
-        add_deputy(&conn, CH_A, DEP_2, 2, 5).unwrap();
-        add_deputy(&conn, CH_B, DEP_1, 3, 5).unwrap();
+        add_deputy(&conn, CH_A, GUILD, observed, DEP_1, 1, 5).unwrap();
+        add_deputy(&conn, CH_A, GUILD, observed, DEP_2, 2, 5).unwrap();
+        add_deputy(&conn, CH_B, GUILD, observed, DEP_1, 3, 5).unwrap();
         // A wrong-guild update changes nothing, deputies included.
-        assert!(!update_owner(&conn, CH_A, OTHER_GUILD, DEP_1).unwrap());
+        assert!(!update_owner(&conn, CH_A, OTHER_GUILD, observed, DEP_1).unwrap());
         assert_eq!(deputies(&conn, CH_A).unwrap(), [DEP_1, DEP_2]);
-        assert!(update_owner(&conn, CH_A, GUILD, DEP_1).unwrap());
+        assert!(update_owner(&conn, CH_A, GUILD, observed, DEP_1).unwrap());
         assert_eq!(get(&conn, CH_A).unwrap().unwrap().owner, DEP_1);
         assert_eq!(deputies(&conn, CH_A).unwrap(), [DEP_2]);
         assert_eq!(

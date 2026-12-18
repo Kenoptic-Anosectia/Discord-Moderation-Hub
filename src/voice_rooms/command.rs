@@ -42,7 +42,7 @@ use crate::roles::runtime::RoleSource;
 use crate::settings::Mode;
 use crate::voice_rooms::config::{NotReady, Readiness, VoiceSettings};
 use crate::voice_rooms::policy::{self, DenyReason, OverwriteTarget, RenameBudget, RoomOverwrite};
-use crate::voice_rooms::repository::{self, RoomRow};
+use crate::voice_rooms::repository::{self, ObservedAuthority, RoomRow};
 
 /// Maximum voice-channel user limit accepted by Discord (`0` means unlimited).
 pub const MAX_USER_LIMIT: u32 = 99;
@@ -945,9 +945,12 @@ impl VcCommandHandler {
         let owner = caller.authority == Authority::Owner;
         match sub {
             VcSubcommand::Rename { name } => self.handle_rename(home_guild, row, name, mode).await,
-            VcSubcommand::Limit { limit } => self.handle_limit(home_guild, row, *limit, mode).await,
-            VcSubcommand::Lock => self.handle_lock(home_guild, row, true, mode).await,
-            VcSubcommand::Unlock => self.handle_lock(home_guild, row, false, mode).await,
+            VcSubcommand::Limit { limit } => {
+                self.handle_limit(home_guild, row, caller, *limit, mode)
+                    .await
+            }
+            VcSubcommand::Lock => self.handle_lock(home_guild, row, caller, true, mode).await,
+            VcSubcommand::Unlock => self.handle_lock(home_guild, row, caller, false, mode).await,
             VcSubcommand::Permit { target_id } => {
                 self.handle_permit(home_guild, row, *target_id, mode).await
             }
@@ -990,6 +993,15 @@ enum Authority {
 struct Caller {
     id: u64,
     authority: Authority,
+}
+
+impl Caller {
+    fn observed_authority(self, owner: u64) -> ObservedAuthority {
+        match self.authority {
+            Authority::Owner => ObservedAuthority::owner(owner),
+            Authority::Deputy => ObservedAuthority::deputy(owner, self.id),
+        }
+    }
 }
 
 /// A count for a reply; saturates instead of wrapping.
@@ -1119,6 +1131,7 @@ impl VcCommandHandler {
         &self,
         home_guild: u64,
         row: &RoomRow,
+        caller: Caller,
         limit: u32,
         mode: Mode,
     ) -> CommandOutcome {
@@ -1136,8 +1149,15 @@ impl VcCommandHandler {
         {
             return Self::refuse(RefusalCode::DiscordFailed(e));
         }
-        let stored = self
-            .write_row(|conn| repository::update_user_limit(conn, row.channel, home_guild, limit));
+        let stored = self.write_row(|conn| {
+            repository::update_user_limit(
+                conn,
+                row.channel,
+                home_guild,
+                caller.observed_authority(row.owner),
+                limit,
+            )
+        });
         if !stored {
             return self.row_drift(CommandAlertCode::LimitRowDrift).await;
         }
@@ -1148,6 +1168,7 @@ impl VcCommandHandler {
         &self,
         home_guild: u64,
         row: &RoomRow,
+        caller: Caller,
         lock: bool,
         mode: Mode,
     ) -> CommandOutcome {
@@ -1207,8 +1228,15 @@ impl VcCommandHandler {
         if let Err(e) = written {
             return Self::refuse(RefusalCode::DiscordFailed(e));
         }
-        let stored =
-            self.write_row(|conn| repository::update_locked(conn, row.channel, home_guild, lock));
+        let stored = self.write_row(|conn| {
+            repository::update_locked(
+                conn,
+                row.channel,
+                home_guild,
+                caller.observed_authority(row.owner),
+                lock,
+            )
+        });
         if !stored {
             return self.row_drift(CommandAlertCode::LockRowDrift).await;
         }
@@ -1266,8 +1294,16 @@ impl VcCommandHandler {
             }
             return Self::refuse(RefusalCode::DiscordFailed(e));
         }
-        let stored = self
-            .write_row(|conn| repository::update_owner(conn, row.channel, home_guild, new_owner));
+        // Transfer and claim both depend on the owner in the row we loaded, not a deputy row.
+        let stored = self.write_row(|conn| {
+            repository::update_owner(
+                conn,
+                row.channel,
+                home_guild,
+                ObservedAuthority::owner(row.owner),
+                new_owner,
+            )
+        });
         if !stored {
             return self.row_drift(CommandAlertCode::OwnerRowDrift).await;
         }
@@ -1560,7 +1596,15 @@ impl VcCommandHandler {
         // The deputy row goes in the same command as the ban. A failed write is alerted and
         // reported; the disconnect below is still attempted so the ban takes effect.
         let row_failed = target_is_deputy
-            && !self.write_row(|conn| repository::remove_deputy(conn, row.channel, target));
+            && !self.write_row(|conn| {
+                repository::remove_deputy(
+                    conn,
+                    row.channel,
+                    home_guild,
+                    caller.observed_authority(row.owner),
+                    target,
+                )
+            });
         if row_failed {
             self.deps
                 .alerter
@@ -1635,7 +1679,15 @@ impl VcCommandHandler {
         let now = self.now();
         let stored = match self.deps.db.lock() {
             Ok(conn) => matches!(
-                repository::add_deputy(&conn, row.channel, target, now, MAX_DEPUTIES_PER_ROOM),
+                repository::add_deputy(
+                    &conn,
+                    row.channel,
+                    home_guild,
+                    ObservedAuthority::owner(row.owner),
+                    target,
+                    now,
+                    MAX_DEPUTIES_PER_ROOM,
+                ),
                 Ok(repository::AddDeputy::Added)
             ),
             Err(_) => false,
@@ -1679,7 +1731,15 @@ impl VcCommandHandler {
         if mode == Mode::Shadow {
             return Self::applied(SuccessCode::Undeputized, mode);
         }
-        if !self.write_row(|conn| repository::remove_deputy(conn, row.channel, target)) {
+        if !self.write_row(|conn| {
+            repository::remove_deputy(
+                conn,
+                row.channel,
+                row.guild,
+                caller.observed_authority(row.owner),
+                target,
+            )
+        }) {
             return Self::refuse(RefusalCode::RowWriteFailed);
         }
         Self::applied(SuccessCode::Undeputized, mode)
@@ -4319,8 +4379,18 @@ mod tests {
 
         fn seed_deputy(h: &Harness, user: u64) {
             let conn = h.db.lock().unwrap();
+            let room = repository::get(&conn, ROOM_CH).unwrap().unwrap();
             assert_eq!(
-                repository::add_deputy(&conn, ROOM_CH, user, 1, MAX_DEPUTIES_PER_ROOM).unwrap(),
+                repository::add_deputy(
+                    &conn,
+                    ROOM_CH,
+                    room.guild,
+                    ObservedAuthority::owner(room.owner),
+                    user,
+                    1,
+                    MAX_DEPUTIES_PER_ROOM
+                )
+                .unwrap(),
                 repository::AddDeputy::Added
             );
         }
