@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 28 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 29 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -337,7 +337,12 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   that limit, so no send is in flight when the contact is deleted (policy 8.2). The limit
   does not depend on the bot running: a separate scheduled route sweep removes each record
   by its deadline, read from a content-free expiry marker, without the key or the journal.
-  If neither the sweep nor the bot can run, or a copy cannot be written, removal is late.
+  If neither the sweep nor the bot can run, a copy cannot be written, or a process holding
+  the removal lock stays alive and cannot be ended, removal is late. A lock holder is held
+  to a short limit and then ended by its watchdog or by the other actor; one that cannot be
+  ended is raised to the owner. A record is taken up to two sweep intervals early, so one
+  missed or stalled pass still meets the deadline, and a sweep that runs on time but makes
+  no progress is reported, not counted as healthy.
   The bot and the sweep remove a copy one at a time, under a shared per-copy lock, each
   writing a line before deleting; only a line proving its own deletion names the actor,
   otherwise the actor is unknown. Each removal is journaled with its time or bounds; the
