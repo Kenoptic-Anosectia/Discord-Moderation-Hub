@@ -67,6 +67,7 @@ pub enum RepoError {
     ClockRegression,
     ConnectionUnavailable,
     StateUnavailable,
+    Stale,
 }
 
 impl RepoError {
@@ -78,6 +79,7 @@ impl RepoError {
             Self::ClockRegression => "activity_clock_regression",
             Self::ConnectionUnavailable => "activity_db_unavailable",
             Self::StateUnavailable => "activity_state_unavailable",
+            Self::Stale => "activity_stale",
         }
     }
 }
@@ -93,9 +95,15 @@ pub type LoadedSession = Result<SavedSession, &'static str>;
 
 pub trait Store {
     fn load(&mut self, guild: u64) -> Result<Vec<LoadedSession>, RepoError>;
-    /// Atomically adds daily deltas and replaces this guild's open checkpoint set.
-    fn commit(&mut self, guild: u64, batch: &Batch, open: &[SavedSession])
-        -> Result<(), RepoError>;
+    /// Atomically adds daily deltas and replaces this guild's open checkpoint set
+    /// when the current persisted sessions match `expected`.
+    fn commit(
+        &mut self,
+        guild: u64,
+        batch: &Batch,
+        open: &[SavedSession],
+        expected: &[SavedSession],
+    ) -> Result<(), RepoError>;
 }
 
 pub struct Repository<'a>(&'a mut Connection);
@@ -112,18 +120,31 @@ impl<'a> Repository<'a> {
     }
 }
 
+fn load_from(conn: &Connection, guild: u64) -> Result<Vec<LoadedSession>, RepoError> {
+    let mut stmt = conn.prepare(
+        "SELECT user, channel, started_at, last_seen_at, segments
+        FROM voice_sessions WHERE guild=?1 ORDER BY user",
+    )?;
+    let mut rows = stmt.query([guild.to_string()])?;
+    let mut loaded = Vec::new();
+    while let Some(row) = rows.next()? {
+        loaded.push(decode(row, guild));
+    }
+    Ok(loaded)
+}
+
+fn sessions_match(current: &[LoadedSession], expected: &[SavedSession]) -> bool {
+    let mut current_ok: Vec<&SavedSession> =
+        current.iter().filter_map(|row| row.as_ref().ok()).collect();
+    let mut expected_sorted: Vec<&SavedSession> = expected.iter().collect();
+    current_ok.sort_by_key(|s| s.snapshot.user_id);
+    expected_sorted.sort_by_key(|s| s.snapshot.user_id);
+    current_ok == expected_sorted
+}
+
 impl Store for Repository<'_> {
     fn load(&mut self, guild: u64) -> Result<Vec<LoadedSession>, RepoError> {
-        let mut stmt = self.0.prepare(
-            "SELECT user, channel, started_at, last_seen_at, segments
-            FROM voice_sessions WHERE guild=?1 ORDER BY user",
-        )?;
-        let mut rows = stmt.query([guild.to_string()])?;
-        let mut loaded = Vec::new();
-        while let Some(row) = rows.next()? {
-            loaded.push(decode(row, guild));
-        }
-        Ok(loaded)
+        load_from(self.0, guild)
     }
 
     fn commit(
@@ -131,10 +152,15 @@ impl Store for Repository<'_> {
         guild: u64,
         batch: &Batch,
         open: &[SavedSession],
+        expected: &[SavedSession],
     ) -> Result<(), RepoError> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = load_from(&tx, guild)?;
+        if !sessions_match(&current, expected) {
+            return Err(RepoError::Stale);
+        }
         let guild_text = guild.to_string();
         {
             let mut upsert = tx.prepare(
@@ -368,19 +394,27 @@ mod tests {
         let users = {
             let mut repo = Repository::new(&mut conn);
             repo.migrate().unwrap();
-            repo.commit(TEST_GUILD, &Batch::new(), &[test_session(1, 0, 100)])
-                .unwrap();
+            let seed = [test_session(1, 0, 100)];
+            repo.commit(TEST_GUILD, &Batch::new(), &seed, &[]).unwrap();
             let observed = repo.load(TEST_GUILD).unwrap();
+            let expected: Vec<SavedSession> = observed
+                .iter()
+                .filter_map(|r| r.as_ref().ok().cloned())
+                .collect();
             assert_eq!(loaded_user_ids(&observed), vec![1]);
             let flushed = voice_delta(1, 100);
             repo.commit(
                 TEST_GUILD,
                 &flushed,
                 &[test_session(1, 100, 150), test_session(2, 0, 40)],
+                &seed,
             )
             .unwrap();
             let stale = voice_delta(1, 100);
-            let _ = repo.commit(TEST_GUILD, &stale, &[]);
+            assert_eq!(
+                repo.commit(TEST_GUILD, &stale, &[], &expected),
+                Err(RepoError::Stale)
+            );
             loaded_user_ids(&repo.load(TEST_GUILD).unwrap())
         };
         let voice = voice_total(&conn);
@@ -396,12 +430,21 @@ mod tests {
         {
             let mut repo = Repository::new(&mut conn);
             repo.migrate().unwrap();
-            repo.commit(TEST_GUILD, &Batch::new(), &[test_session(1, 0, 100)])
+            let old_open = [test_session(1, 0, 100)];
+            repo.commit(TEST_GUILD, &Batch::new(), &old_open, &[])
                 .unwrap();
             let loaded = repo.load(TEST_GUILD).unwrap();
+            let expected: Vec<SavedSession> = loaded
+                .iter()
+                .filter_map(|r| r.as_ref().ok().cloned())
+                .collect();
             assert_eq!(loaded.len(), 1);
-            repo.commit(TEST_GUILD, &voice_delta(1, 100), &[]).unwrap();
-            let _ = repo.commit(TEST_GUILD, &voice_delta(1, 100), &[]);
+            repo.commit(TEST_GUILD, &voice_delta(1, 100), &[], &expected)
+                .unwrap();
+            assert_eq!(
+                repo.commit(TEST_GUILD, &voice_delta(1, 100), &[], &old_open),
+                Err(RepoError::Stale)
+            );
         }
         let voice = voice_total(&conn);
         assert_eq!(
@@ -416,11 +459,16 @@ mod tests {
         let users = {
             let mut repo = Repository::new(&mut conn);
             repo.migrate().unwrap();
-            repo.commit(TEST_GUILD, &Batch::new(), &[test_session(1, 0, 100)])
+            repo.commit(TEST_GUILD, &Batch::new(), &[test_session(1, 0, 100)], &[])
                 .unwrap();
             let observed = repo.load(TEST_GUILD).unwrap();
+            let expected: Vec<SavedSession> = observed
+                .iter()
+                .filter_map(|r| r.as_ref().ok().cloned())
+                .collect();
             assert_eq!(loaded_user_ids(&observed), vec![1]);
-            repo.commit(TEST_GUILD, &voice_delta(1, 100), &[]).unwrap();
+            repo.commit(TEST_GUILD, &voice_delta(1, 100), &[], &expected)
+                .unwrap();
             loaded_user_ids(&repo.load(TEST_GUILD).unwrap())
         };
         assert_eq!(voice_total(&conn), 100);
@@ -430,11 +478,11 @@ mod tests {
     #[test]
     fn k4_failed_session_insert_rolls_back_delta_and_delete() {
         let mut conn = Connection::open_in_memory().unwrap();
+        let seed = [test_session(1, 0, 100)];
         {
             let mut repo = Repository::new(&mut conn);
             repo.migrate().unwrap();
-            repo.commit(TEST_GUILD, &Batch::new(), &[test_session(1, 0, 100)])
-                .unwrap();
+            repo.commit(TEST_GUILD, &Batch::new(), &seed, &[]).unwrap();
         }
         conn.execute_batch(
             "CREATE TRIGGER reject BEFORE INSERT ON voice_sessions BEGIN SELECT raise(FAIL,'fault'); END;",
@@ -444,6 +492,7 @@ mod tests {
             TEST_GUILD,
             &voice_delta(1, 100),
             &[test_session(2, 0, 50)],
+            &seed,
         );
         let voice = voice_total(&conn);
         let kept: i64 = conn

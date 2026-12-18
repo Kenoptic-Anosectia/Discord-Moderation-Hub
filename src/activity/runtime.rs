@@ -34,6 +34,7 @@ pub struct Runtime {
     settings: Settings,
     ledger: Ledger,
     pending: Batch,
+    expected_sessions: Vec<SavedSession>,
     checkpoint: Option<i64>,
     stopped: bool,
 }
@@ -44,6 +45,7 @@ impl Runtime {
             settings,
             ledger: Ledger::new(),
             pending: Batch::new(),
+            expected_sessions: Vec::new(),
             checkpoint: None,
             stopped: false,
         }
@@ -174,6 +176,22 @@ impl Runtime {
             self.stopped |= shutdown;
             return Ok(vec![]);
         };
+        let result = self.drive_live(now, store, guild, shutdown, allowed);
+        if result == Err(RepoError::Stale) {
+            self.stopped = true;
+            self.pending.clear();
+        }
+        result
+    }
+
+    fn drive_live(
+        &mut self,
+        now: i64,
+        store: &mut impl Store,
+        guild: u64,
+        shutdown: bool,
+        allowed: impl Fn(u64, u64) -> bool,
+    ) -> Result<Vec<&'static str>, RepoError> {
         let mut codes = Vec::new();
         if self.checkpoint.is_none() {
             // This transaction consumes old rows and credits their totals together.
@@ -222,11 +240,13 @@ impl Runtime {
                     .map(policy::Anomaly::code),
             );
             add_voice(&mut batch, outcome);
-            store.commit(guild, &batch, &[])?;
+            store.commit(guild, &batch, &[], &self.expected_sessions)?;
+            self.expected_sessions.clear();
             self.ledger = ledger;
             self.stopped = true;
         } else {
-            store.commit(guild, &self.pending, &open)?;
+            store.commit(guild, &self.pending, &open, &self.expected_sessions)?;
+            self.expected_sessions = open;
             // Stay on the original cadence after a late wake or a retry.
             self.checkpoint = Some(now - elapsed % CHECKPOINT_SECS);
         }
@@ -235,7 +255,7 @@ impl Runtime {
     }
 
     fn reconcile(
-        &self,
+        &mut self,
         now: i64,
         store: &mut impl Store,
         guild: u64,
@@ -244,7 +264,12 @@ impl Runtime {
         let mut recovered = Batch::new();
         let mut codes = Vec::new();
         let mut seen = BTreeSet::new();
-        for row in store.load(guild)? {
+        let loaded = store.load(guild)?;
+        let expected: Vec<SavedSession> = loaded
+            .iter()
+            .filter_map(|row| row.as_ref().ok().cloned())
+            .collect();
+        for row in loaded {
             let SavedSession {
                 snapshot,
                 last_seen_at,
@@ -276,7 +301,8 @@ impl Runtime {
                 Err(error) => codes.push(error.code()),
             }
         }
-        store.commit(guild, &recovered, &[])?;
+        store.commit(guild, &recovered, &[], &expected)?;
+        self.expected_sessions.clear();
         Ok(codes)
     }
 }
@@ -843,7 +869,13 @@ mod tests {
             ) -> Result<Vec<Result<SavedSession, &'static str>>, RepoError> {
                 panic!("unexpected read")
             }
-            fn commit(&mut self, _: u64, _: &Batch, _: &[SavedSession]) -> Result<(), RepoError> {
+            fn commit(
+                &mut self,
+                _: u64,
+                _: &Batch,
+                _: &[SavedSession],
+                _: &[SavedSession],
+            ) -> Result<(), RepoError> {
                 panic!("unexpected write")
             }
         }
@@ -956,6 +988,7 @@ mod tests {
 
         // Second runtime reconciles the persisted session and credits 100s.
         let ports2 = TestPorts::default();
+        ports2.clock.store(100, Ordering::Relaxed);
         let settings2 =
             config::parse(|k| (k == p::KEY_MODE).then(|| "live".into()), Some(1)).unwrap();
         let f2 = ActivityFeature::new(settings2, ports2);
@@ -972,14 +1005,15 @@ mod tests {
         ports1.clock.store(100, Ordering::Relaxed);
 
         let res = f1.shutdown(Some(&db)).await;
-        assert!(
-            res.is_err(),
-            "stale shutdown must fail instead of double-counting"
+        assert_eq!(
+            res,
+            Err(RepoError::Stale),
+            "stale shutdown must fail with Stale instead of double-counting"
         );
         // Subsequent ticks/shutdowns must not retry or report again.
         assert!(f1.tick(Some(&db)).await.is_ok());
         assert!(f1.shutdown(Some(&db)).await.is_ok());
-        assert_eq!(ports1.codes.lock().unwrap().len(), 1);
+        assert_eq!(&*ports1.codes.lock().unwrap(), &["activity_stale"]);
 
         let (msgs, voice): (i64, i64) = db
             .call(|conn| {
