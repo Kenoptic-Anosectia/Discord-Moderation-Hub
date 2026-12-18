@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 21 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 22 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -397,7 +397,14 @@ One rule for copy and erasure alike:
 
 A hold stops deletion of a store for one member until the owner lifts it.
 
-- Only the owner places or lifts a hold, with a reason code and a next review date.
+- Only the owner places or lifts a hold. Placement records a reason code and a next review
+  date; lifting records a reason code and names the placement it ends. The review date is
+  not an expiry date. Neither expiry by clock nor a missing database row lifts a hold.
+- A hold applies to the same home server, subject and store across requests. Both changes
+  are journaled before they are applied (8.1, 8.2, 8.10). A lift is not permission to delete:
+  placement invalidates outstanding releases covering the held store; after lifting, any
+  further deletion needs a new plan check and a fresh owner release (2.1 rule 4). A final
+  outcome already recorded for a closed request is never reopened by a lift.
 - Holdable stores: moderation cases, tickets, ticket archives, verification.
 - Not holdable: the profile store (owner decision: nothing in a profile is kept as evidence,
   so a profile deletion request always succeeds), and every other store in the inventory.
@@ -461,8 +468,14 @@ GDPR reviewer). Entry kinds:
 - `request_completed` (the request record): written when an erasure, opt-out or post-removal
   request becomes Completed. It holds the received and completed times (UTC) and the names
   of the stores handled with one final outcome each (deleted, kept with reason code).
-- `request_refused`: written when a request becomes Refused, with the times and a coarse
-  reason code only.
+- `request_refused`: written when a request closes as Refused, with the times and a coarse
+  reason code only. `withdrawn` is administrative closure, not a denial on the merits.
+- `request_withdrawn`: a permanent stop on this request id, written after the same requester
+  (or still-authorised representative) withdraws through a verified route. It holds the
+  request id and time, not the withdrawal message. It does not itself mark the work closed.
+- `hold_placed` / `hold_lifted`: owner-only, keyed by home server, subject token and holdable
+  store, with time and a reason code. Placement carries the next review date. A lift names
+  the active placement's sequence. These entries carry no evidence, contact or user id.
 - `response_intent` and `response_outcome`: written before and after the final response is
   sent (8.2, request entries). The outcome is a code: `delivered`, `not_delivered`,
   `uncertain`, or `not_deliverable` (recorded by the owner).
@@ -474,7 +487,7 @@ GDPR reviewer). Entry kinds:
   applied there in one transaction that also writes its in-database step entry, and is
   settled there only once that step entry exists (8.3).
 
-The `request_*` and `response_*` entries are request entries. Their target is the
+The `request_*`, `response_*` and `hold_*` entries target the
 request-journal database (named by card C); they are settled as in 8.3.
 
 No entry holds content: no profile text, no messages, no counts, no free text, no reference
@@ -527,11 +540,19 @@ while the journal keeps the step's intent.
   step that can no longer pass its checks (a hold, a withdrawal, a refused request) is
   written `abandoned` with the reason. A `failed` intent holds the mark (8.3) until then.
 
-A hold or withdrawal recorded while an intent is open without a final outcome does not stop
-that step: it is rolled forward and the owner is told. Holds and withdrawals apply to every
-step whose intent is not yet written; which of the two came first is decided inside the
-journal writer's critical section (8.10 rule 3). For the GDPR reviewer: finishing an
-authorised step after a restore without asking again.
+A durable withdrawal blocks new destructive intents for that request; a durable hold blocks
+new deletion intents for its subject and store. The journal writer decides which came first
+(8.10 rule 3). Neither reverses an earlier intent: existing local intents that must roll
+forward still do, open external intents are reconciled under 8.4, and the owner is told.
+A known rollback (`failed` for a local intent) is new processing, not roll-forward.
+
+A withdrawn request cannot be resumed or reconfirmed under the same id. The bot finishes
+reconciliation and any `stopped` voice-room coverage, then closes it with
+`request_refused` (`withdrawn`). The final response says it was withdrawn and reports any
+work already done; it does not say erasure completed. No new destructive action is started
+by hand on a withdrawn request either. A later request needs a new id, receipt and its own
+confirmation; any active hold still applies. For the GDPR reviewer: finishing an authorised
+step after a restore without asking again, and this withdrawal closure and response.
 
 This covers the profile step, the other local stores, and the local half of an external step.
 An owner's removal of audit-queue entries is made through the restricted operator surface and
@@ -563,7 +584,10 @@ change the mark. Then the mark is raised if it can move (8.3).
 | `request_received` | at receipt, before any reply (8.8) | open request: kind, route kind, time |
 | `response_contact_verified` | a contact is verified (8.8) | verified: basis, version, codes |
 | `request_completed` | every in-scope item is final (6.1) | Completed, times, per-store outcomes |
-| `request_refused` | the request is refused | Refused, times, reason code |
+| `request_refused` | the request is closed as Refused | Refused, times, reason code |
+| `request_withdrawn` | verified withdrawal | permanent stop on the request id |
+| `hold_placed` | owner places a hold | active hold and affected releases invalidated |
+| `hold_lifted` | owner lifts that placement | hold ended; releases stay invalidated |
 | `response_intent` | just before the final response is sent | delivery pending |
 | `response_outcome` | after the send, or by the owner | the delivery result |
 
@@ -582,8 +606,17 @@ response).
 | After `response_intent`, before the outcome | the intent | lookup (below); else owner |
 | Backup from before the request restored | every entry | rebuild the row from them |
 | Backup from before the delivery result restored | `response_outcome` | write it; never resend |
+| Backup with old consent but before a stop | withdrawal or placement | apply; no new intent |
+| Backup before a lift | placement and lift | apply in order; no old release revived |
 
-Replay never decides receipt, completion or delivery again: it writes what the entries say.
+Apply stop and hold entries in sequence order, idempotently. Each transaction writes the
+new state and its application sequence together. Placement invalidates existing releases
+covering that subject and store in the same transaction; a lift never restores them. A
+withdrawal invalidates the request's authorization permanently, even if its confirmation
+still exists in the backup. No hold entry itself grants authority or changes a store.
+
+Replay never decides receipt, completion, withdrawal, hold state or delivery again: it
+writes what the entries say.
 If the restored database predates the request, replay rebuilds a content-free request row
 from its entries, with its original receipt time, so the clock and overdue status are
 unchanged. A rebuilt request that is still open is raised to the owner: details the journal
@@ -609,9 +642,9 @@ An entry is settled for a database when either:
   database, an external intent, an intent's `outcome`, `genesis` or `anchor`); or
 - it is a local intent for that database with a final outcome in the journal, and, unless the
   outcome is `abandoned`, the database holds its step entry; or
-- it is a request entry (8.1) and this is the request-journal database, which holds the fact
-  it records (open request, contact verified, Completed, Refused, delivery pending or
-  delivery result) with sequence N. A request entry is never settled there merely by existing.
+- it is a request entry (8.1) and the request-journal database records its application
+  at sequence N. This includes superseded facts, such as a hold placement later lifted.
+  A request entry is never settled there merely by existing.
 
 So M only moves forward over a contiguous run of settled entries. If intent 7 is still open
 while intents 8 and 9 for the same database are done, M stays at 6 until 7 settles. Every
@@ -920,8 +953,9 @@ restored database whose history is missing, even when that database's mark is ze
 
 **Replay, when the journal is valid** (installation id matches, sequence numbers continuous
 from `genesis` or the anchor, digests chain, the two copies agree or one is a prefix of the
-other, which is then repaired from the longer). For each database, every entry above M, in
-order:
+other, which is then repaired from the longer). Validate the journal's stop, hold and
+conditional-append history (8.10 rule 7) before applying any entry. For each database,
+apply every entry above M, in order:
 
 - a local intent for it whose step entry is present: write `done` if its outcome is missing;
 - a local intent with outcome `done` or `already_absent` but no step entry (restored from an
@@ -944,9 +978,11 @@ order:
   scopes (8.4) are built from the whole retained journal, one for every `room_scope`
   intent whose `room_coverage` step entry that database still lacks, and the quarantined
   rows found at start-up are listed; nothing is deleted or changed for them;
-- for the request-journal database, a request entry whose fact is not stored with that
-  sequence: write it from the entry (8.2, request entries). A `response_intent` with no
-  final outcome goes to the lookup or the owner (8.2); the response is never resent.
+- for the request-journal database, any unapplied request entry: apply it by sequence
+  (8.2). Rebuild and check the stop and hold index against the reconciled database before
+  accepting any new intent. Apply withdrawals and hold placements and lifts even if an
+  old confirmation or release survived. A `response_intent` with no final outcome goes to
+  the lookup or the owner (8.2); the response is never resent.
 
 Then M is raised (8.3). Every replayed or rolled-forward change acts only on the rows its
 intent's selector names (8.6), never on a wider set. Replay and rolling forward finish before
@@ -973,6 +1009,13 @@ restored; only their local halves are replayed, from their own intents.
 - a database's mark (zero if unbound) is below the anchor: entries it never saw were pruned;
 - the token key (8.6) is missing or unreadable while the journal has entries;
 - a replay or roll-forward of a local intent (above) cannot be applied;
+- withdrawal or hold history is inconsistent or cannot be applied, for example a lift
+  does not name the active placement (`dsr_stop_state_unresolved`). Do not fall back to
+  the confirmation or hold flag in the backup. Before first enabling destructive data
+  requests on an existing installation, the owner must reconcile and journal all active
+  legacy holds from authoritative records; legacy confirmations and releases never
+  authorize work under this contract. If the baseline cannot be established, destructive
+  data requests stay disabled; a later restore cannot rerun first enablement.
 - a local intent has no selector, a selector of the wrong kind for its store (8.6), or a
   `subject` selector for a store that needs a row selector (the member's deputy rows need
   `room_deputies`);
@@ -1014,9 +1057,8 @@ No setting, flag or mode skips this check. The owner fixes it by supplying a val
 copy (one that reaches the witness's sequence with the same digest), the key, or a newer
 backup. No command lowers the witness to match a shorter journal. Recovering when both
 journal copies have lost entries is an open decision for Ava (section 12); until then the
-bot stays stopped. Reconciliation in `off` and
-`shadow` is the one exception to "no writes" in those modes: it only re-applies deletions
-that already happened.
+bot stays stopped. Reconciliation in `off` and `shadow` is the one exception to "no writes"
+in those modes: it applies existing journal entries and does not authorise new work.
 
 ### 8.6 Where the journal lives, finding rows, and retention
 
@@ -1120,6 +1162,16 @@ that already happened.
   (8.3), and leaves an anchor entry (last pruned sequence and digest) so the chain still
   checks. The value must not be shorter than the longest backup retention in use. A later
   erasure request never deletes journal entries.
+  - Withdrawals follow the request's retention clock. Do not prune one until the
+    request is closed, its response outcome is final, and its entry is settled.
+  - A hold placement is retained while active, even if the related request closes.
+    After a lift, retain both entries for `DSR_DELETION_RECORD_RETENTION_DAYS` from the
+    lift. Prune them only in the same anchor advance, after both have been applied and
+    all database marks have passed them. No backup missing either application can start
+    after that advance (8.5). If the pair cannot be pruned together, keep both.
+  - Pruning removes a contiguous prefix. A protected entry can therefore delay pruning
+    later unrelated entries. Report that delay to the owner; never drop an active hold or
+    a withdrawal early to make room. For the GDPR reviewer: this retention trade-off.
   For the GDPR reviewer: the period, the selectors (post id, room channel id with owner
   tokens, the `room_scope`, `room_deputies` and `room_coverage` entries with any kept
   channel ids, queue row
@@ -1406,15 +1458,26 @@ transaction has ended, so no step holds D while it appends.
    the quarantine stays; the bot waits for that deputy intent's final outcome (it is rolled
    forward, 8.2, or written `abandoned` after `failed`) and then appends a coverage intent
    with the right reference. A refused entry is never retried blindly with the same values.
-3. **Authorisation and withdrawal in one section.** For an intent that is new processing,
-   the checks of 2.1 rule 5 (kind, scope, holds, identity, release) are made again inside J
-   just before its append, by reading the request-journal database and the index (a closing
-   request entry in the index counts even before its transaction is applied). Recording a
-   withdrawal, a refusal or a hold also takes J and commits its database write (taking that
-   database's D) before J is released. So a withdrawal is either recorded first, and the
-   intent is refused, or recorded after the intent is written, and that step is rolled
-   forward and the owner is told (8.2). This is the only case in which J is held while a D
-   is taken; if that D wait times out, rule 8 applies.
+3. **Authorisation and stops in one section.** Inside J, before opening `room_scope`,
+   writing `complete` coverage or appending any new destructive intent, check 2.1 rule 5
+   against both the request database and the journal index.
+   - `request_withdrawn` and `request_refused` block new destructive intents for their
+     request as soon as written. Check completion and withdrawal under the same J: a
+     withdrawal applies only to a still-open request, and an earlier withdrawal blocks
+     completion. Reconciliation and non-destructive `stopped` coverage remain allowed.
+   - A `hold_placed` entry blocks deletion for its key as soon as written. A lift must
+     reference the current, applied placement; while the lift is unapplied, the key stays
+     blocked. Once the lift is applied, only a fresh release for that store, issued after
+     application, can pass. Issue releases under J as well, using the same stop and hold
+     checks. A duplicate placement cannot replace an active hold; a stale lift does nothing.
+   - Append these entries under J and publish them to the index before releasing J. Apply
+     their database transactions in sequence order, with each application's result published
+     under J before any writer can rely on it; when that takes D, take it after J. A timeout
+     or crash cannot remove a durable stop (rule 8). The database cannot override the index;
+     if the required state cannot be proved, refuse new processing until reconciled.
+   - An intent that won J before the stop was written keeps its own sequence and scope
+     (8.2). An intent that loses the race is refused without an append. No retry of a
+     known-rolled-back local intent bypasses these checks.
 4. **Opening a scope.** The `room_scope` intent is appended with S held exclusive for its
    home server: take S exclusive, take J, run rule 3 and append the intent, release J, add
    the subject to the open scopes, release S. Only then does the checkpoint's own step
@@ -1442,13 +1505,12 @@ transaction has ended, so no step holds D while it appends.
    checks. An uncommitted writer transaction rolls back. At
    start the index and the open scopes are rebuilt from the verified journal, after replay
    and before any handler, job or command runs (8.5), so no writer is in flight while they
-   are built. Replay checks the journal preconditions of rule 1 in sequence order (the
-   checks of rule 3 read the database and are not made again; the intent is their proof,
-   8.2); a history
-   that breaks them (for example a `room_deputies` intent after a coverage intent of its
-   checkpoint that is not `abandoned`, or a `deputies_kept` coverage after a deputy intent
-   that could have deleted a row) can come only from a change outside these rules and
-   stops the bot (`dsr_room_deputy_unresolved`).
+   are built. Replay checks journal preconditions in sequence order: in addition to rule 1,
+   it rejects a new destructive intent after withdrawal or refusal, a deletion intent
+   between placement and lift of its hold, or a lift without the matching active placement
+   (`dsr_stop_state_unresolved`). It does not recheck old confirmations or releases for
+   already authorised intents (8.2). Histories that break the deputy rules also stop the
+   bot (`dsr_room_deputy_unresolved`).
 8. **Timeouts and write failures, by phase.** A lock wait gives up after
    `DSR_LOCK_WAIT_SECONDS` (5). A lock timeout and a failed write are different: a timeout
    means a lock was not obtained, and the action behind it did not start; a failed write
@@ -1465,7 +1527,7 @@ transaction has ended, so no step holds D while it appends.
    | d. In the step transaction | commit | N, maybe the change | `uncertain` or `failed` (8.1) |
    | e. After the commit | J wait, outcome | N and its step entry | outcome retried; no rerun |
    | f. After coverage commits | S wait, close | coverage step entry | open; close retried |
-   | g. Rule 3 record | D wait under J | refusal entry, if any | see below |
+   | g. Apply stop or lift | D wait under J | withdrawal, refusal, hold event | keep blocked |
 
    - **a.** Nothing for this step is in the journal or any database: it has no sequence, it
      releases what it holds and is tried again later, with the checks of rule 1 and rule 3
@@ -1500,13 +1562,13 @@ transaction has ended, so no step holds D while it appends.
      writers and commands stay refused, which only delays them, and the close is retried.
      It does not depend on the coverage outcome having been appended. A restart rebuilds the
      open scopes from the journal and the databases (8.5) and does not reopen this scope.
-   - **g.** A withdrawal or a hold is a database record only: if its D wait times out it is
-     not recorded, J is released, the member is not told it was recorded, and it is
-     retried; an intent appended before the retry succeeds is rolled forward and the owner
-     is told (rule 3, 8.2). A refusal's `request_refused` entry is appended first: if the D
-     wait for its transaction then times out, the entry stays, counts in the index, so rule 3
-     refuses every new intent of that request, and its transaction is retried as any
-     request entry (8.2).
+   - **g.** Once a withdrawal, refusal, placement or lift is written, the index keeps the
+     affected request or store blocked despite a D timeout or unknown commit result. Retry
+     application by the same sequence, not by appending a second entry. No success reply
+     is sent before application. After a crash, even with a backup containing an older
+     confirmation, replay applies the entries before any handler or new intent runs (8.5).
+     If the append itself did not finish, use phase b; do not acknowledge a stop that
+     cannot be recovered. A fully applied lift removes the hold, not the release checks.
 
 For the GDPR reviewer: a withdrawal takes effect at one point in the journal's order (rule
 3), so a step is either authorised before it or never runs. Phase b may stop the bot when a
@@ -1593,6 +1655,7 @@ Appended to every notice:
 | Voice-room quarantine of an open scope: no use, cleanup or transfer of those rows (8.4) | F |
 | Deputy step `room_deputies`, deputy-grant fence, deputy check in coverage (8.4) | F |
 | Conditional journal appends and the lock order S, J, D (8.10) | C |
+| Durable withdrawal and hold placement/lift; release invalidation (7, 8.2, 8.10) | C, F |
 | Timeouts and partial journal writes by phase (8.10 rule 8) | C |
 | Scope gate held by voice-room writers and controls (8.10 rules 4 to 6) | F |
 | Request entries in the journal and the sealed route record (8.2, 8.8) | C |
@@ -1759,6 +1822,12 @@ range. The list below names each of them and every other judgement in this contr
     appended again; a scope stays open until its close succeeds; a journal write that
     fails part-way is retried with the same entry up to `DSR_JOURNAL_APPEND_RETRIES` (3),
     else the bot stops; lock waits use `DSR_LOCK_WAIT_SECONDS` (5).
+56. Durable stops (7, 8.1–8.3, 8.5, 8.6, 8.10): verified withdrawal and owner hold
+    placement/lift are content-free, independently retained and replayed before new work.
+    Review the fields, closure and response for withdrawal, which holds carry across
+    requests, no automatic expiry, release invalidation and the fresh-release rule after
+    a lift, legacy hold reconciliation, and retention (active placements, paired pruning
+    after lift, and delayed pruning of unrelated entries).
 
 ## 12. Open decisions for Ava
 
@@ -1827,6 +1896,8 @@ range. The list below names each of them and every other judgement in this contr
   `DSR_LOCK_WAIT_SECONDS` and `DSR_JOURNAL_APPEND_RETRIES`, and that a journal write that
   still fails after its retries stops the bot rather than letting it run without a
   complete journal.
+- Confirm the durable withdrawal and hold rules (GDPR review item 56), including the
+  legacy hold baseline and that active or not-yet-prunable stops can delay journal pruning.
 
 ## 13. Out of scope
 

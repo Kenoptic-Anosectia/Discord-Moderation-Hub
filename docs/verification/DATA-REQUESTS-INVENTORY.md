@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 21 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 22 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -277,9 +277,17 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   start, before any handler runs or the bot connects, it replays every entry above the
   mark and applies again every local deletion the database has not seen. A journaled
   deletion whose outcome is missing or uncertain is rolled forward without asking for the
-  confirmation again, because it may already have committed; only steps with no journal
-  intent need a fresh confirmation after a restore (policy 8.2, 8.5). Each replayed step
-  acts only on the rows its intent's selector names (3.4): a closed voice room by channel id
+  confirmation again, because it may already have committed. A step without an intent, or
+  with a known rollback, must pass the current authorization checks (policy 8.2, 8.5).
+  Withdrawal blocks new destructive intents for that request; a legal hold blocks deletion
+  for its server, member and holdable store. The verified withdrawal and owner hold/lift
+  entries are written outside database backups before application. Their order against new
+  intents is decided under the journal lock; a pending application cannot unblock work.
+  Replay cannot revive consent on a withdrawn request or an old release on a lifted hold.
+  A lift must name the active hold, and a fresh owner release is required after application.
+  Active holds are retained; a placement and its lift are retained and pruned together
+  under policy 8.6. No hold can apply to profile data. For the GDPR reviewer: policy item 56.
+  Each replayed step acts only on the rows its selector names (3.4): a closed room by channel id
   (a handed-over room is never deleted by replay; an older backup that still shows the
   member as a room owner, from before voice-room coverage ended, stops the bot through
   the `room_scope` and `room_coverage` entries; while that erasure is still open, its rows
