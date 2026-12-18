@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 10 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 11 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -65,7 +65,10 @@ There are two ways to give those confirmations. Both keep the original receipt t
 
 **A. Self route (identity routes 1 and 2).** The member opens the request and confirms the
 scope in a private interaction from the confirmed Discord account. The bot stores this as a
-self-confirmation, separately; it is never turned into an owner event.
+self-confirmation, separately; it is never turned into an owner event. For a request that
+came by email, the account first authenticates for the request in a private interaction and
+is verified as the response contact (8.8, basis `discord_identity`) as its own act; only
+then is the scope shown to it and confirmed. Verifying the account confirms no scope.
 
 **B. Manual route (identity route 3, or a representative).** For a person who cannot use
 Discord or a reference code, and for every request made on someone else's behalf. No Discord
@@ -73,19 +76,25 @@ access is needed.
 
 1. The owner checks identity by hand (section 3, route 3). For a representative, the owner
    also checks the authority to act. If either check fails, nothing is copied or deleted.
-2. The owner records the contact used for the identity check as the verified response
-   contact (8.8), then sends the requester, through that contact, a short scope summary:
-   request kind, store categories affected, and what will be kept and why. It contains no
-   data content and no case details.
-3. The requester confirms that summary in writing. The owner does not act on their own
+2. The owner records a **contact verification** in the restricted operator surface (8.8,
+   basis `owner_identity_check`): the contact used for the identity check becomes the
+   verified response contact, with the identity-check date and outcome, the evidence
+   category (never copies of evidence) and, for a representative, the authority-check
+   outcome. This act needs no scope confirmation and gives none: it says only where
+   responses may go and authorises no copy or change. It is journaled and applied (8.8)
+   before anything about the request is sent to that contact.
+3. The owner then sends the requester, through that verified contact, a short scope
+   summary: request kind, store categories affected, and what will be kept and why. It
+   contains no data content and no case details.
+4. The requester confirms that summary in writing. The owner does not act on their own
    reading of an earlier message.
-4. The owner records a manual attestation in the restricted operator surface: route 3, the
-   identity-check date and outcome, the evidence category (never copies of evidence), the
-   authority-check outcome for a representative, the scope summary version and the date of
-   the written confirmation. It is stored as its own confirmation kind
-   (`manual_attestation`), separate from self-confirmations and from the later owner release.
-   Only the owner can record it; staff never can.
-5. From here the manual attestation stands in for the private-interaction confirmation of
+5. The owner records a **manual attestation** in the restricted operator surface: route 3,
+   the record version of the verified contact the summary went to, the scope summary
+   version and the date of the written confirmation. It is stored as its own confirmation
+   kind (`manual_attestation`), separate from the contact verification, from
+   self-confirmations and from the later owner release. Only the owner can record either
+   act; staff never can.
+6. From here the manual attestation stands in for the private-interaction confirmation of
    route A. Every later check is the same. For the GDPR reviewer: the scope summary and
    written confirmation step, and copy delivery to a representative.
 
@@ -183,11 +192,12 @@ Rules for every route:
   all get the same generic reply. Never reveal another member's data or anyone's ban status.
 - Anything about a request (its id, dates, status, scope summary, progress, extension,
   refusal, final response or copy) goes only to the request's verified response contact
-  (8.8): the Discord account that Discord authenticated or that confirmed under 2.1 A, or a
-  contact the owner verified under route 3. Never to an unverified intake contact. An
-  unverified email address may get at most one fixed generic text, the same for every email
-  whatever it contains: how to use routes 1 to 3, with no request id, date, status or result,
-  and nothing that shows whether the code was valid or records exist (for the GDPR reviewer).
+  (8.8): the Discord account that Discord authenticated at intake or for the request
+  (2.1 A), or a contact the owner verified under route 3. Never to an unverified intake
+  contact. An unverified email address may get at most one fixed generic text, the same for
+  every email whatever it contains: how to use routes 1 to 3, with no request id, date,
+  status or result, and nothing that shows whether the code was valid or records exist (for
+  the GDPR reviewer).
 - A copy goes only to the confirmed Discord account in a private interaction, or by private
   delivery the owner arranges after route 3. Never to a public channel or a staff channel.
 
@@ -427,7 +437,10 @@ reviewer). Entry kinds:
   account) or `unverified` for email and manual intake (8.8).
 - `response_contact_verified`: written when a response contact is verified after intake
   (8.8). It holds the request id, the route record version and a basis code
-  (`discord_confirmation`, `manual_attestation` or `discord_recontact`); never the contact.
+  (`discord_identity`, `owner_identity_check` or `discord_recontact`); for
+  `owner_identity_check` also the identity-check date, an outcome code, an evidence category
+  code and, for a representative, the authority-check outcome code. Never the contact, the
+  kind, a scope or a confirmation: scope confirmations are not journaled (8.8).
 - `request_completed` (the request record): written when an erasure, opt-out or post-removal
   request becomes Completed. It holds the received and completed times (UTC) and the names
   of the stores handled with one final outcome each (deleted, kept with reason code).
@@ -485,7 +498,7 @@ change the mark. Then the mark is raised if it can move (8.3).
 | Entry | Written | Applied to the request journal as |
 | --- | --- | --- |
 | `request_received` | at receipt, before any reply (8.8) | open request: kind, route kind, time |
-| `response_contact_verified` | a contact is verified (8.8) | contact verified, record version |
+| `response_contact_verified` | a contact is verified (8.8) | verified: basis, version, codes |
 | `request_completed` | every in-scope item is final (6.1) | Completed, times, per-store outcomes |
 | `request_refused` | the request is refused | Refused, times, reason code |
 | `response_intent` | just before the final response is sent | delivery pending |
@@ -730,34 +743,59 @@ else: no message text, no scope, no reason, no reference code.
   with its basis. For the bot routes it is set at intake to the same Discord user id (basis
   `discord`: Discord authenticated the account). For email and manual intake it is empty
   until verified by one of:
-  - `discord_confirmation`: the code's Discord account (or the account bound to the request)
-    confirms under 2.1 A; the contact is that user id, never the email address;
-  - `manual_attestation`: the owner verifies a contact under route 3 and 2.1 B, for example
-    the sender's address after a manual identity check;
+  - `discord_identity`: the code's Discord account (or the account bound to the request)
+    authenticates for the request in a private interaction with the bot (route 1 or 2);
+    the contact is that user id, never the email address;
+  - `owner_identity_check`: the owner checks identity by hand under route 3 (2.1 B step 2)
+    and verifies a contact, for example the sender's address;
   - `discord_recontact`: the member contacts the bot again by route 1 or 2 and the keyed token
     of their user id matches the request's subject token (below).
   Once a Discord response contact is set, an email intake address is removed from the record.
 
-**Verifying a response contact durably.** In this order: (1) rewrite the record on both
-copies with the new contact, its basis and the next record version (temporary file, flush,
-rename, flush the directory); (2) write `response_contact_verified` with that version to the
-journal (8.1, 8.6); (3) one transaction on the request-journal database stores the verified
-state and version with the confirmation itself (2.1 A self-confirmation or B attestation),
-so the confirmation counts only once the journal entry exists. A contact is usable only when
-the record's version equals the version in the latest `response_contact_verified` entry for
-that request (or, for the bot routes, the record's first version with `request_received`
-state `discord`). Crash points:
+Verifying a contact establishes only where responses may go. It never confirms a kind or a
+scope and never authorises a copy or a change. Those need the separate scope confirmation of
+2.1 (a self-confirmation under A or a manual attestation under B), which comes after the
+contact is usable, because the scope summary may only be sent to a usable contact.
+
+**Verifying a response contact durably.** This is its own act and needs no scope
+confirmation. In this order: (1) rewrite the record on both copies with the new contact, its
+basis and the next record version (temporary file, flush, rename, flush the directory);
+(2) write `response_contact_verified` with that version, the basis and any check codes to
+the journal (8.1, 8.6); (3) one transaction on the request-journal database applies that
+entry: verified state, basis, version, check codes and its sequence N. Everything step 3
+stores is in the entry, so replay can restore all of it. A contact is **usable** only when
+both hold: the request-journal database holds the verified state with the sequence of the
+latest `response_contact_verified` entry for that request (step 3 done, at run time or by
+replay, 8.5), and the record's version equals that entry's version. For the bot routes the
+intake contact is usable once `request_received` with state `discord` is settled (8.3).
+
+**Scope confirmation, after that.** Only a usable contact receives the scope summary (2.1 B
+step 3) or the private interaction showing the scope (2.1 A). The confirmation is then
+stored in the request-journal database: a self-confirmation, or a manual attestation naming
+the record version the summary went to. Scope confirmations, plans and releases are not
+journaled (the journal holds no scope), so replay never restores them. A request whose
+confirmation is lost (a crash before it is stored, or a restored backup from before it) is
+held as `intake_incomplete` (8.9 rule 7): nothing is copied or changed, and the confirmation
+is asked for again under the same receipt time. For route B the owner may record the
+attestation again from the requester's written reply if it confirms the same summary
+version; for route A the member confirms again. Steps the journal shows as done are not run
+again; an intent with no outcome that fails the re-check (8.2) is written `abandoned` and
+raised to the owner. Crash points:
 
 | Crash or restore point | What exists | Result |
 | --- | --- | --- |
-| Record rewritten, entry not written | record ahead of the journal | contact not usable; held |
-| Entry written, transaction not | entry and record | replay applies the entry (8.2) |
-| Backup from before the verification | entry and record | replay sets the state |
+| Record rewritten, entry not written | record ahead of the journal | not usable; verify again |
+| Entry written, transaction not | entry and record | replay applies it; then usable |
+| Verified, scope summary not sent | verified state | usable; send the summary |
+| Summary sent, confirmation not stored | verified state | record from reply (B) or ask again |
+| Backup from before the verification | entry and record | replay sets the state; usable |
+| Backup from before the confirmation | entry and record | usable; confirmation asked again |
 | Record older than the latest entry | a fault | missing record (below) |
 
-A record ahead of the journal is never trusted: the confirmation it came from did not count,
+A record ahead of the journal is never trusted: the verification it came from did not count,
 and the contact is verified again (the member's next route 1 or 2 contact, or route 3). It is
-never promoted to verified on start-up.
+never promoted to verified on start-up. No crash point lets a contact verification stand in
+for a scope confirmation, or a scope confirmation exist without a usable contact.
 
 - **Sealed.** Authenticated encryption under `DSR_ROUTE_KEY_FILE` [OWNER TO SUPPLY], a key
   apart from the token key and the reference-code key, outside the database directory and
@@ -807,8 +845,8 @@ never promoted to verified on start-up.
   never sent to a guessed, remembered or reconstructed contact, and the bot does not reach
   out to anyone to find the member. It is released only when a new record (with the next
   record version) is written and verified as above: (1) the owner verifies a contact
-  through the route 3 checks (section 3) and records a manual attestation (an address taken
-  from the original email is not verified by being there; the route 3 check is what
+  through the route 3 checks (section 3) and records a contact verification (an address
+  taken from the original email is not verified by being there; the route 3 check is what
   verifies it); or (2) the member
   contacts the bot again, passes route 1 or 2, and the keyed token of their user id matches
   the request's subject token. With subject token `unknown`, only (1) applies.
@@ -869,7 +907,8 @@ recorded by the owner from the original message, which keeps their evidence (rul
    response contact stays unverified until 8.8 verifies one; the address in the mailbox is
    an intake contact only.
 7. **Kind and scope after recovery.** A request rebuilt from a route record (8.8), a fault
-   row (rule 2) or a lost intake (rule 4) carries at most its stated kind, never a scope,
+   row (rule 2) or a lost intake (rule 4), or whose scope confirmation was lost (8.8),
+   carries at most its stated kind, never a scope,
    and the stated kind authorises nothing. It is held as `intake_incomplete`: nothing is
    copied or changed and it is raised to the owner. It goes on only after a fresh
    confirmation under 2.1 (A, private interaction; or B, owner attestation) that shows the
@@ -1075,9 +1114,11 @@ range. The list below names each of them and every other judgement in this contr
     with no evidence cannot be found.
 45. Separate intake and verified response contacts (section 3, 8.8): nothing about a request
     goes to an unverified email address; the fixed generic text it may get; the durable
-    verification order (record, `response_contact_verified`, confirmation); removal of the
-    email intake address once a Discord contact is verified; and the `contact_unverified`
-    hold, which leaves an email request never confirmed or checked unanswered by email.
+    verification order (record, `response_contact_verified`, its transaction), kept apart
+    from and before the scope confirmation, which is not journaled and is asked for again
+    if a restore loses it; removal of the email intake address once a Discord contact is
+    verified; and the `contact_unverified` hold, which leaves an email request never
+    confirmed or checked unanswered by email.
 
 ## 12. Open decisions for Ava
 
@@ -1113,8 +1154,10 @@ range. The list below names each of them and every other judgement in this contr
 - Confirm that a response still undelivered at the route-record limit is closed as
   `not_deliverable` (`route_expired`) and its contact deleted (8.8).
 - Confirm that an email sender's address is an intake contact only, that responses go to the
-  Discord account that confirms or to a contact verified under route 3, and approve the
-  fixed generic text for unverified emails (section 3, 8.8).
+  Discord account that authenticates for the request or to a contact verified under
+  route 3, and approve the fixed generic text for unverified emails (section 3, 8.8).
+- Confirm that the manual route records the contact verification (identity check) and the
+  later scope attestation as two separate owner acts (2.1 B, 8.8).
 
 ## 13. Out of scope
 

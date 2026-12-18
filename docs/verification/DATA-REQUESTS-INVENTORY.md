@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 10 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 11 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -194,9 +194,11 @@ refused, not copied.
   sending the response twice (policy 8.2). The journal holds no contact; the contact needed
   to answer is kept, encrypted, in a sealed route record beside the journal copies until the
   response is final. That record keeps the intake contact (for example an email sender)
-  apart from the verified response contact: a Discord account that confirms, or a contact
-  the owner verifies under route 3; responses go only to the verified one, recorded in the
-  journal before use, and an unverified email address is never answered with request
+  apart from the verified response contact: a Discord account that authenticates for the
+  request, or a contact the owner verifies under route 3; responses go only to the verified
+  one, recorded in the journal and applied before use. Verifying a contact is a separate act
+  before the scope confirmation and never stands in for it; a scope confirmation lost in a
+  restore is asked for again. An unverified email address is never answered with request
   details (policy section 3, 8.8). The record is kept at most `DSR_ROUTE_RECORD_MAX_DAYS`
   after the request closes; a response still undelivered then is closed as
   `not_deliverable` and the owner is told. If
