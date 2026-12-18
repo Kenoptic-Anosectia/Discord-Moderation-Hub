@@ -10,10 +10,10 @@ const DESTRUCTIVE_MARKER: &str = "destructive";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Approval<'a> {
-    pub(crate) feature: &'a str,
-    pub(crate) from: u32,
-    pub(crate) to: u32,
-    pub(crate) destructive: bool,
+    feature: &'a str,
+    from: u32,
+    to: u32,
+    destructive: bool,
 }
 
 /// Fieldless so neither `Display` nor `Debug` can carry the input.

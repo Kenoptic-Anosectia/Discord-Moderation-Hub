@@ -244,29 +244,18 @@ impl ReportCounts {
 // Migration settings carry (W8-MIG-C). Inert until a later gate slice.
 // ---------------------------------------------------------------------------
 
-/// One parsed approval token. The raw setting text is not retained.
-#[derive(Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))] // the gate slice reads the tokens; this slice only carries them
-struct OwnedApproval {
-    feature: String,
-    from: u32,
-    to: u32,
-    destructive: bool,
-}
-
-/// Parsed approvals, or the single fixed parse-error code. Never a partial list.
-#[derive(Clone, PartialEq, Eq)]
-enum MigrationApprovals {
-    List(Vec<OwnedApproval>),
-    Invalid(&'static str),
-}
-
 /// Private carry of the registered migration settings.
 ///
-/// `Debug` and `Display` never include the raw approval text.
-#[derive(Clone, PartialEq, Eq)]
+/// A valid list keeps its source only so the real parser can rebuild the
+/// borrowed tokens. `Approval` fields stay private to `storage::approvals`.
+/// A bad token drops that source and keeps `migration_approvals_invalid`.
+/// `Debug` and `Display` never format the source text.
+#[derive(Clone)]
 pub(crate) struct MigrationSnapshot {
-    approvals: MigrationApprovals,
+    invalid: Option<&'static str>,
+    /// Valid source only. Malformed input is not stored.
+    #[cfg_attr(not(test), allow(dead_code))]
+    parsed_raw: Option<String>,
     backup_verified: bool,
 }
 
@@ -278,36 +267,38 @@ impl MigrationSnapshot {
 
     /// Parse with the real approval parser. A bad token drops the whole list.
     pub(crate) fn from_raw(approvals_raw: Option<&str>, backup_raw: Option<&str>) -> Self {
-        let approvals = match approvals_raw {
-            None => MigrationApprovals::List(Vec::new()),
+        let (invalid, parsed_raw) = match approvals_raw {
+            None => (None, None),
             Some(raw) => match crate::storage::approvals::parse_approvals(raw) {
-                Ok(parsed) => MigrationApprovals::List(
-                    parsed
-                        .into_iter()
-                        .map(|approval| OwnedApproval {
-                            feature: approval.feature.to_string(),
-                            from: approval.from,
-                            to: approval.to,
-                            destructive: approval.destructive,
-                        })
-                        .collect(),
-                ),
-                Err(error) => MigrationApprovals::Invalid(error.operator_code()),
+                Ok(_) => (None, Some(raw.to_string())),
+                Err(error) => (Some(error.operator_code()), None),
             },
         };
         Self {
-            approvals,
+            invalid,
+            parsed_raw,
             backup_verified: crate::storage::approvals::backup_verified(backup_raw),
         }
+    }
+
+    /// Parsed tokens, or the single fixed parse-error code. Never a partial list.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn parsed_approvals(
+        &self,
+    ) -> Result<Vec<crate::storage::approvals::Approval<'_>>, &'static str> {
+        if let Some(code) = self.invalid {
+            return Err(code);
+        }
+        let Some(raw) = &self.parsed_raw else {
+            return Ok(Vec::new());
+        };
+        crate::storage::approvals::parse_approvals(raw).map_err(|error| error.operator_code())
     }
 }
 
 impl std::fmt::Display for MigrationSnapshot {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let approvals = match &self.approvals {
-            MigrationApprovals::List(_) => "redacted",
-            MigrationApprovals::Invalid(code) => code,
-        };
+        let approvals = self.invalid.unwrap_or("redacted");
         let backup_verified = self.backup_verified;
         write!(
             formatter,
