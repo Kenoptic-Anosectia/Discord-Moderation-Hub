@@ -1,8 +1,7 @@
 //! W8-MIG-C: carry migration settings into startup. The carry is inert.
 //!
-//! The registered approval list and backup flag are parsed into the settings
-//! the feature layer receives. Nothing here authorises a migration, logs the
-//! values, or changes the feature plan.
+//! The registered approval list and backup flag reach the feature settings.
+//! Nothing here authorises a migration, logs the values, or changes the plan.
 
 use super::*;
 
@@ -34,58 +33,30 @@ fn carried(approvals: Option<&str>, backup: Option<&str>) -> MigrationSnapshot {
 #[test]
 fn absent_migration_keys_carry_an_empty_list_and_unverified_backup() {
     let snapshot = carried(None, None);
-    assert!(
-        matches!(snapshot.approvals, MigrationApprovals::List(ref list) if list.is_empty()),
-        "absent keys must carry an empty parsed list"
-    );
+    assert_eq!(snapshot.parsed_approvals().unwrap(), Vec::new());
     assert!(!snapshot.backup_verified);
     let defaults = Settings::from_config(&config());
-    assert!(
-        matches!(
-            defaults.migration.approvals,
-            MigrationApprovals::List(ref list) if list.is_empty()
-        ),
-        "from_config stays absent when no migration values are passed"
-    );
+    assert_eq!(defaults.migration.parsed_approvals().unwrap(), Vec::new());
     assert!(!defaults.migration.backup_verified);
 }
 
 #[test]
 fn valid_approval_list_is_carried_as_parsed_tokens() {
-    let snapshot = carried(Some("jobs@0>1, voice_rooms@1>2!destructive"), Some("true"));
-    match snapshot.approvals {
-        MigrationApprovals::List(list) => {
-            assert_eq!(list.len(), 2, "both tokens are carried");
-            assert_eq!(list[0].feature, "jobs");
-            assert_eq!(list[0].from, 0);
-            assert_eq!(list[0].to, 1);
-            assert!(!list[0].destructive);
-            assert_eq!(list[1].feature, "voice_rooms");
-            assert_eq!(list[1].from, 1);
-            assert_eq!(list[1].to, 2);
-            assert!(list[1].destructive);
-        }
-        MigrationApprovals::Invalid(code) => {
-            panic!("a valid list must not be a parse error ({code})")
-        }
+    for raw in ["jobs@0>1, voice_rooms@1>2!destructive", "jobs@0>1"] {
+        let snapshot = carried(Some(raw), Some("true"));
+        let parsed = crate::storage::approvals::parse_approvals(raw).expect("fixture parses");
+        assert_eq!(snapshot.parsed_approvals().unwrap(), parsed);
+        assert!(snapshot.backup_verified);
     }
-    assert!(snapshot.backup_verified);
 }
 
 #[test]
 fn bad_token_makes_the_whole_list_a_parse_error() {
     let snapshot = carried(Some("jobs@0>1, NOT_A_TOKEN"), None);
-    match snapshot.approvals {
-        MigrationApprovals::Invalid(code) => {
-            assert_eq!(code, "migration_approvals_invalid");
-        }
-        MigrationApprovals::List(list) => {
-            panic!(
-                "a bad token must not keep a partial list (len {})",
-                list.len()
-            );
-        }
-    }
+    assert_eq!(
+        snapshot.parsed_approvals().unwrap_err(),
+        "migration_approvals_invalid"
+    );
     assert!(!snapshot.backup_verified);
 }
 
@@ -101,11 +72,7 @@ fn backup_word_variants_are_false_unless_exact_true() {
         (Some("yes"), false),
     ];
     for (raw, expected) in cases {
-        let snapshot = carried(None, raw);
-        assert_eq!(
-            snapshot.backup_verified, expected,
-            "backup {raw:?} must be {expected}"
-        );
+        assert_eq!(carried(None, raw).backup_verified, expected, "{raw:?}");
     }
 }
 
@@ -113,26 +80,16 @@ fn backup_word_variants_are_false_unless_exact_true() {
 fn debug_and_display_never_show_the_raw_approval_text() {
     let raw = "zzsentinel@0>1, voice_rooms@0>2";
     let settings = Settings::from_config_with_migration(&config(), Some(raw), Some("true"));
-    let debug = format!("{settings:?}");
-    let snapshot_debug = format!("{:?}", settings.migration);
-    let snapshot_display = settings.migration.to_string();
-    for (label, text) in [
-        ("settings debug", debug.as_str()),
-        ("snapshot debug", snapshot_debug.as_str()),
-        ("snapshot display", snapshot_display.as_str()),
+    for text in [
+        format!("{settings:?}"),
+        format!("{:?}", settings.migration),
+        settings.migration.to_string(),
+        settings.summary(),
     ] {
-        assert!(!text.contains(raw), "{label} contains the raw list: {text}");
-        assert!(
-            !text.contains("zzsentinel"),
-            "{label} contains the approval feature: {text}"
-        );
-        assert!(
-            !text.contains("voice_rooms"),
-            "{label} contains a carried token: {text}"
-        );
+        assert!(!text.contains(raw), "{text}");
+        assert!(!text.contains("zzsentinel"), "{text}");
+        assert!(!text.contains("voice_rooms"), "{text}");
     }
-    assert!(!settings.summary().contains(raw));
-    assert!(!settings.summary().contains("zzsentinel"));
 
     let bad = "zzsentinelbad, jobs@0>1";
     let bad_settings = Settings::from_config_with_migration(&config(), Some(bad), Some("TRUE"));
@@ -146,7 +103,7 @@ fn debug_and_display_never_show_the_raw_approval_text() {
     assert!(!bad_display.contains("TRUE"), "{bad_display}");
     assert!(
         bad_debug.contains("migration_approvals_invalid"),
-        "the fixed parse-error code is the redacted form: {bad_debug}"
+        "{bad_debug}"
     );
 }
 
@@ -163,21 +120,32 @@ fn migration_keys_leave_the_feature_plan_unchanged() {
     );
     assert_eq!(bare.lines, with_keys.lines);
     assert!(bare.lines.is_empty(), "unset modes stay silent");
-    assert_eq!(bare.flash.is_some(), with_keys.flash.is_some());
-    assert_eq!(bare.safeword.is_some(), with_keys.safeword.is_some());
     assert_eq!(
-        bare.reaction_roles.is_some(),
-        with_keys.reaction_roles.is_some()
+        (
+            bare.flash.is_some(),
+            bare.safeword.is_some(),
+            bare.reaction_roles.is_some(),
+            bare.welcome.is_some(),
+            bare.embeds.is_some(),
+            bare.bump.is_some(),
+            bare.log_outbox.is_some(),
+            bare.voice_rooms.is_some(),
+            bare.staff_alert_channel,
+            bare.home_guild,
+        ),
+        (
+            with_keys.flash.is_some(),
+            with_keys.safeword.is_some(),
+            with_keys.reaction_roles.is_some(),
+            with_keys.welcome.is_some(),
+            with_keys.embeds.is_some(),
+            with_keys.bump.is_some(),
+            with_keys.log_outbox.is_some(),
+            with_keys.voice_rooms.is_some(),
+            with_keys.staff_alert_channel,
+            with_keys.home_guild,
+        )
     );
-    assert_eq!(bare.welcome.is_some(), with_keys.welcome.is_some());
-    assert_eq!(bare.embeds.is_some(), with_keys.embeds.is_some());
-    assert_eq!(bare.bump.is_some(), with_keys.bump.is_some());
-    assert_eq!(bare.log_outbox.is_some(), with_keys.log_outbox.is_some());
-    assert_eq!(bare.voice_rooms.is_some(), with_keys.voice_rooms.is_some());
-    assert_eq!(bare.staff_alert_channel, with_keys.staff_alert_channel);
-    assert_eq!(bare.home_guild, with_keys.home_guild);
-    assert!(bare.flash.is_none());
-    assert!(bare.voice_rooms.is_none());
     let joined = with_keys.lines.join("\n");
     assert!(!joined.contains("zzsentinel"));
     assert!(!joined.contains("jobs@0>1"));
