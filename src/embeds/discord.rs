@@ -1620,6 +1620,7 @@ mod tests {
             embeds: Some(embeds),
             bump: None,
             log_outbox: None,
+            voice_rooms: None,
             staff_alert_channel: alert,
             home_guild: Some(HOME),
             lines: Vec::new(),
