@@ -546,9 +546,7 @@ mod tests {
     #[test]
     fn intervening_malformed_row_insertion_returns_stale_without_writes() {
         let mut conn = Connection::open_in_memory().unwrap();
-        let mut repo = Repository::new(&mut conn);
-        repo.migrate().unwrap();
-        drop(repo);
+        Repository::new(&mut conn).migrate().unwrap();
         conn.execute(
             "INSERT INTO voice_sessions VALUES ('42','1','9',0,100,'0:100:2')",
             [],
