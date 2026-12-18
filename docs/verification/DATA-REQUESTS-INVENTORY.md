@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 18 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 19 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -115,7 +115,11 @@ Notes:
   database write lock only when the deputy step's entry is in the database, no deputy row
   names the member (unless a withdrawal kept them) and no unsettled owner row names the
   member; a row that scan finds is raised to the owner, never closed automatically. Owner
-  coverage alone never ends the erasure. Every restored database
+  coverage alone never ends the erasure. A `stopped` coverage after a withdrawal before
+  any deputy intent uses `deputies_kept`: it skips both deputy checks (live and on replay)
+  once the journal shows no deputy intent for the checkpoint that could have deleted a
+  row. Coverage records checks, not a deletion, so its success outcome is always `done`.
+  Every restored database
   without its step entry is checked, including a backup taken after the checkpoint while
   a close was still racing the scan; only a database from after coverage is
   exempt. An erasure with voice rooms in scope is Completed only once coverage is done. The
@@ -221,7 +225,8 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   It is never used for the voice room owner, the member's deputy rows (`room_deputies`
   only, so coverage can reference it), the audit queue or starboard posts; an intent
   that does so stops the bot at start-up (policy 8.5).
-- A selector that matches nothing is `already_absent`. Replay never widens a selector.
+- A selector that matches nothing is `already_absent` (`room_coverage` excepted: `done`).
+  Replay never widens a selector.
 - One intent per audit-queue entry and per owned room, so an uncertain room or an entry the
   owner did not select is never covered by another step's intent.
 - The voice-room selectors hold keyed owner tokens, never a user id. On a database without
@@ -230,10 +235,10 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   `voice_rooms` row, never to delete by it, and stops the bot when a row naming the member
   is not settled by a later entry for its channel (policy 8.4, 8.6). Until that coverage
   step entry is in the database, rows naming the member are quarantined (3.1).
-- Every `subject` step, the `room_scope` checkpoint, the `room_deputies` step and the
-  `room_coverage` step are
-  journaled even when the live set
-  is empty (`already_absent`), so a backup from before the request is still covered.
+- Every `subject` step, the `room_scope` checkpoint and the `room_deputies` step are
+  journaled even when the live set is empty (`already_absent`), so a backup from before the
+  request is still covered. The `room_coverage` step is always journaled too, and its
+  success outcome is `done` even when no row ever named the member (policy 8.2).
 - For the GDPR reviewer: keeping these ids and the keyed digest for the deletion record
   retention.
 
