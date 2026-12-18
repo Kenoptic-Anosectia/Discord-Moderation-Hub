@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 3 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 4 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -116,9 +116,10 @@ An erasure row may also carry a confirmed list of named starboard posts (rule 2)
 3. **Profile step.** Runs only for a confirmed erasure whose confirmed scope includes the
    profile. It then runs as soon as identity and that scope are confirmed (route A or B),
    without owner release: no hold can apply to the profile store, and members can already
-   delete a profile with `/profile` without staff. In the same database transaction as the
-   delete, the bot writes a content-free step entry (section 8). If either write fails, both
-   roll back and the step is retried; the profile is never deleted without its entry.
+   delete a profile with `/profile` without staff. It is a local step (section 8.2): the
+   journal intent is flushed first, then the delete and its in-database step entry commit
+   in one transaction. If the intent cannot be written, nothing is deleted yet and the step
+   is retried; the profile is never deleted without its journal entry.
 4. **Every other destructive step** (any delete, removal or change in a store other than the
    profile) runs only for a confirmed erasure, opt-out or post removal (including a post list
    confirmed inside an erasure, rule 2) with that store in the confirmed scope, and only
@@ -129,9 +130,10 @@ An erasure row may also carry a confirmed list of named starboard posts (rule 2)
    opt-out behaviour; this contract does not change it.
 5. At execution the bot checks the request kind, holds and identity again, works store by
    store, records a checkpoint per store, stops on conflicting facts and resumes without
-   repeating finished steps. Every destructive step writes its step entry (section 8) in the
-   same transaction as the change, as the profile step does. A step whose kind or scope check
-   fails is skipped and recorded as `out_of_scope`; it never falls back to deleting.
+   repeating finished steps. Local steps follow section 8.2; Discord and manual steps follow
+   8.3, with a durable intent and reconciliation, never a cross-system transaction. A step
+   whose kind or scope check fails is skipped and recorded as `out_of_scope`; it never falls
+   back to deleting.
 6. Status and completion follow section 6.1: partial work is never marked Completed.
 
 Request states stay as today: Received, Verified, InProgress, Completed; any open state can
@@ -269,15 +271,22 @@ are inclusive. "Card" is the card that reads and registers the key.
 | `DSR_EXPORT_STAGING_HOURS` | 24 | 1 to 72 | new | E |
 | `DSR_DELETION_RECORD_RETENTION_DAYS` | 365 | 30 to 1,095 | new | C |
 | `DSR_JOURNAL_RETENTION_DAYS` | 365 | 30 to 1,095 | new | C |
+| `DSR_DELETION_JOURNAL_DIR` | unset | [OWNER TO SUPPLY] | new | C |
+| `DSR_DELETION_JOURNAL_MIRROR_DIR` | unset | [OWNER TO SUPPLY] | new | C |
+| `DSR_EXTERNAL_STEP_MAX_ATTEMPTS` | 3 | 1 to 10 | new | F |
 | `DSR_OWNER_MAILBOX` | unset | [OWNER TO SUPPLY] | new | H |
 | `DSR_APPEALS_INVITE` | unset | [OWNER TO SUPPLY] | new | G, H |
 | `DSR_APPEALS_GUILD_ID` | unset | [OWNER TO SUPPLY] | new | G |
 
 - Mode `off`: no reads, sends or writes. `shadow`: plans on synthetic or offline data only, no
-  sends and no changes. Only `live` acts. The owner mailbox works in every mode.
+  sends and no changes. Only `live` acts. The owner mailbox works in every mode. The one
+  exception is start-up reconciliation of the deletion journal (8.4), which runs in every
+  mode because it only re-applies deletions that already happened.
 - The reminder range ends at 27 so the reminder always starts after receipt, even in February.
 - `DSR_DELETION_RECORD_RETENTION_DAYS` must not be shorter than the longest backup retention
-  in use, so a restored backup can still have deletions applied again (inventory section 5).
+  in use, so a restored backup can still have deletions applied again (8.4, inventory 5).
+- The two journal directories must be on different storage, outside the database directory
+  and every database backup set (8.5). Never invent a path; they stay [OWNER TO SUPPLY].
 - Without `DSR_OWNER_MAILBOX`, `live` sends no notices. Without the appeals invite or server
   id, the appeals route is off and its sentence is left out; a placeholder is never shown.
 - Never invent an address, invite or server id. Profile retention after leaving (90 days) is
@@ -328,10 +337,12 @@ One rule for copy and erasure alike:
   per store whether data was deleted, kept (with the reason) or not found. "Your data was
   deleted" is used only when every in-scope store ended `deleted` or `none_found`; otherwise
   the response says exactly which stores were kept and why.
-- The request record (section 8) is written only at Completed and lists final outcomes only.
-  Step entries (section 8) are written earlier, at each destructive step, so a deletion done
-  while other items are still `unresolved` is durably recorded. They never mark the request
-  or any other item as done.
+- A Discord step with outcome `failed` or `uncertain`, or an intent without an outcome, is
+  not final either (section 8.3); it is reconciled or the owner records the final outcome.
+- The request record (section 8.1) is written only at Completed and lists final outcomes
+  only. Journal entries are written earlier, at each destructive step, so a deletion done
+  while other items are still `unresolved` is durably recorded outside the database. They
+  never mark the request or any other item as done.
 
 ## 7. Holds
 
@@ -345,36 +356,115 @@ A hold stops deletion of a store for one member until the owner lifts it.
 - The member is told which stores are held and the next review date, without case details.
 - For the GDPR reviewer: confirm the holdable list and the review interval.
 
-## 8. Deletion record and request journal
+## 8. Deletion journal, deletion record and request journal
 
-**Deletion record.** Two parts, both content-free.
+In plain words: every deletion is written down in two places, next to the change in the
+database and in a separate deletion journal kept outside the database. A restored database
+backup is cleaned again from that journal before it is used. If the journal cannot be
+trusted, the bot does not start; it never assumes that nothing needs replaying.
 
-*Step entries* are written at the time of each destructive step, in the same database
-transaction as the change (2.1 rules 3 and 5), so they exist even while the request is still
-open. A profile deletion through `/profile` writes one too. Fields:
+### 8.1 Journal entries (the deletion record)
 
-- a random entry id and the request id (none for `/profile`);
-- the subject as a keyed one-way token of the Discord user id (key stored apart);
-- the store name, the outcome code (deleted, removed) and the step time (UTC);
-- for a named starboard post only, the identifier of the removed post, so it can be removed
-  again after a restore (an id, not content; for the GDPR reviewer).
+All entries are content-free and append-only. Each entry has: a random entry id, a sequence
+number (one higher than the entry before), a digest of the previous entry, the entry kind,
+the request id (none for a `/profile` deletion), the subject as a keyed one-way token of the
+Discord user id (key stored apart), the store name, the step type (local, external or
+manual), an outcome code and the time (UTC). For a named starboard post only, it also holds
+the post identifier, so the post can be removed again after a restore (an id, not content;
+for the GDPR reviewer). Entry kinds:
 
-*The request record* is written when an erasure, opt-out or post-removal request becomes
-Completed. Fields:
+- `intent`: written and flushed before a destructive step starts.
+- `outcome`: the result of that step: `done`, `already_absent`, `failed`, `uncertain`, or
+  `abandoned` with a reason code (for example `legal_hold`, `out_of_scope`).
+- `request_completed` (the request record): written when an erasure, opt-out or post-removal
+  request becomes Completed. It holds the received and completed times (UTC) and the names
+  of the stores handled with one final outcome each (deleted, kept with reason code).
 
-- a random record id, the request id and the subject token;
-- request received time and completed time (UTC);
-- the names of the stores handled and one outcome code each (deleted, kept with reason code).
+No entry holds content: no profile text, no messages, no counts, no free text, no reference
+code. Entries stay valid if the request stays open or is later Refused: the deletion
+happened.
 
-The request record and its step entries share the request id. Step entries stay valid if the
-request stays open or is later Refused: the deletion happened. Before a restored backup is
-used, the bot applies every step entry and request record again (inventory section 5), so a
-backup taken before completion cannot bring a deleted profile back.
+### 8.2 Local steps (a store in a database the bot owns)
 
-Neither part holds content: no profile text, no messages, no counts, no free text, no
-reference code. Each is kept for `DSR_DELETION_RECORD_RETENTION_DAYS` (proposed 365), counted
-from the later of its write and the request closing, and then deleted. Neither is deleted by a
-later erasure request. For the GDPR reviewer: the period and whether a keyed token is enough.
+1. Write the `intent` entry to the journal and flush it (8.5). If that fails, the step does
+   not run and is retried later; nothing is deleted without its journal entry.
+2. In one transaction on the database that holds the store: make the change, write an
+   in-database step entry with the journal sequence number, and raise that database's
+   high-water mark (the highest journal sequence applied to it). All of it commits or none.
+3. Write the `done` outcome to the journal.
+
+The change is idempotent: rows that are already gone give `already_absent`, not an error. A
+crash after step 1 leaves an intent without an outcome; reconciliation (8.4) finishes it.
+This covers the profile step, the other local stores, and the local half of an external
+step (for example marking a starboard row removed). An owner's removal of audit-queue
+entries is made through the restricted operator surface and is a local step too.
+Same-transaction atomicity is claimed only for changes inside one local database, never for
+anything outside it.
+
+### 8.3 External and manual steps
+
+No transaction spans a database and Discord or a person, and this contract claims none.
+
+1. The local half runs first as a local step (8.2), so a removed starboard post is never
+   posted again even if the Discord call fails.
+2. Write the `intent` entry for the external call and flush it.
+3. Make the call (delete a board message, close or hand over a room channel).
+4. Record the result: `done` (confirmed), `already_absent` (Discord reports it gone),
+   `failed` (clearly refused, nothing changed) or `uncertain` (timeout, unknown reply, or a
+   crash before the result was written).
+5. Reconcile `failed`, `uncertain` and an intent without an outcome: look up the remote
+   state first, record `already_absent` if the object is gone, and repeat the call only if
+   it still exists. At most `DSR_EXTERNAL_STEP_MAX_ATTEMPTS` calls per step; then the step is
+   raised to the owner, who records the final outcome. Repeating a removal is safe because
+   removing an absent object gives `already_absent`.
+
+Manual steps (the owner acting by hand in Discord or outside the bot) have no bot intent.
+The owner records the outcome as an attestation in the operator surface; it is never
+inferred. `failed`, `uncertain` and an intent without an outcome are not final (6.1).
+
+### 8.4 Reconciliation at startup and after a restore (fail closed)
+
+At every start, in every mode, before any handler, job or command runs, the bot compares
+each database's high-water mark with the journal. It does not need to know whether a restore
+happened: a restored database simply has a lower high-water mark.
+
+- **Journal valid** (sequence numbers continuous from the retained start, digests chain, the
+  two copies agree or one is a prefix of the other, which is then repaired from the longer):
+  for every entry above the high-water mark, in order, local `done` steps are applied again
+  (idempotent) and request records are restored. A local intent without an outcome is
+  checked again for kind, scope and holds, then finished or recorded `abandoned`. External
+  calls are never repeated because an old database was restored: only their local half is
+  applied again, and an open external intent goes to the lookup in 8.3 step 5. The
+  high-water mark is raised, and only then does the normal start continue.
+- **Fail closed.** The bot stops before connecting to Discord, with a coarse code, when:
+  - the journal is missing or unreadable and any database high-water mark is above zero;
+  - a sequence number is missing, a digest does not chain, or the two copies disagree and
+    neither is a prefix of the other;
+  - a database high-water mark is above the journal's last sequence (entries were lost);
+  - the oldest retained entry is above a high-water mark plus one (the backup is older than
+    the journal retention, so entries it never saw were already pruned).
+- No setting, flag or mode skips this check. The owner fixes it by supplying a valid journal
+  copy or a newer backup. Reconciliation in `off` and `shadow` is the one exception to "no
+  writes" in those modes: it only re-applies deletions that already happened.
+
+### 8.5 Where the journal lives, and retention
+
+- Two copies: `DSR_DELETION_JOURNAL_DIR` and `DSR_DELETION_JOURNAL_MIRROR_DIR`, both
+  [OWNER TO SUPPLY], on different storage, outside the database files' directory and outside
+  every database backup set. A database restore never overwrites them.
+- An entry counts as written only when it is flushed to both copies. If either write fails,
+  the step does not run.
+- A feature that deletes a journaled store (data requests in `live`, profile deletion) is
+  not enabled while either setting is unset. A configuration gap stops the feature, not one
+  member's request; the request waits and its clock keeps running.
+- Entries are kept for `DSR_DELETION_RECORD_RETENTION_DAYS` (proposed 365), counted from the
+  later of their write and the request closing, and then pruned. Pruning leaves an anchor
+  entry (last pruned sequence and digest) so the chain still checks. The value must not be
+  shorter than the longest backup retention in use. A later erasure request never deletes
+  journal entries. For the GDPR reviewer: the period, the post id, and whether a keyed token
+  is enough.
+
+### 8.6 Request journal and logs
 
 **Request journal.** The restricted, owner-only record of each request: request id, route,
 receipt, due, reminder and decision times, confirmations, approving operator, plan version,
@@ -461,6 +551,8 @@ Appended to every notice:
 | Steps gated by confirmed kind and scope; copy changes nothing (2.1); 6.1 statuses | B, D |
 | Manual attestation as its own confirmation kind (2.1 B); stats/levels opt-in unchanged | B |
 | Reference codes, request journal and deletion record do not exist | C |
+| Deletion journal outside the database, two copies, start-up reconciliation (8) | C |
+| Discord steps with intent, lookup-before-retry and `uncertain` outcome (8.3) | F |
 | Typed per-store scope and hold facts, including profile and starboard stores | D |
 | Copy package with reviewed fields per store | E |
 | Holds apply to every store today; only holdable stores from now on | F |
@@ -510,15 +602,22 @@ range. The list below names each of them and every other judgement in this contr
 24. Request journal retention `DSR_JOURNAL_RETENTION_DAYS` of 365 days after closing (range
     30 to 1,095).
 25. Code lifetime `DSR_CODE_LIFETIME_DAYS` of 90 days (range 7 to 365).
-26. Deletions reaching backups only when they rotate out, with replay after a restore.
+26. Deletions reaching backups only when they rotate out, with replay from the deletion
+    journal before a restored database is used (8.4).
 27. Copies of data outside the database (board posts, staff log posts, ticket channels).
 28. The draft notice wording in section 9.1.
 29. The progress response (6.1): a response by the due date that names unresolved items,
     while the request stays open and overdue until every item has a final outcome.
 30. Named starboard posts confirmed inside an erasure request (2.1 rule 2), next to the
-    separate post-removal request, and keeping the removed post's id in a step entry (8).
-31. Step entries written at each destructive step (8), kept even if the request stays open
-    or is Refused, and replayed after a backup restore.
+    separate post-removal request, and keeping the removed post's id in a journal entry (8.1).
+31. Journal entries written at each destructive step (8.2, 8.3), kept even if the request
+    stays open or is Refused, and replayed after a backup restore (8.4).
+32. The deletion journal kept in two copies outside the database and its backups (8.5),
+    under the same retention as the deletion record.
+33. Fail-closed start-up (8.4): the bot does not start while the journal is missing,
+    broken, behind a database, or pruned past a restored backup.
+34. Discord step retries `DSR_EXTERNAL_STEP_MAX_ATTEMPTS`: 3 (range 1 to 10), then the
+    owner records the outcome (8.3).
 
 ## 12. Open decisions for Ava
 
@@ -533,8 +632,11 @@ range. The list below names each of them and every other judgement in this contr
 - Confirm the proposed defaults in sections 4.3 and 5.
 - Confirm that copy and erasure are separate requests (2.1) and the unresolved-item rule
   with its progress response (6.1).
-- Confirm that an erasure request may carry a list of named starboard posts (2.1 rule 2),
-  and the two-part deletion record with step entries written at each step (section 8).
+- Confirm that an erasure request may carry a list of named starboard posts (2.1 rule 2).
+- Confirm the deletion journal design (section 8): two copies outside the database, supply
+  the two locations, and accept that the bot does not start while the journal is missing or
+  broken (8.4). Decide the recovery step if both copies are ever lost; until then the only
+  fix is a valid journal copy or a newer backup.
 
 ## 13. Out of scope
 
