@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 20 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 21 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -121,7 +121,12 @@ Notes:
   row. Coverage records checks, not a deletion, so its success outcome is always `done`.
   The `deputies_kept` check and the coverage intent are one conditional journal append, and
   every deputy intent is refused once a live coverage intent exists, so whichever comes
-  first wins and the other writes nothing (policy 8.10).
+  first wins and the other writes nothing (policy 8.10). A lock timeout never undoes what
+  is already durable: after the checkpoint or a deputy intent is written, a timeout leaves
+  that intent open under its own sequence, to be rolled forward, and the quarantine stays;
+  after coverage commits, the scope stays closed to the member's rows until its close
+  succeeds; a journal write that fails part-way is retried with the same entry, or the bot
+  stops (policy 8.10 rule 8).
   Every restored database
   without its step entry is checked, including a backup taken after the checkpoint while
   a close was still racing the scan; only a database from after coverage is

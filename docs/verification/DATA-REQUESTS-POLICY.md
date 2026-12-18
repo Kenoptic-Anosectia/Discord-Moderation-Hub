@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 20 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 21 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -309,6 +309,8 @@ are inclusive. "Card" is the card that reads and registers the key.
 | `DSR_ROUTE_KEY_FILE` | unset | [OWNER TO SUPPLY] | new | C |
 | `DSR_ROUTE_RECORD_MAX_DAYS` | 90 | 30 to 365 | new | C |
 | `DSR_EXTERNAL_STEP_MAX_ATTEMPTS` | 3 | 1 to 10 | new | F |
+| `DSR_LOCK_WAIT_SECONDS` | 5 | 1 to 60 | new | C |
+| `DSR_JOURNAL_APPEND_RETRIES` | 3 | 1 to 10 | new | C |
 | `DSR_OWNER_MAILBOX` | unset | [OWNER TO SUPPLY] | new | H |
 | `DSR_APPEALS_INVITE` | unset | [OWNER TO SUPPLY] | new | G, H |
 | `DSR_APPEALS_GUILD_ID` | unset | [OWNER TO SUPPLY] | new | G |
@@ -482,8 +484,10 @@ Refused: the deletion happened.
 ### 8.2 Local steps (a store in a database the bot owns)
 
 1. Write intent N to the journal: flush it to both copies, then update the tail witness
-   (8.6). If that fails, the step does not run and is retried later; nothing is deleted
-   without its journal entry.
+   (8.6). The change never starts before N is written. A lock timeout before the append
+   leaves nothing and the step is tried again later; a write that fails part-way is
+   retried with the same entry, or the bot stops and start-up finishes or cuts off N (8.10
+   rules 7 and 8); nothing is deleted without its journal entry.
 2. In one transaction on the database that holds the store: make the change and write an
    in-database step entry carrying N. Both commit or neither. The step entry is written even
    when no rows were found. This transaction does not change the high-water mark.
@@ -495,7 +499,7 @@ change is idempotent, so applying it again finds no rows and does no harm. Crash
 
 | Crash or restore point | Survives | Reconciliation (8.5) |
 | --- | --- | --- |
-| Intent not yet on both copies | one copy at most | repair the copy; then row 2 |
+| Intent not yet on both copies | one copy at most | complete copy: copy it over, row 2; else cut |
 | Intent on both copies, witness old | intent N | move the witness to N; then row 3 |
 | After intent, before commit | intent N | roll forward: run 2-3 (below) |
 | After commit, before outcome | intent, step entry | write `done`; no second change |
@@ -1020,7 +1024,10 @@ that already happened.
   [OWNER TO SUPPLY], on different storage, outside the database files' directory and outside
   every database backup set. A database restore never overwrites them.
 - An entry counts as written only when it is flushed to both copies and the tail witness has
-  been updated to it. If any of these writes fails, the step does not run.
+  been updated to it. Until then the step's change does not start. A write that fails
+  part-way is retried with the same entry and the same sequence, never replaced by another;
+  if it still fails the bot stops, and start-up finishes or cuts off the entry (8.10 rules 7
+  and 8).
 - **Tail witness.** A hash chain proves the order of the entries present, not that none are
   missing from the end. So a third, small file, `DSR_JOURNAL_WITNESS_FILE` [OWNER TO SUPPLY],
   holds only the installation id and the last entry's sequence and digest. It is on storage
@@ -1368,10 +1375,11 @@ commands (8.4, 8.5) run only while the bot is stopped. Three kinds of lock are u
 
 **Lock order.** Locks are taken only in the order S, then J, then D, and never in reverse: a
 holder of D never waits for J or S, a holder of J never waits for S, and no step holds two
-D locks at once. A cycle of waits therefore cannot form. Every wait has a timeout; a step
-that times out has written nothing (no entry, no row), releases what it holds and is
-retried later. In 8.2 an intent is appended before its step transaction takes D and its
-outcome after that transaction has ended, so no step holds D while it appends.
+D locks at once. A cycle of waits therefore cannot form. Every lock wait has a timeout, but
+what a timeout means depends on what the step has already made durable: rule 8 gives the
+result phase by phase, and a timeout never undoes or hides an entry or a commit. In 8.2 an
+intent is appended before its step transaction takes D and its outcome after that
+transaction has ended, so no step holds D while it appends.
 
 1. **Conditional append.** Inside J the writer checks the entry's journal preconditions
    against the journal as it stands (an in-memory index of the entries, rebuilt at start
@@ -1385,7 +1393,11 @@ outcome after that transaction has ended, so no step holds D while it appends.
      of the checkpoint and that intent has outcome `done` or `already_absent`; with
      `deputies_kept`, the end code is `stopped` and the checkpoint has no deputy intent
      except ones `abandoned` after `failed` (8.4);
-   - every intent that is new processing: the checks of rule 3.
+   - every intent that is new processing: the checks of rule 3;
+   - every intent: no intent for the same step (the same request, store and selector, or for
+     `room_scope` the same subject and home server) already exists without a final outcome
+     (`intent_open`). An open intent is finished under its own sequence (rule 8), never
+     replaced by a second one.
 2. **The loser of a race.** Whichever of two conflicting entries reaches J first is appended;
    the second is refused. A deputy intent refused because a coverage intent exists deletes
    nothing, and the member's deputy rows stay as they are (kept as the member's after a
@@ -1396,12 +1408,13 @@ outcome after that transaction has ended, so no step holds D while it appends.
    with the right reference. A refused entry is never retried blindly with the same values.
 3. **Authorisation and withdrawal in one section.** For an intent that is new processing,
    the checks of 2.1 rule 5 (kind, scope, holds, identity, release) are made again inside J
-   just before its append, by reading the request-journal database. Recording a
+   just before its append, by reading the request-journal database and the index (a closing
+   request entry in the index counts even before its transaction is applied). Recording a
    withdrawal, a refusal or a hold also takes J and commits its database write (taking that
    database's D) before J is released. So a withdrawal is either recorded first, and the
    intent is refused, or recorded after the intent is written, and that step is rolled
    forward and the owner is told (8.2). This is the only case in which J is held while a D
-   is taken.
+   is taken; if that D wait times out, rule 8 applies.
 4. **Opening a scope.** The `room_scope` intent is appended with S held exclusive for its
    home server: take S exclusive, take J, run rule 3 and append the intent, release J, add
    the subject to the open scopes, release S. Only then does the checkpoint's own step
@@ -1417,11 +1430,16 @@ outcome after that transaction has ended, so no step holds D while it appends.
    No interval exists in which the intent is in the journal and a check can still pass.
 6. **Closing a scope.** After the coverage step entry commits and D is released, the bot
    takes S exclusive and removes the subject from the open scopes. Between the commit and
-   the removal, writers and commands are still refused, which only delays them.
+   the removal, writers and commands are still refused, which only delays them. The close
+   and the coverage outcome are separate actions, each retried on its own (rule 8).
 7. **Crash and restart.** A crash releases every lock; none is held across a restart. An
-   entry counts as written only once it is on both copies and the witness (8.6), and a torn
-   append is repaired at start (8.2 table); because it was appended under J after its
-   checks, it is valid at its sequence. An uncommitted writer transaction rolls back. At
+   entry counts as written only once it is on both copies and the witness (8.6). At start a
+   partial append is finished, not discarded, whenever one copy holds the entry complete
+   with a valid chain: it is copied to the other copy and the witness is moved to it (8.2
+   table). Only an entry that is complete on neither copy is cut off as never written; no
+   step ran for it, because nothing after the append starts before the entry is written. An
+   appended entry is valid at its sequence because it was appended under J after its
+   checks. An uncommitted writer transaction rolls back. At
    start the index and the open scopes are rebuilt from the verified journal, after replay
    and before any handler, job or command runs (8.5), so no writer is in flight while they
    are built. Replay checks the journal preconditions of rule 1 in sequence order (the
@@ -1431,9 +1449,69 @@ outcome after that transaction has ended, so no step holds D while it appends.
    checkpoint that is not `abandoned`, or a `deputies_kept` coverage after a deputy intent
    that could have deleted a row) can come only from a change outside these rules and
    stops the bot (`dsr_room_deputy_unresolved`).
+8. **Timeouts and write failures, by phase.** A lock wait gives up after
+   `DSR_LOCK_WAIT_SECONDS` (5). A lock timeout and a failed write are different: a timeout
+   means a lock was not obtained, and the action behind it did not start; a failed write
+   means an entry may be partly on storage. Neither ever makes an entry or a commit that is
+   already durable count as absent, and neither ever gives the same step a second intent
+   (rule 1, `intent_open`). The step keeps its sequence N and its selector from the moment
+   N is written.
+
+   | Phase | What fails | Already durable | Result |
+   | --- | --- | --- | --- |
+   | a. Before the append | S or J wait | nothing | not started; retried, checks again |
+   | b. During the append | copy or witness write | N on 0 to 2 copies | same bytes again, or stop |
+   | c. After the append | D wait, step | intent N | no outcome; N rolled forward later |
+   | d. In the step transaction | commit | N, maybe the change | `uncertain` or `failed` (8.1) |
+   | e. After the commit | J wait, outcome | N and its step entry | outcome retried; no rerun |
+   | f. After coverage commits | S wait, close | coverage step entry | open; close retried |
+   | g. Rule 3 record | D wait under J | refusal entry, if any | see below |
+
+   - **a.** Nothing for this step is in the journal or any database: it has no sequence, it
+     releases what it holds and is tried again later, with the checks of rule 1 and rule 3
+     made again at that time. This is the only phase in which "nothing was written" is true.
+   - **b.** Not a timeout. The writer keeps J (and S, if the append is a `room_scope` intent
+     under rule 4) and retries the remaining writes of the same entry, with the same bytes
+     and the same sequence, up to `DSR_JOURNAL_APPEND_RETRIES` (3) times; it never writes a
+     different entry at N. If they succeed, N is written and the step goes on. If not, the
+     bot stops (`dsr_journal_append_incomplete`) still holding J and S, so no other append
+     and no voice-room write or control runs before the process ends; at start, rule 7
+     finishes N or cuts it off. The caller never runs its D phase for an unwritten N. For a
+     `room_scope` intent the subject is added to the open scopes before this stop, so the
+     member's rows are refused in either case.
+   - **c.** No transaction began, so the outcome is not `failed` (which would make the step
+     new processing, 8.2): no outcome is written. N stays open with its selector, holds the
+     mark (8.3) and is rolled forward by running steps 2 and 3 of 8.2 again for N; the same
+     applies to a request entry waiting for its transaction (8.2, request entries). For
+     `room_scope` the scope is already open from the append and stays open, so the
+     quarantine holds. An intent still open after `DSR_JOURNAL_APPEND_RETRIES` lock timeouts
+     in a row is also listed for the owner as unresolved (6.1); it is retried, never
+     `abandoned`, and a restart rolls it forward before any handler runs (8.5), when no
+     other writer holds D.
+   - **d.** A commit whose result is not known is `uncertain` and is rolled forward; `failed`
+     is written only when the transaction is known to have rolled back (8.1, 8.2).
+   - **e.** The change committed with its step entry. The change is not run again; only the
+     outcome for N is appended again (`done` or `already_absent` from the step entry; for
+     `room_coverage` always `done`). Until it is appended N holds the mark, and a restart
+     writes it (8.2 table, after commit, before outcome). A D timeout while raising the
+     mark (8.3) leaves the mark where it was, which only holds it back; it is retried.
+   - **f.** The coverage step entry is in the database, so the scope is over on that
+     database, but the subject stays in the in-memory open scopes until the close succeeds:
+     writers and commands stay refused, which only delays them, and the close is retried.
+     It does not depend on the coverage outcome having been appended. A restart rebuilds the
+     open scopes from the journal and the databases (8.5) and does not reopen this scope.
+   - **g.** A withdrawal or a hold is a database record only: if its D wait times out it is
+     not recorded, J is released, the member is not told it was recorded, and it is
+     retried; an intent appended before the retry succeeds is rolled forward and the owner
+     is told (rule 3, 8.2). A refusal's `request_refused` entry is appended first: if the D
+     wait for its transaction then times out, the entry stays, counts in the index, so rule 3
+     refuses every new intent of that request, and its transaction is retried as any
+     request entry (8.2).
 
 For the GDPR reviewer: a withdrawal takes effect at one point in the journal's order (rule
-3), so a step is either authorised before it or never runs.
+3), so a step is either authorised before it or never runs. Phase b may stop the bot when a
+journal location is unwritable; that is the fail-closed choice, and it needs Ava's approval
+(section 12).
 
 ## 9. Private messages (DMs)
 
@@ -1515,6 +1593,7 @@ Appended to every notice:
 | Voice-room quarantine of an open scope: no use, cleanup or transfer of those rows (8.4) | F |
 | Deputy step `room_deputies`, deputy-grant fence, deputy check in coverage (8.4) | F |
 | Conditional journal appends and the lock order S, J, D (8.10) | C |
+| Timeouts and partial journal writes by phase (8.10 rule 8) | C |
 | Scope gate held by voice-room writers and controls (8.10 rules 4 to 6) | F |
 | Request entries in the journal and the sealed route record (8.2, 8.8) | C |
 | Intake fault row, `receipt_unsettled`, route-record limit (8.8, 8.9) | C, G |
@@ -1674,6 +1753,12 @@ range. The list below names each of them and every other judgement in this contr
     authorised before a withdrawal or never runs; `deputies_kept` and the deputy fence are
     decided in that section too; voice-room controls wait while a scope opens and are
     refused once it is open.
+55. Timeouts and write failures by phase (8.10 rule 8, 8.2, 8.6, settings): a lock timeout
+    before an append leaves nothing; after an intent is written it keeps its sequence and
+    selector, gets no `failed` and is rolled forward; after a commit only the outcome is
+    appended again; a scope stays open until its close succeeds; a journal write that
+    fails part-way is retried with the same entry up to `DSR_JOURNAL_APPEND_RETRIES` (3),
+    else the bot stops; lock waits use `DSR_LOCK_WAIT_SECONDS` (5).
 
 ## 12. Open decisions for Ava
 
@@ -1738,6 +1823,10 @@ range. The list below names each of them and every other judgement in this contr
 - Confirm the lock rules (8.10): the bot runs as one process, offline commands only while it
   is stopped, voice-room controls wait briefly while a member's scope opens, and the fixed
   lock order S, J, D.
+- Confirm the timeout and write-failure rules (8.10 rule 8): the defaults of
+  `DSR_LOCK_WAIT_SECONDS` and `DSR_JOURNAL_APPEND_RETRIES`, and that a journal write that
+  still fails after its retries stops the bot rather than letting it run without a
+  complete journal.
 
 ## 13. Out of scope
 
