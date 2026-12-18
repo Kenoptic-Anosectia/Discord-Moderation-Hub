@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 30 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 31 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -341,7 +341,10 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   the removal lock stays alive and cannot be ended, removal is late. A lock holder is held
   to a short limit and then ended by its watchdog or by the other actor; one that cannot be
   ended is raised to the owner. Only the process holding the lock names itself as its
-  holder, so a process that is only waiting for it is never ended. A record is taken up
+  holder, under a short note gate that the ending process also holds; a holder that
+  cannot remove its note keeps the lock until it ends. A process is ended only when it is
+  proven to hold the lock now, so a waiter or a former holder is never ended. A record
+  is taken up
   to two sweep intervals early, so one missed or stalled pass still meets the deadline,
   and a sweep that runs on time but makes no progress is reported, not counted as
   healthy. A log that cannot be written never

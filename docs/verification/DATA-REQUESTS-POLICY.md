@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 30 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 31 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -339,9 +339,10 @@ are inclusive. "Card" is the card that reads and registers the key.
   route sweep (8.8), which takes a record up to two intervals early, never removes a record
   that a send could still use. The ranges do not ensure this; a bad set is a configuration
   error. Defaults: 7,290 seconds against 86,400.
-- `DSR_DELETE_LOCK_HOLD_SECONDS` plus twice the `delete.lock` wait (at most 10 seconds) must
-  be below the sweep interval, so a stalled holder is ended within one pass (8.8). The
-  ranges always meet this.
+- `DSR_DELETE_LOCK_HOLD_SECONDS` plus twice the `delete.lock` wait (at most 10 seconds),
+  two note-gate waits (at most 2 seconds each) and the wait to see a holder ended (at most
+  5 seconds) must be below the sweep interval, so a stalled holder is ended within one
+  pass (8.8). The ranges always meet this (at most 149 seconds against 300).
 - The two journal directories must be on different storage, outside the database directory
   and every database backup set (8.6). The token key file is also outside the database
   directory and every backup set, and so is the route key file (8.8), kept apart from the
@@ -1446,8 +1447,9 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
      only inputs are the two `routes` directories; it uses no key, database, journal or
      witness, and none of the locks S, J or D (8.10). Runs never overlap: a run takes an
      exclusive file lock `sweep.lock` on each copy and exits if another run holds it; the
-     bot never takes it. A run that holds `sweep.lock` writes a holder note for it only
-     after taking it (as in item 4) and has an outer time limit. A new run that finds the
+     bot never takes it. A run that holds `sweep.lock` keeps a holder note `sweep.holder`
+     under a note gate `sweep.gate`, by the same rules as item 4, and has an outer time
+     limit. A new run that finds the
      lock held by a run past that limit ends it under item 4's rule for ending a holder,
      then takes the lock; if it cannot, it exits, and the old heartbeat raises
      `dsr_route_sweep_stale` (item 5). The only lock it shares with the bot is the per-copy
@@ -1490,49 +1492,64 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
        file operation or log flush) would otherwise block that copy for every later pass,
        even with the sweep running on time. The hold is bounded by
        `DSR_DELETE_LOCK_HOLD_SECONDS` (proposed 30):
-       1. *Holder note, written only by the holder.* Each lock has one note file,
-          `delete.holder`, beside it. An actor writes it only after it has taken the lock
-          and while it still holds it, by writing a temporary file and renaming it over
-          the note: actor, process id, process start time, a new acquisition id and the
-          time the lock was taken, with a checksum; no request id, contact or record
-          name. A waiter never writes a note, so a note never names a waiter. Before it
-          releases the lock, the holder removes the note; if it cannot, it still releases,
-          takes no further `delete.lock` and exits (a helper exits after one copy in any
-          case). A note therefore names the current holder, a process that has ended
-          (stale), or a holder in its last steps before it exits. A holder that dies
-          before writing its note leaves none of its own, and the operating system
-          releases its lock. A note that cannot be written never stops the removal; it
-          only means rule 3 cannot end that holder.
+       1. *Holder note and note gate.* Each lock has one note file, `delete.holder`, and
+          a second short file lock, the note gate `delete.gate`, beside it. The note
+          holds actor, process id, process start time, a new acquisition id and the time
+          the lock was taken, with a checksum; no request id, contact or record name.
+          Only the holder writes or removes the note, and only while it holds both the
+          lock and the gate; a waiter never writes one. Gate waits are bounded (a card C
+          constant of at most 2 seconds), and no process waits for `delete.lock` while
+          holding the gate.
+          - *Publish.* After taking the lock, the holder takes the gate, writes a
+            temporary file, renames it over the note and releases the gate. If it cannot
+            take the gate or write the note, it goes on without a note; rule 3 then never
+            ends it, and rule 4 applies if it hangs.
+          - *Release.* The holder takes the gate, removes its note, releases the lock and
+            then releases the gate. If it cannot take the gate or remove the note, it
+            does **not** release the lock: it takes no further lock and exits, and the
+            operating system releases the lock only when the process has ended.
+          - *What a note proves.* While any process holds the gate, a complete note whose
+            live process matches its process id and start time names the process that
+            holds the lock now, under that acquisition id. A former holder that is still
+            alive has either removed its note or still holds the lock, so it cannot leave
+            a note naming itself while another process holds the lock. A note whose
+            process has ended is stale and proves nothing. A holder that dies before
+            writing its note leaves none, and the operating system releases its lock.
+          A note that cannot be written or removed never stops the removal; it only
+          means rule 3 cannot end that holder, or that the lock is held until it ends.
        2. *Watchdog.* Each holder's own lifetime is bounded. The bot ends its removal
           helper if the helper has not exited within the wait plus the hold limit. A
           sweep run ends itself by an internal timer if steps (a) to (c) for one copy take
           longer than the hold limit, and the scheduler entry gives each run an outer time
           limit as well [OWNER TO SUPPLY]. The bot is never ended for this; it holds no
           `delete.lock`.
-       3. *Ending another actor's holder.* An actor whose wait times out reads the note.
-          It asks the operating system to end the named process only when all of these
-          hold: the note is complete (checksum); the lock was taken more than the hold
-          limit plus the wait ago; a live process matches both the process id and the
-          start time (so a reused id is never ended); that process is a removal helper or
-          a sweep run, never the bot; and a second read just before ending finds the same
-          acquisition id. It then retries that copy once in the same pass. A note naming
-          an ended process is stale: nothing is ended for it, and the next holder
-          replaces it. The only process that can be ended without holding the lock is a
-          holder that released it in the instant between the second read and the end;
-          it holds no lock and is in its last steps, and every step of item 4 is
-          crash-safe (item 6), so mutual exclusion and the evidence rules still hold.
-          The bot and the sweep run under one service account so ending is allowed
-          [OWNER TO SUPPLY].
-       4. *Cannot end it.* If no valid note names a live holder (for example the holder
-          hung after taking the lock and before writing its note, or the note names an
-          ended process while the lock is still held), the process does not end (for
-          example stuck in the storage driver), or ending it is refused, the
-          lock is not broken. That copy is not removed on that pass; the actor appends a
-          `lock_stalled` line (copy, holder note, time; no request id) and, if it is the
+       3. *Ending another actor's holder.* An actor whose wait for the lock times out
+          takes the gate (it holds no `delete.lock` of that copy) and, while holding the
+          gate, reads the note. It asks the operating system to end the named process
+          only when all of these hold: the note is complete (checksum); the lock was
+          taken more than the hold limit plus the wait ago; a live process matches both
+          the process id and the start time (so a reused id is never ended); and that
+          process is a removal helper or a sweep run, never the bot. By rule 1 that
+          process holds the lock now, and it can neither release the lock nor take it
+          again while the gate is held, since both need the gate. The actor keeps the
+          gate until it sees the process ended (bounded, a card C constant of at most 5
+          seconds), then releases the gate and retries that copy once in the same pass.
+          A stale note causes no end, and no process other than the one named is ended.
+       4. *Cannot end it.* The lock is never broken. If the gate cannot be taken within
+          its wait, no valid note names a live holder (for example the holder hung after
+          taking the lock and before writing its note, or the note is stale while the
+          lock is still held), the process is not seen ended in time (for example stuck
+          in the storage driver), or ending it is refused, nothing more is ended and
+          that copy is not removed on that pass. The actor appends a `lock_stalled`
+          line (copy, holder note if any, time; no request id) and, if it is the
           bot, raises `dsr_route_delete_lock_stalled` to the owner, who ends the process
           or restarts the host [OWNER TO SUPPLY]. The sweep's line is imported and raised
           by the bot; the heartbeat's overdue count (item 2) shows it even while the bot
-          is stopped. The other copy has its own lock and is removed regardless.
+          is stopped. The other copy has its own lock and is removed regardless. Ending
+          is possible only if the bot and the sweep run under one service account
+          [OWNER TO SUPPLY]. A gate held past its wait by a hung waiter only stops
+          ending and note removal; a holder that cannot release then exits, and the
+          lock is freed when it ends.
        Ending a holder never changes the evidence rules: a record it deleted with no
        `removed` line is journaled with actor `unknown` and bounds, and a removal after
        the deadline is journaled late or `possibly_late` as below.
@@ -1647,13 +1664,19 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
      removal is journaled with bounds and its lateness); a holder note whose process id
      now belongs to another process (never ended); a hung sweep run holding `sweep.lock`;
      a deadline that passes while the lock is stalled; several waiters timing out on the
-     same holder (no waiter writes a note, so none is ended); a stale note of an ended
-     holder while a new holder runs (the new note replaces it, and nothing is ended for
-     the stale one); a holder that crashes before writing its note (the lock is
-     released and the next actor proceeds); a holder that hangs before writing its note
-     (`lock_stalled`, nothing ended); a holder that cannot remove its note (it releases
-     and exits); a holder that releases between a waiter's second read and the end
-     (mutual exclusion holds); and a log that cannot be written on any run across a
+     same holder (no waiter writes a note, so none is ended; the waiters take the gate
+     one at a time); a stale note of an ended holder while a new holder runs (nothing is
+     ended for it); a holder that crashes before writing its note (the lock is released
+     and the next actor proceeds); a holder that hangs before writing its note
+     (`lock_stalled`, nothing ended); a former holder A that cannot remove its note and
+     hangs while exiting (A still holds the lock, so no holder B can take it, and A is the
+     process ended); a former holder that removed its note and stays alive while a new
+     holder B hangs before writing its note (`lock_stalled`, the former holder is not
+     ended); a holder that tries to release the lock or take it again while a waiter
+     holds the gate (it waits, and only that holder is ended); a waiter that hangs while
+     holding the gate (other waiters write `lock_stalled`; a holder that cannot release
+     exits and the lock is freed when it ends); each of these for `delete.lock` and for
+     `sweep.lock`; and a log that cannot be written on any run across a
      deadline (with an hourly interval and a deadline one minute after a run, the record
      is deleted at the first run that finds it due, before the deadline; its marker is
      kept, `dsr_route_log_unwritable` is raised, and the entry later has actor `unknown`
@@ -2291,8 +2314,10 @@ range. The list below names each of them and every other judgement in this contr
     `DSR_DELETE_LOCK_HOLD_SECONDS` (30), the bot's removal helper, the watchdogs, ending a
     stalled helper or sweep run (process id and start time must match; never the bot),
     the `lock_stalled` alert, the overdue count in the heartbeat and the spare run (a
-    record is taken up to two intervals early); the holder note written only by the
-    holder after it takes the lock, so a waiter is never ended; and a due removal that a
+    record is taken up to two intervals early); the holder note written and removed
+    only by the holder under a note gate that an ending actor also holds, so only the
+    proven current holder is ended and a waiter or a former holder never is; and a due
+    removal that a
     log write failure does not delay (the `dsr_route_log_unwritable` alert and the
     weaker evidence). The bot and the sweep remove a copy only
     under its `delete.lock`, each
