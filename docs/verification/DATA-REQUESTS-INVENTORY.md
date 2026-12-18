@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 29 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 30 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -340,9 +340,13 @@ restore acts on exactly those rows. A store not listed has no bot deletion step.
   If neither the sweep nor the bot can run, a copy cannot be written, or a process holding
   the removal lock stays alive and cannot be ended, removal is late. A lock holder is held
   to a short limit and then ended by its watchdog or by the other actor; one that cannot be
-  ended is raised to the owner. A record is taken up to two sweep intervals early, so one
-  missed or stalled pass still meets the deadline, and a sweep that runs on time but makes
-  no progress is reported, not counted as healthy.
+  ended is raised to the owner. Only the process holding the lock names itself as its
+  holder, so a process that is only waiting for it is never ended. A record is taken up
+  to two sweep intervals early, so one missed or stalled pass still meets the deadline,
+  and a sweep that runs on time but makes no progress is reported, not counted as
+  healthy. A log that cannot be written never
+  delays a due removal: the record is still deleted on time, the evidence is weaker
+  (actor and earliest time unknown) and the owner is told.
   The bot and the sweep remove a copy one at a time, under a shared per-copy lock, each
   writing a line before deleting; only a line proving its own deletion names the actor,
   otherwise the actor is unknown. Each removal is journaled with its time or bounds; the

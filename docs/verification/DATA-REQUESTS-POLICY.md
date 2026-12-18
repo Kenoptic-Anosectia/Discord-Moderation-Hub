@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 29 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 30 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -1446,12 +1446,13 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
      only inputs are the two `routes` directories; it uses no key, database, journal or
      witness, and none of the locks S, J or D (8.10). Runs never overlap: a run takes an
      exclusive file lock `sweep.lock` on each copy and exits if another run holds it; the
-     bot never takes it. A run holding `sweep.lock` keeps a holder note beside it (as in
-     item 4) and has an outer time limit. A new run that finds the lock held by a run
-     past that limit ends it under item 4's rule for ending a holder, then takes the lock;
-     if it cannot, it exits, and the old heartbeat raises `dsr_route_sweep_stale` (item
-     5). The only lock it shares with the bot is the per-copy `delete.lock`
-     of item 4. For each marker whose deadline falls before now plus two intervals it
+     bot never takes it. A run that holds `sweep.lock` writes a holder note for it only
+     after taking it (as in item 4) and has an outer time limit. A new run that finds the
+     lock held by a run past that limit ends it under item 4's rule for ending a holder,
+     then takes the lock; if it cannot, it exits, and the old heartbeat raises
+     `dsr_route_sweep_stale` (item 5). The only lock it shares with the bot is the per-copy
+     `delete.lock` of item 4. For each marker whose deadline falls before now plus two
+     intervals it
      removes that copy in the order of item 4, so each record is due at a run at least one
      interval before its deadline and one missed or stalled pass still leaves a spare run.
      Each run writes its own log file on each copy and rewrites a `sweep-heartbeat` file
@@ -1489,24 +1490,43 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
        file operation or log flush) would otherwise block that copy for every later pass,
        even with the sweep running on time. The hold is bounded by
        `DSR_DELETE_LOCK_HOLD_SECONDS` (proposed 30):
-       1. *Holder note.* Before taking the lock, an actor writes `delete.holder/<run,
-          boot or helper id>`: actor, process id, process start time and the time it
-          asks for the lock; no request id, contact or record name. It removes the note
-          after release. A note whose process has ended is stale and is removed.
+       1. *Holder note, written only by the holder.* Each lock has one note file,
+          `delete.holder`, beside it. An actor writes it only after it has taken the lock
+          and while it still holds it, by writing a temporary file and renaming it over
+          the note: actor, process id, process start time, a new acquisition id and the
+          time the lock was taken, with a checksum; no request id, contact or record
+          name. A waiter never writes a note, so a note never names a waiter. Before it
+          releases the lock, the holder removes the note; if it cannot, it still releases,
+          takes no further `delete.lock` and exits (a helper exits after one copy in any
+          case). A note therefore names the current holder, a process that has ended
+          (stale), or a holder in its last steps before it exits. A holder that dies
+          before writing its note leaves none of its own, and the operating system
+          releases its lock. A note that cannot be written never stops the removal; it
+          only means rule 3 cannot end that holder.
        2. *Watchdog.* Each holder's own lifetime is bounded. The bot ends its removal
           helper if the helper has not exited within the wait plus the hold limit. A
           sweep run ends itself by an internal timer if steps (a) to (c) for one copy take
           longer than the hold limit, and the scheduler entry gives each run an outer time
           limit as well [OWNER TO SUPPLY]. The bot is never ended for this; it holds no
           `delete.lock`.
-       3. *Ending another actor's holder.* An actor whose wait times out reads the notes.
-          If a note is older than the hold limit plus the wait and a live process matches
-          both its process id and its start time (so a reused id is never ended), it asks
-          the operating system to end that process: a removal helper or a sweep run,
-          never the bot. It then retries that copy once in the same pass. The bot and the
-          sweep run under one service account so this is allowed [OWNER TO SUPPLY].
-       4. *Cannot end it.* If no readable note names the holder, the process does not
-          end (for example stuck in the storage driver), or ending it is refused, the
+       3. *Ending another actor's holder.* An actor whose wait times out reads the note.
+          It asks the operating system to end the named process only when all of these
+          hold: the note is complete (checksum); the lock was taken more than the hold
+          limit plus the wait ago; a live process matches both the process id and the
+          start time (so a reused id is never ended); that process is a removal helper or
+          a sweep run, never the bot; and a second read just before ending finds the same
+          acquisition id. It then retries that copy once in the same pass. A note naming
+          an ended process is stale: nothing is ended for it, and the next holder
+          replaces it. The only process that can be ended without holding the lock is a
+          holder that released it in the instant between the second read and the end;
+          it holds no lock and is in its last steps, and every step of item 4 is
+          crash-safe (item 6), so mutual exclusion and the evidence rules still hold.
+          The bot and the sweep run under one service account so ending is allowed
+          [OWNER TO SUPPLY].
+       4. *Cannot end it.* If no valid note names a live holder (for example the holder
+          hung after taking the lock and before writing its note, or the note names an
+          ended process while the lock is still held), the process does not end (for
+          example stuck in the storage driver), or ending it is refused, the
           lock is not broken. That copy is not removed on that pass; the actor appends a
           `lock_stalled` line (copy, holder note, time; no request id) and, if it is the
           bot, raises `dsr_route_delete_lock_stalled` to the owner, who ends the process
@@ -1540,13 +1560,20 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
      - *Log files.* The sweep appends to `sweep-log/<run id>.part` and each bot removal
        helper to `bot-log/<boot id>-<helper id>.part` on each copy. Neither needs J, so a
        stalled journal never holds a removal (8.2 delivery attempts rule 5). If an actor
-       cannot write its log at (a), a record due at its limit is still deleted (the limit
-       comes first) without a `removing` line and its marker is kept; a removal before the
-       limit waits for the log. Each file ends with an `end` line and is renamed to `.log`
-       when its writer closes it. The bot renames the file of a helper that exited or was
-       ended, and at start (only one bot process runs) its own leftover `.part` files, to
-       `.log` unchanged; a sweep run, holding `sweep.lock`, does the same for leftover
-       sweep files. A `.part` file whose writer is still alive is never renamed.
+       cannot write its log at (a), a due record is still deleted at that pass (the limit
+       comes first) without a `removing` line and its marker is kept. A record is due in
+       the sweep's two-interval window (item 2) and at the bot's limit; a log that cannot
+       be written never moves a due removal to a later pass, so a persistent log failure
+       does not make a removal late. Such a removal has no presence line: its entry has
+       actor `unknown`, no earliest time, and a latest time from the first later
+       `found_absent` line or start-up check. Each actor counts these as `log_unwritable`
+       (the sweep in its heartbeat, a helper in its exit status to the bot), which raises
+       `dsr_route_log_unwritable` (item 5). Each file ends with an `end` line and is
+       renamed to `.log` when its writer closes it. The bot renames the file of a helper
+       that exited or was ended, and at start (only one bot process runs) its own leftover
+       `.part` files, to `.log` unchanged; a sweep run, holding `sweep.lock`, does the same
+       for leftover sweep files. A `.part` file whose writer is still alive is never
+       renamed.
      - *Example, the bot and the sweep racing:* the bot deletes a record and crashes
        before its entry; its `removing` line is durable. The sweep then finds the record
        absent and writes `found_absent`. The entry has actor `unknown`, earliest time the
@@ -1574,7 +1601,9 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
      heartbeats. One older than two intervals, or missing, raises `dsr_route_sweep_stale`
      to the owner. A fresh heartbeat is not proof of progress: an overdue count above
      zero, or a `lock_stalled` line, raises `dsr_route_delete_failed` or
-     `dsr_route_delete_lock_stalled`. While the bot is stopped these show only in the
+     `dsr_route_delete_lock_stalled`, and a `log_unwritable` count above zero raises
+     `dsr_route_log_unwritable`. A heartbeat that cannot be written goes stale and raises
+     `dsr_route_sweep_stale`. While the bot is stopped these show only in the
      heartbeat and logs; an outside monitor that reads them is [OWNER TO SUPPLY].
      Proposal: `DSR_MODE=live` does not start without a fresh heartbeat on both copies.
      Start-up reconciliation (8.5) runs in every mode and removes expired records itself.
@@ -1590,11 +1619,14 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
      whether or not the bot runs, only while all of these hold: the sweep runs at least
      once per interval; the copy's storage can be written; and every holder of
      `delete.lock` or `sweep.lock` either finishes or can be ended within its limit (item
-     4). The spare run of item 2 absorbs one missed or stalled pass. Running on schedule
-     alone is not enough. Otherwise removal can be late: the host is down; the sweep and
-     the bot are both stopped or failing; a copy's storage cannot be written; or a holder
-     stays alive and cannot be ended (a stalled lock, item 4). The record is then removed
-     at the first run of the sweep or the bot that can reach that copy and get its lock.
+     4). The spare run of item 2 absorbs one missed or stalled pass. A failure to write a
+     log line, a holder note or the heartbeat does not delay removal (item 4); it weakens
+     the evidence (actor `unknown`, wider bounds) and is raised to the owner, but it is
+     not a cause of lateness. Running on schedule alone is not enough. Otherwise removal
+     can be late: the host is down; the sweep and the bot are both stopped or failing; a
+     copy's storage cannot be written; or a holder stays alive and cannot be ended (a
+     stalled lock, item 4). The record is then removed at the first run of the sweep or the
+     bot that can reach that copy and get its lock.
      The removal is journaled
      with its exact time when the evidence survived, and otherwise with bounds or as
      unknown, raised to the owner (item 4); it is never stated more precisely than the
@@ -1614,7 +1646,18 @@ for a scope confirmation, or a scope confirmation exist without a usable contact
      (the copy is kept, `lock_stalled` is written, the other copy is removed, and a later
      removal is journaled with bounds and its lateness); a holder note whose process id
      now belongs to another process (never ended); a hung sweep run holding `sweep.lock`;
-     and a deadline that passes while the lock is stalled.
+     a deadline that passes while the lock is stalled; several waiters timing out on the
+     same holder (no waiter writes a note, so none is ended); a stale note of an ended
+     holder while a new holder runs (the new note replaces it, and nothing is ended for
+     the stale one); a holder that crashes before writing its note (the lock is
+     released and the next actor proceeds); a holder that hangs before writing its note
+     (`lock_stalled`, nothing ended); a holder that cannot remove its note (it releases
+     and exits); a holder that releases between a waiter's second read and the end
+     (mutual exclusion holds); and a log that cannot be written on any run across a
+     deadline (with an hourly interval and a deadline one minute after a run, the record
+     is deleted at the first run that finds it due, before the deadline; its marker is
+     kept, `dsr_route_log_unwritable` is raised, and the entry later has actor `unknown`
+     and no earliest time).
 - **Missing or unreadable record** (a fault: it must exist from receipt to the final
   delivery outcome, or until its removal under the expiry rules above; checked at start-up
   and before each send). The response for that
@@ -2248,7 +2291,10 @@ range. The list below names each of them and every other judgement in this contr
     `DSR_DELETE_LOCK_HOLD_SECONDS` (30), the bot's removal helper, the watchdogs, ending a
     stalled helper or sweep run (process id and start time must match; never the bot),
     the `lock_stalled` alert, the overdue count in the heartbeat and the spare run (a
-    record is taken up to two intervals early). The bot and the sweep remove a copy only
+    record is taken up to two intervals early); the holder note written only by the
+    holder after it takes the lock, so a waiter is never ended; and a due removal that a
+    log write failure does not delay (the `dsr_route_log_unwritable` alert and the
+    weaker evidence). The bot and the sweep remove a copy only
     under its `delete.lock`, each
     writing a `removing` line first; only a `removed` line names the actor, and other
     removals are journaled with actor `unknown` and bounds from those lines (bounds
@@ -2345,7 +2391,8 @@ range. The list below names each of them and every other judgement in this contr
   route sweep (supply the scheduler entry), its interval, that `live` needs a fresh sweep
   heartbeat, the outage exception when neither the sweep nor the bot can run or a lock
   holder cannot be ended, the hold limit and ending a stalled helper or sweep run (supply
-  the service account, the outer run time limit and an outside monitor), and that a
+  the service account, the outer run time limit and an outside monitor), that a log
+  failure never delays a due removal but leaves weaker evidence, and that a
   removal whose evidence was lost, or that the other actor may have made, is journaled
   with actor `unknown` and bounds or as unknown. Confirm
   that no storage snapshot keeps the `routes` directories longer than the limit.
