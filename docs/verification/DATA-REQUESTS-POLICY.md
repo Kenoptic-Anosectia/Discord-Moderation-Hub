@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 2 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 3 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -99,25 +99,40 @@ which steps may run. Nothing else does.
 | Stats/levels opt-out | yes, scope only | flag, then activity and levels in scope (6) |
 | Starboard post removal | yes, named posts only | released plan, named posts only |
 
+An erasure row may also carry a confirmed list of named starboard posts (rule 2).
+
 1. **Copy never changes anything.** A copy-only request reads and packages data. It deletes,
    hides, anonymises or edits nothing in any store, the profile store included. A member who
    wants both a copy and erasure opens two requests; the copy is built first.
-2. **Profile step.** Runs only for a confirmed erasure whose confirmed scope includes the
+2. **Named starboard posts.** Removing named posts is its own request kind and can be opened
+   alone at any time; this is the easy per-post route. An erasure request may also list named
+   posts. The confirmation then shows the erasure scope and the post list as separate scope
+   items, and one confirmation (route A, or the manual attestation of route B) covers both.
+   The plan gets a `starboard_posts_named` step that removes only the listed posts the member
+   authored. Posts not listed stay `shared_history`. A listed post the member did not author
+   is `out_of_scope`; a listed post that no longer exists is `none_found`. A copy request
+   cannot carry a post list. Posts named after the erasure is confirmed form a separate
+   post-removal request with its own receipt time.
+3. **Profile step.** Runs only for a confirmed erasure whose confirmed scope includes the
    profile. It then runs as soon as identity and that scope are confirmed (route A or B),
    without owner release: no hold can apply to the profile store, and members can already
-   delete a profile with `/profile` without staff.
-3. **Every other destructive step** (any delete, removal or change in a store other than the
-   profile) runs only for a confirmed erasure, opt-out or post removal with that store in the
-   confirmed scope, and only after the owner releases the plan in the restricted operator
-   surface, having checked holds, scope and plan version. The release is a separate recorded
-   act, even when the same owner recorded a manual attestation. The owner cannot release a
-   deletion of critical records through this path. Recording the stats/levels opt-out flag
-   itself follows today's opt-out behaviour; this contract does not change it.
-4. At execution the bot checks the request kind, holds and identity again, works store by
+   delete a profile with `/profile` without staff. In the same database transaction as the
+   delete, the bot writes a content-free step entry (section 8). If either write fails, both
+   roll back and the step is retried; the profile is never deleted without its entry.
+4. **Every other destructive step** (any delete, removal or change in a store other than the
+   profile) runs only for a confirmed erasure, opt-out or post removal (including a post list
+   confirmed inside an erasure, rule 2) with that store in the confirmed scope, and only
+   after the owner releases the plan in the restricted operator surface, having checked
+   holds, scope and plan version. The release is a separate recorded act, even when the same
+   owner recorded a manual attestation. The owner cannot release a deletion of critical
+   records through this path. Recording the stats/levels opt-out flag itself follows today's
+   opt-out behaviour; this contract does not change it.
+5. At execution the bot checks the request kind, holds and identity again, works store by
    store, records a checkpoint per store, stops on conflicting facts and resumes without
-   repeating finished steps. A step whose kind or scope check fails is skipped and recorded
-   as `out_of_scope`; it never falls back to deleting.
-5. Status and completion follow section 6.1: partial work is never marked Completed.
+   repeating finished steps. Every destructive step writes its step entry (section 8) in the
+   same transaction as the change, as the profile step does. A step whose kind or scope check
+   fails is skipped and recorded as `out_of_scope`; it never falls back to deleting.
+6. Status and completion follow section 6.1: partial work is never marked Completed.
 
 Request states stay as today: Received, Verified, InProgress, Completed; any open state can
 become Refused. Completed and Refused are final. One open request per account, home server and
@@ -280,7 +295,8 @@ the first match decides each store.
    (new code, card F). These records follow their own retention clocks.
 5. Verification during an active ban: keep, `ban_evidence`.
 6. Otherwise the store outcome from the inventory: delete, or for starboard posts, keep as
-   shared history (`shared_history`, new code, card F).
+   shared history (`shared_history`, new code, card F) unless the post is in a confirmed post
+   list (2.1 rule 2), which removes it.
 
 - Opt-out requests change only activity and levels within the chosen scope; other stores are
   `out_of_scope`. The stats/levels opt-out flag is not deleted by erasure (see section 12).
@@ -312,7 +328,10 @@ One rule for copy and erasure alike:
   per store whether data was deleted, kept (with the reason) or not found. "Your data was
   deleted" is used only when every in-scope store ended `deleted` or `none_found`; otherwise
   the response says exactly which stores were kept and why.
-- The deletion record (section 8) is written only at Completed and lists final outcomes only.
+- The request record (section 8) is written only at Completed and lists final outcomes only.
+  Step entries (section 8) are written earlier, at each destructive step, so a deletion done
+  while other items are still `unresolved` is durably recorded. They never mark the request
+  or any other item as done.
 
 ## 7. Holds
 
@@ -328,18 +347,34 @@ A hold stops deletion of a store for one member until the owner lifts it.
 
 ## 8. Deletion record and request journal
 
-**Deletion record.** Written when an erasure completes, including a profile deletion through
-`/profile`. Fields:
+**Deletion record.** Two parts, both content-free.
 
-- a random record id;
+*Step entries* are written at the time of each destructive step, in the same database
+transaction as the change (2.1 rules 3 and 5), so they exist even while the request is still
+open. A profile deletion through `/profile` writes one too. Fields:
+
+- a random entry id and the request id (none for `/profile`);
 - the subject as a keyed one-way token of the Discord user id (key stored apart);
+- the store name, the outcome code (deleted, removed) and the step time (UTC);
+- for a named starboard post only, the identifier of the removed post, so it can be removed
+  again after a restore (an id, not content; for the GDPR reviewer).
+
+*The request record* is written when an erasure, opt-out or post-removal request becomes
+Completed. Fields:
+
+- a random record id, the request id and the subject token;
 - request received time and completed time (UTC);
 - the names of the stores handled and one outcome code each (deleted, kept with reason code).
 
-It holds no content: no profile text, no messages, no counts, no free text, no reference code.
-It is kept for `DSR_DELETION_RECORD_RETENTION_DAYS` (proposed 365) and then deleted. It is not
-deleted by a later erasure request. For the GDPR reviewer: the period and whether a keyed token
-is enough.
+The request record and its step entries share the request id. Step entries stay valid if the
+request stays open or is later Refused: the deletion happened. Before a restored backup is
+used, the bot applies every step entry and request record again (inventory section 5), so a
+backup taken before completion cannot bring a deleted profile back.
+
+Neither part holds content: no profile text, no messages, no counts, no free text, no
+reference code. Each is kept for `DSR_DELETION_RECORD_RETENTION_DAYS` (proposed 365), counted
+from the later of its write and the request closing, and then deleted. Neither is deleted by a
+later erasure request. For the GDPR reviewer: the period and whether a keyed token is enough.
 
 **Request journal.** The restricted, owner-only record of each request: request id, route,
 receipt, due, reminder and decision times, confirmations, approving operator, plan version,
@@ -480,6 +515,10 @@ range. The list below names each of them and every other judgement in this contr
 28. The draft notice wording in section 9.1.
 29. The progress response (6.1): a response by the due date that names unresolved items,
     while the request stays open and overdue until every item has a final outcome.
+30. Named starboard posts confirmed inside an erasure request (2.1 rule 2), next to the
+    separate post-removal request, and keeping the removed post's id in a step entry (8).
+31. Step entries written at each destructive step (8), kept even if the request stays open
+    or is Refused, and replayed after a backup restore.
 
 ## 12. Open decisions for Ava
 
@@ -494,6 +533,8 @@ range. The list below names each of them and every other judgement in this contr
 - Confirm the proposed defaults in sections 4.3 and 5.
 - Confirm that copy and erasure are separate requests (2.1) and the unresolved-item rule
   with its progress response (6.1).
+- Confirm that an erasure request may carry a list of named starboard posts (2.1 rule 2),
+  and the two-part deletion record with step entries written at each step (section 8).
 
 ## 13. Out of scope
 

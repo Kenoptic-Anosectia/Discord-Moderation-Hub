@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 2 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 3 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -85,8 +85,10 @@ Notes:
   before its owner row goes. Other members' rows are never deleted by this request.
 - Starboard posts: removing a named post deletes the board message and marks its row removed,
   so it is never posted again. The row of a kept post keeps the author id; for the GDPR
-  reviewer whether that id should be cleared on erasure. The member can name posts in the same
-  request as the erasure.
+  reviewer whether that id should be cleared on erasure. Named posts can be removed in two
+  ways: a post-removal request on its own at any time, or a post list confirmed inside an
+  erasure request (policy 2.1 rule 2). Only listed posts the member authored are removed;
+  every other post stays `shared_history`.
 - Starboard opt-out: the member is told that once the record is deleted, future messages may
   be starred again if they stay in or rejoin the server.
 - The stats/levels opt-out flag is not deleted by erasure (policy section 12).
@@ -150,15 +152,20 @@ refused, not copied.
   returning member does not start again, then deleted by a scheduled job.
 - A confirmed erasure with the profile in scope deletes it at once, through `/profile` or
   through this data-request path (policy 2.1). A copy request never changes the profile.
+  The delete and its content-free step entry (policy section 8) are written in one
+  transaction, even while other stores in the request are still `unresolved`.
 - No hold applies to the profile store. A profile deletion request always succeeds.
-- What remains is the deletion record only (policy section 8).
+- What remains is the deletion record only: the step entry, then the request record when the
+  request is Completed (policy section 8).
 - For the GDPR reviewer: 90 days after leaving, and whether a ban should shorten it.
 
 ## 5. Copies outside these stores
 
 - **Backups.** A deletion leaves a backup only when that backup rotates out. Before a restored
-  backup is used, the bot applies the deletion records again, so the deletion record retention
-  must cover the longest backup retention. For the GDPR reviewer: whether this is enough.
+  backup is used, the bot applies the deletion records again (step entries and request
+  records, policy section 8), so a deletion done before the request completed is not undone.
+  The deletion record retention must cover the longest backup retention. For the GDPR
+  reviewer: whether this is enough.
 - **Discord copies.** Board posts, staff log channel posts and ticket channels live in Discord,
   not in these tables. They are a manual item in the request, never reported as zero. For the
   GDPR reviewer.
