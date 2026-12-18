@@ -5,7 +5,9 @@ use super::{
         self, AnomalyKind, Ledger, MessageEvent, MessageOutcome, VoiceEvent, VoiceOutcome,
         MAX_SNAPSHOT_SEGMENTS,
     },
-    repository::{Batch, DailyKey, RepoError, Repository, SavedSession, Store},
+    repository::{
+        encode_session, Batch, DailyKey, RepoError, Repository, SavedSession, SessionRow, Store,
+    },
 };
 use crate::{features::Feature, jobs::runner::BoxFuture, settings::Mode};
 use poise::serenity_prelude as serenity;
@@ -34,6 +36,7 @@ pub struct Runtime {
     settings: Settings,
     ledger: Ledger,
     pending: Batch,
+    expected_sessions: Vec<SessionRow>,
     checkpoint: Option<i64>,
     stopped: bool,
 }
@@ -44,6 +47,7 @@ impl Runtime {
             settings,
             ledger: Ledger::new(),
             pending: Batch::new(),
+            expected_sessions: Vec::new(),
             checkpoint: None,
             stopped: false,
         }
@@ -174,6 +178,22 @@ impl Runtime {
             self.stopped |= shutdown;
             return Ok(vec![]);
         };
+        let result = self.drive_live(now, store, guild, shutdown, allowed);
+        if result == Err(RepoError::Stale) {
+            self.stopped = true;
+            self.pending.clear();
+        }
+        result
+    }
+
+    fn drive_live(
+        &mut self,
+        now: i64,
+        store: &mut impl Store,
+        guild: u64,
+        shutdown: bool,
+        allowed: impl Fn(u64, u64) -> bool,
+    ) -> Result<Vec<&'static str>, RepoError> {
         let mut codes = Vec::new();
         if self.checkpoint.is_none() {
             // This transaction consumes old rows and credits their totals together.
@@ -222,11 +242,16 @@ impl Runtime {
                     .map(policy::Anomaly::code),
             );
             add_voice(&mut batch, outcome);
-            store.commit(guild, &batch, &[])?;
+            store.commit(guild, &batch, &[], &self.expected_sessions)?;
+            self.expected_sessions.clear();
             self.ledger = ledger;
             self.stopped = true;
         } else {
-            store.commit(guild, &self.pending, &open)?;
+            store.commit(guild, &self.pending, &open, &self.expected_sessions)?;
+            self.expected_sessions = open
+                .iter()
+                .map(|row| encode_session(guild, row))
+                .collect::<Result<_, _>>()?;
             // Stay on the original cadence after a late wake or a retry.
             self.checkpoint = Some(now - elapsed % CHECKPOINT_SECS);
         }
@@ -235,7 +260,7 @@ impl Runtime {
     }
 
     fn reconcile(
-        &self,
+        &mut self,
         now: i64,
         store: &mut impl Store,
         guild: u64,
@@ -244,11 +269,13 @@ impl Runtime {
         let mut recovered = Batch::new();
         let mut codes = Vec::new();
         let mut seen = BTreeSet::new();
-        for row in store.load(guild)? {
+        let loaded = store.load(guild)?;
+        let expected: Vec<SessionRow> = loaded.iter().map(|row| row.raw.clone()).collect();
+        for row in loaded {
             let SavedSession {
                 snapshot,
                 last_seen_at,
-            } = match row {
+            } = match row.decoded {
                 Ok(saved) => saved,
                 Err(code) => {
                     codes.push(code);
@@ -276,7 +303,8 @@ impl Runtime {
                 Err(error) => codes.push(error.code()),
             }
         }
-        store.commit(guild, &recovered, &[])?;
+        store.commit(guild, &recovered, &[], &expected)?;
+        self.expected_sessions.clear();
         Ok(codes)
     }
 }
@@ -487,6 +515,7 @@ mod feature_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::activity::repository::LoadedSession;
     use crate::activity::{config, policy as p};
     use rusqlite::Connection;
 
@@ -582,7 +611,7 @@ mod tests {
         tick(&mut rt, 30, &mut conn);
         let rows = Repository::new(&mut conn).load(1).unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].as_ref().unwrap().snapshot.channel_id, 3);
+        assert_eq!(rows[0].decoded.as_ref().unwrap().snapshot.channel_id, 3);
         assert_eq!(totals(&conn), (0, 0));
     }
 
@@ -837,13 +866,16 @@ mod tests {
     fn ac2_unset_or_zero_home_does_not_touch_store() {
         struct ForbiddenStore;
         impl Store for ForbiddenStore {
-            fn load(
-                &mut self,
-                _: u64,
-            ) -> Result<Vec<Result<SavedSession, &'static str>>, RepoError> {
+            fn load(&mut self, _: u64) -> Result<Vec<LoadedSession>, RepoError> {
                 panic!("unexpected read")
             }
-            fn commit(&mut self, _: u64, _: &Batch, _: &[SavedSession]) -> Result<(), RepoError> {
+            fn commit(
+                &mut self,
+                _: u64,
+                _: &Batch,
+                _: &[SavedSession],
+                _: &[SessionRow],
+            ) -> Result<(), RepoError> {
                 panic!("unexpected write")
             }
         }
@@ -903,5 +935,96 @@ mod tests {
                 .unwrap();
             assert_eq!(totals(&conn), (durable + owed, 0));
         }
+    }
+
+    #[tokio::test]
+    async fn a1_stale_commit_stops_feature_with_code_and_no_retry() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        #[derive(Clone, Default)]
+        struct TestPorts {
+            clock: Arc<AtomicI64>,
+            codes: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl Ports for TestPorts {
+            fn now(&self) -> i64 {
+                self.clock.load(Ordering::Relaxed)
+            }
+            fn channel_allowed(&self, _: u64, _: u64) -> bool {
+                true
+            }
+            fn report(&self, code: &'static str) {
+                self.codes.lock().unwrap().push(code);
+            }
+        }
+
+        let db = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let ports1 = TestPorts::default();
+        let settings1 =
+            config::parse(|k| (k == p::KEY_MODE).then(|| "live".into()), Some(1)).unwrap();
+        let f1 = ActivityFeature::new(settings1, ports1.clone());
+        f1.tick(Some(&db)).await.unwrap();
+
+        let mut join: serenity::VoiceState = serde_json::from_value(serde_json::json!({
+            "guild_id": "1", "user_id": "2", "channel_id": "3",
+            "session_id": "s", "deaf": false, "mute": false,
+            "self_deaf": false, "self_mute": false, "self_video": false, "suppress": false,
+            "member": {
+                "user": {"id": "2", "username": "u", "bot": false},
+                "roles": [], "deaf": false, "mute": false, "flags": 0,
+                "joined_at": "2020-01-01T00:00:00Z", "guild_id": "1"
+            }
+        }))
+        .unwrap();
+        ports1.clock.store(0, Ordering::Relaxed);
+        f1.accept(
+            &serenity::FullEvent::VoiceStateUpdate {
+                old: None,
+                new: join.clone(),
+            },
+            Some(1),
+        );
+        ports1.clock.store(100, Ordering::Relaxed);
+        f1.tick(Some(&db)).await.unwrap();
+
+        // Second runtime reconciles the persisted session and credits 100s.
+        let ports2 = TestPorts::default();
+        ports2.clock.store(100, Ordering::Relaxed);
+        let settings2 =
+            config::parse(|k| (k == p::KEY_MODE).then(|| "live".into()), Some(1)).unwrap();
+        let f2 = ActivityFeature::new(settings2, ports2);
+        f2.tick(Some(&db)).await.unwrap();
+
+        // First runtime has a pending message and tries to shutdown (or checkpoint).
+        let mut msg = serenity::Message::default();
+        msg.guild_id = Some(serenity::GuildId::new(1));
+        msg.channel_id = serenity::ChannelId::new(3);
+        msg.author.id = serenity::UserId::new(2);
+        msg.timestamp = serenity::Timestamp::from_unix_timestamp(101).unwrap();
+        f1.accept(&serenity::FullEvent::Message { new_message: msg }, Some(1));
+        join.channel_id = None;
+        ports1.clock.store(100, Ordering::Relaxed);
+
+        let res = f1.shutdown(Some(&db)).await;
+        assert_eq!(
+            res,
+            Err(RepoError::Stale),
+            "stale shutdown must fail with Stale instead of double-counting"
+        );
+        // Subsequent ticks/shutdowns must not retry or report again.
+        assert!(f1.tick(Some(&db)).await.is_ok());
+        assert!(f1.shutdown(Some(&db)).await.is_ok());
+        assert_eq!(&*ports1.codes.lock().unwrap(), &["activity_stale"]);
+
+        let (msgs, voice): (i64, i64) = db
+            .call(|conn| {
+                conn.query_row(
+                    "SELECT coalesce(sum(messages),0), coalesce(sum(voice_secs),0) FROM activity_daily",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!((msgs, voice), (0, 100));
     }
 }
