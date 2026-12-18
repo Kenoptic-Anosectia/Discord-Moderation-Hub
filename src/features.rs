@@ -241,6 +241,88 @@ impl ReportCounts {
 }
 
 // ---------------------------------------------------------------------------
+// Migration settings carry (W8-MIG-C). Inert until a later gate slice.
+// ---------------------------------------------------------------------------
+
+/// One parsed approval token. The raw setting text is not retained.
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))] // the gate slice reads the tokens; this slice only carries them
+struct OwnedApproval {
+    feature: String,
+    from: u32,
+    to: u32,
+    destructive: bool,
+}
+
+/// Parsed approvals, or the single fixed parse-error code. Never a partial list.
+#[derive(Clone, PartialEq, Eq)]
+enum MigrationApprovals {
+    List(Vec<OwnedApproval>),
+    Invalid(&'static str),
+}
+
+/// Private carry of the registered migration settings.
+///
+/// `Debug` and `Display` never include the raw approval text.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct MigrationSnapshot {
+    approvals: MigrationApprovals,
+    backup_verified: bool,
+}
+
+impl MigrationSnapshot {
+    /// Absent keys: an empty parsed list and an unverified backup.
+    pub(crate) fn absent() -> Self {
+        Self::from_raw(None, None)
+    }
+
+    /// Parse with the real approval parser. A bad token drops the whole list.
+    pub(crate) fn from_raw(approvals_raw: Option<&str>, backup_raw: Option<&str>) -> Self {
+        let approvals = match approvals_raw {
+            None => MigrationApprovals::List(Vec::new()),
+            Some(raw) => match crate::storage::approvals::parse_approvals(raw) {
+                Ok(parsed) => MigrationApprovals::List(
+                    parsed
+                        .into_iter()
+                        .map(|approval| OwnedApproval {
+                            feature: approval.feature.to_string(),
+                            from: approval.from,
+                            to: approval.to,
+                            destructive: approval.destructive,
+                        })
+                        .collect(),
+                ),
+                Err(error) => MigrationApprovals::Invalid(error.operator_code()),
+            },
+        };
+        Self {
+            approvals,
+            backup_verified: crate::storage::approvals::backup_verified(backup_raw),
+        }
+    }
+}
+
+impl std::fmt::Display for MigrationSnapshot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let approvals = match &self.approvals {
+            MigrationApprovals::List(_) => "redacted",
+            MigrationApprovals::Invalid(code) => code,
+        };
+        let backup_verified = self.backup_verified;
+        write!(
+            formatter,
+            "MigrationSnapshot {{ approvals: {approvals}, backup_verified: {backup_verified} }}"
+        )
+    }
+}
+
+impl std::fmt::Debug for MigrationSnapshot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, formatter)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------
 
@@ -256,6 +338,9 @@ pub struct Settings {
     pub protected_role_count: usize,
     pub log_excluded_channels: usize,
     pub log_excluded_categories: usize,
+    /// Parsed migration settings. Startup does not read this.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) migration: MigrationSnapshot,
 }
 
 impl Settings {
@@ -272,7 +357,20 @@ impl Settings {
             protected_role_count: config.protected_role_ids.len(),
             log_excluded_channels: config.log_excluded_channel_ids.len(),
             log_excluded_categories: config.log_excluded_category_ids.len(),
+            migration: MigrationSnapshot::absent(),
         }
+    }
+
+    /// Carries the registered migration settings. Inert: nothing reads them to
+    /// authorise, log or change the feature plan.
+    pub fn from_config_with_migration(
+        config: &Config,
+        approvals_raw: Option<&str>,
+        backup_raw: Option<&str>,
+    ) -> Self {
+        let mut settings = Self::from_config(config);
+        settings.migration = MigrationSnapshot::from_raw(approvals_raw, backup_raw);
+        settings
     }
 
     /// One start-up line with states and counts. It carries no id and no path.

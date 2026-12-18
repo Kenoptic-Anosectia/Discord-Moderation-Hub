@@ -97,6 +97,7 @@ fn backup_word_variants_are_false_unless_exact_true() {
         (Some("True"), false),
         (Some("TRUE"), false),
         (Some(" true"), false),
+        (Some("true "), false),
         (Some("yes"), false),
     ];
     for (raw, expected) in cases {
@@ -139,8 +140,10 @@ fn debug_and_display_never_show_the_raw_approval_text() {
     let bad_display = bad_settings.migration.to_string();
     assert!(!bad_debug.contains(bad), "{bad_debug}");
     assert!(!bad_debug.contains("zzsentinelbad"), "{bad_debug}");
+    assert!(!bad_debug.contains("TRUE"), "{bad_debug}");
     assert!(!bad_display.contains(bad), "{bad_display}");
     assert!(!bad_display.contains("zzsentinelbad"), "{bad_display}");
+    assert!(!bad_display.contains("TRUE"), "{bad_display}");
     assert!(
         bad_debug.contains("migration_approvals_invalid"),
         "the fixed parse-error code is the redacted form: {bad_debug}"

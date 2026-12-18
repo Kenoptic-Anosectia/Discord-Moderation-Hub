@@ -11,7 +11,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::path::{Component, Path, PathBuf};
 
 #[allow(dead_code)] // No startup caller yet.
-mod approvals;
+pub(crate) mod approvals;
 
 /// Busy timeout applied to every connection, in milliseconds.
 pub const BUSY_TIMEOUT_MS: u32 = 5000;
