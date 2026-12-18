@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 8 (2026-12-18). Cards B to I cite this line. Any change to a
+Contract version: DSR-CONTRACT 9 (2026-12-18). Cards B to I cite this line. Any change to a
 value below raises the version in this file and in `DATA-REQUESTS-INVENTORY.md` together.
 
 # Data requests: policy contract
@@ -405,9 +405,13 @@ reviewer). Entry kinds:
   `out_of_scope`). Not final: `failed`, `uncertain`. A later outcome for the same intent
   replaces an earlier non-final one.
 - `request_received`: written when any request is received, before the member is told it
-  was received, or later from a fault row (8.9). It holds the request kind, the route kind
-  (bot DM, appeals server, email or manual) and the receipt time (UTC, 4.1), never the time
-  it was written. It never holds the contact itself (8.8).
+  was received, or later from a fault row or a route record (8.9). It holds the stated kind,
+  the route kind (bot DM, appeals server, email or manual) and the receipt time (UTC, 4.1),
+  never the time it was written. It never holds the contact itself (8.8). The stated kind is
+  what the member asked for at intake (copy, erasure, opt-out, post removal) or `unstated`
+  when it is not known; it authorises nothing (8.9 rule 7). The home server id and subject
+  token are those known at receipt, or `unknown` (an email before its code is checked, or a
+  recovered intake); identity and scope come only from the confirmation (2.1).
 - `request_completed` (the request record): written when an erasure, opt-out or post-removal
   request becomes Completed. It holds the received and completed times (UTC) and the names
   of the stores handled with one final outcome each (deleted, kept with reason code).
@@ -488,9 +492,9 @@ Replay never decides receipt, completion or delivery again: it writes what the e
 If the restored database predates the request, replay rebuilds a content-free request row
 from its entries, with its original receipt time, so the clock and overdue status are
 unchanged. A rebuilt request that is still open is raised to the owner: details the journal
-does not hold (confirmations, plan) are asked for again under the same receipt time, and
-steps the journal shows as done are not run again. The contact for any response still owed
-comes only from the sealed route record (8.8), never from the journal.
+does not hold (confirmations, plan) are asked for again under the same receipt time (8.9
+rule 7), and steps the journal shows as done are not run again. The contact for any
+response still owed comes only from the sealed route record (8.8), never from the journal.
 
 A final response with `response_intent` but no final outcome is never sent again
 automatically. In `live` the bot first looks in its own DM channel with the recipient for a
@@ -694,10 +698,11 @@ attachment names, confirmations or copies. No id, text or per-member count appea
 
 Journal entries never hold a contact, so a restored database could otherwise leave a request
 with no way to answer it. For each request the bot therefore keeps a **sealed route record**:
-the request id, the route kind, the receipt time (4.1) and the contact needed to answer. The
-contact is the Discord user id for the bot-DM and appeals-server routes, the email address
-for the email route, and the contact the owner verified for the manual route (2.1 B). It
-holds nothing else: no message text, no reason, no reference code.
+the request id, the route kind, the receipt time (4.1), the home server id, the stated kind
+(8.1; `unstated` if not known) and the contact needed to answer. The contact is the Discord
+user id for the bot-DM and appeals-server routes, the email address for the email route, and
+the contact the owner verified for the manual route (2.1 B). It holds nothing else: no
+message text, no scope, no reason, no reference code.
 
 - **Sealed.** Authenticated encryption under `DSR_ROUTE_KEY_FILE` [OWNER TO SUPPLY], a key
   apart from the token key and the reference-code key, outside the database directory and
@@ -711,8 +716,10 @@ holds nothing else: no message text, no reason, no reference code.
   the receipt time of 4.1), then the request row (8.2), then the reply to the member. If
   either of the first two writes fails, section 8.9 applies: the request has still been
   received. A route record with no `request_received` entry (a crash between the two) is
-  never discarded: at the next start the bot writes `request_received` with the receipt
-  time held in the record, and raises the request to the owner because no reply was sent.
+  never discarded: at the next start the bot writes `request_received` from the record
+  (receipt time, route kind, home server id and stated kind it holds; subject token from the
+  user id for the bot routes, else `unknown`), and raises the request to the owner because
+  no reply was sent. The request then follows 8.9 rule 7.
 - **Request id.** Every response to the member quotes the request id (random, not the
   reference code), so a delivery can be checked without reading content (8.2).
 - **Deleted.** From both copies once the request is closed and its `response_outcome` is
@@ -748,47 +755,78 @@ A request that reached the bot has been received, even if the bot could not reco
 recording failure never moves the receipt time later, is never described to the member as
 "not received", and never asks the member to send the request again.
 
+Rules 1 to 3 cover the bot routes (bot DM and appeals server). Email and manual requests are
+recorded by the owner from the original message, which keeps their evidence (rule 6).
+
 1. **Fault row.** If the sealed route record or `request_received` cannot be written, the
    bot writes an intake fault row in the request-journal database: a request id, the route
-   kind, the receipt time and, for the bot routes, the Discord user id needed to answer.
-   Nothing else. The member gets one reply: the request arrived on {date} UTC, its request
-   id, recording is delayed, the date is kept and there is no need to send it again. The
-   fault is raised to the owner with a coarse code.
+   kind, the receipt time, the home server id, the stated kind (8.1; `unstated` if not
+   known) and the Discord user id needed to answer. Nothing else: no scope, no text. The
+   member gets one reply: the request arrived on {date} UTC, its request id, recording is
+   delayed, the date is kept and there is no need to send it again. The fault is raised to
+   the owner with a coarse code.
 2. **Moving it.** When the journal can be written again, the bot writes the sealed route
-   record and `request_received` with the original receipt time, then stores the request row
-   and deletes the fault row in one transaction. The clock has run from the original receipt
+   record (contact: the user id in the row) and `request_received` (subject token from that
+   user id) with the original receipt time and stated kind, then stores the request row and
+   deletes the fault row in one transaction. The clock has run from the original receipt
    the whole time. A fault row is kept no longer than that and reaches backups only until
-   they rotate out (for the GDPR reviewer).
+   they rotate out (for the GDPR reviewer). The request then follows rule 7.
 3. **Nothing writable.** If the fault row cannot be written either, nothing durable exists.
    The reply still states the arrival date and a request id and asks the member to keep it.
    The bot logs a coarse `intake_unrecorded` event with its time and no id (8.7).
 4. **Recovering a lost intake.** This covers rule 3, a crash before anything was written,
    and a restore that removed a fault row. When the member contacts again and says an
-   earlier attempt reached the bot, the new request is marked `receipt_unsettled`. The owner
-   checks the evidence: the bot's earlier reply quoting the request id in its DM channel
-   (looked up by the bot in `live`), the request id or date the member quotes, and the times
-   of `intake_unrecorded` events, intake faults or a crash in the logs. The owner records,
-   as an attestation, the earliest receipt time the evidence supports; if it only narrows
-   the time to a range, the start of the range is used. If no evidence supports an earlier
-   attempt, the owner records that and the new contact is the receipt.
-5. **Completion gate.** While a request is `receipt_unsettled`, its due date is provisional,
-   computed from the earliest date the member states, and it cannot become Completed until
-   the owner records the receipt time. Work on the request goes on as usual meanwhile.
-6. **Email.** For the email route the mailbox already holds the evidence. The owner records
-   the request with the time the email reached the mailbox, whatever happened to recording.
+   earlier attempt reached the bot, or the bot finds its own earlier reply to that member,
+   the new request is marked `receipt_unsettled`. The owner checks the evidence: the bot's
+   earlier reply quoting the request id in its DM channel (looked up by the bot in `live`),
+   the request id or date the member quotes, and the times of `intake_unrecorded` events,
+   intake faults or a crash in the logs. The owner records one outcome as an attestation:
+   - **Supported.** The evidence supports a time or a range: the earliest time, or the
+     start of the range, is the receipt.
+   - **Ruled out.** Only positive evidence rules an earlier attempt out: the member
+     withdraws the claim in writing, or the records show that attempt is another request
+     already handled. Then the new contact is the receipt.
+   - **Neither.** The member's claim can be neither established nor ruled out (for example
+     the logs have rotated): the receipt is 00:00:00 UTC on the earliest date the member
+     states. Absence of evidence never makes the receipt later than the member's claim.
+     If the member gives no date, the owner asks once; until a date or evidence exists the
+     receipt stays unsettled.
+   An attempt that the member never mentions and that no evidence shows cannot be found;
+   then the new contact is the receipt (a stated limit, for the GDPR reviewer).
+5. **Completion gate.** While a request is `receipt_unsettled` it cannot become Completed.
+   Its due date is provisional, computed from the earliest date the member states; with no
+   stated date it is treated as overdue and raised to the owner. Work on the request goes on
+   as usual meanwhile.
+6. **Email and manual.** The owner mailbox, or the owner's record of the manual contact,
+   already holds the evidence, the contact and what was asked. The owner records the request
+   with the time the email reached the mailbox (or the manual contact was made), whatever
+   happened to recording; a failed write is retried from that original message.
+7. **Kind and scope after recovery.** A request rebuilt from a route record (8.8), a fault
+   row (rule 2) or a lost intake (rule 4) carries at most its stated kind, never a scope,
+   and the stated kind authorises nothing. It is held as `intake_incomplete`: nothing is
+   copied or changed and it is raised to the owner. It goes on only after a fresh
+   confirmation under 2.1 (A, private interaction; or B, owner attestation) that shows the
+   kind and scope; the confirmation alone sets them. The member is asked once, by a reply
+   through the recovered contact quoting the request id, or at their next contact. The
+   original receipt time stays with the request when the confirmed kind matches the stated
+   kind or the stated kind is `unstated`; a different kind is a new request with its own
+   receipt (as for posts named later, 2.1 rule 2). Kind, scope, subject or contact are never
+   guessed or taken from other data. The clock keeps running while the request is held.
 
-| Crash or failure point | What exists | Receipt time kept by |
+| Crash or failure point | What exists | Receipt time and kind kept by |
 | --- | --- | --- |
-| Before any write, no reply | nothing (the member may see an error) | rule 4 |
-| Route record written, `request_received` not | route record | next start (8.8) |
-| `request_received` written, row not | the entry | replay applies it (8.2) |
+| Before any write, no reply | nothing (the member may see an error) | rules 4 and 7 |
+| Route record written, `request_received` not | route record | next start (8.8), rule 7 |
+| `request_received` written, row not | the entry | replay applies it (8.2), rule 7 |
 | Row written, reply not sent | entry and row | open request; the member can ask status |
-| Journal write fails | fault row | rule 2 |
-| Journal and fault-row writes fail | the reply and the log time | rule 4 |
-| Backup restored before the fault row moved | the reply and the log time | rule 4 |
+| Journal write fails | fault row | rules 2 and 7 |
+| Journal and fault-row writes fail | the reply and the log time | rules 4 and 7 |
+| Backup restored before the fault row moved | the reply and the log time | rules 4 and 7 |
+| Evidence lost, member states a date | the member's statement | rule 4, Neither |
 
 For the GDPR reviewer: the fault row holding a Discord user id inside the database for a
-short time, and the evidence the owner relies on in rule 4.
+short time, the evidence the owner relies on in rule 4, taking the member's stated date when
+a claim can be neither established nor ruled out, and the undetectable unmentioned attempt.
 
 ## 9. Private messages (DMs)
 
@@ -958,6 +996,11 @@ range. The list below names each of them and every other judgement in this contr
     the owner's evidence check for a lost intake, and the `receipt_unsettled` gate.
 43. "Answered" (4.1): a closed request whose response is not delivered stays overdue; at
     the route-record limit the response is closed as `not_deliverable` (`route_expired`).
+44. A recovered intake (8.9 rules 4 and 7): the stated kind and home server id kept in the
+    route record and fault row; the request held as `intake_incomplete` until a fresh
+    confirmation; the member's stated date used as receipt when a claimed earlier attempt
+    can be neither established nor ruled out; and the limit that an unmentioned attempt
+    with no evidence cannot be found.
 
 ## 12. Open decisions for Ava
 
@@ -987,6 +1030,9 @@ range. The list below names each of them and every other judgement in this contr
   and the hold of a response whose record is missing.
 - Confirm the handling of a request the bot could not record (8.9): the fault row, the
   owner's evidence check, and that completion waits for the receipt time to be settled.
+- Confirm that a claimed earlier attempt that can be neither established nor ruled out takes
+  the member's stated date as receipt, and that a recovered request is held as
+  `intake_incomplete` until it is confirmed again (8.9 rules 4 and 7).
 - Confirm that a response still undelivered at the route-record limit is closed as
   `not_deliverable` (`route_expired`) and its contact deleted (8.8).
 

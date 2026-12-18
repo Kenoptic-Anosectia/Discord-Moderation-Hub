@@ -1,4 +1,4 @@
-Contract version: DSR-CONTRACT 8 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
+Contract version: DSR-CONTRACT 9 (2026-12-18). Same version as `DATA-REQUESTS-POLICY.md`;
 the two files change together.
 
 # Data requests: store inventory and per-store scope
@@ -197,9 +197,11 @@ refused, not copied.
   response still undelivered then is closed as `not_deliverable` and the owner is told. If
   that record is missing, the response is held and never sent to a guessed contact (policy
   8.8). A request the bot could not record keeps its original receipt time through an
-  intake fault row or the owner's evidence check (policy 8.9). The deletion record
-  retention must cover the longest backup retention. For the GDPR reviewer: whether this
-  is enough.
+  intake fault row or the owner's evidence check; when a claimed earlier attempt can be
+  neither established nor ruled out, the member's stated date is the receipt. A recovered
+  request carries only its stated kind and changes nothing until it is confirmed again
+  (policy 8.9). The deletion record retention must cover the longest backup retention. For
+  the GDPR reviewer: whether this is enough.
 - **Discord copies.** Board posts, staff log channel posts and ticket channels live in Discord,
   not in these tables. They are a manual item in the request, never reported as zero. For the
   GDPR reviewer.
