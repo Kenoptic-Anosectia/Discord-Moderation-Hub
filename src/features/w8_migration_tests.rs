@@ -1,7 +1,8 @@
 //! W8-MIG-C: carry migration settings into startup. The carry is inert.
 //!
-//! The registered approval list and backup flag reach the feature settings.
-//! Nothing here authorises a migration, logs the values, or changes the plan.
+//! The registered approval list and backup flag reach the feature settings as
+//! owned parsed tokens. Nothing here authorises a migration, logs the values,
+//! or changes the plan.
 
 use super::*;
 
@@ -30,33 +31,43 @@ fn carried(approvals: Option<&str>, backup: Option<&str>) -> MigrationSnapshot {
     Settings::from_config_with_migration(&config(), approvals, backup).migration
 }
 
+fn token(feature: &str, from: u32, to: u32, destructive: bool) -> CarriedApproval {
+    CarriedApproval {
+        feature: feature.to_string(),
+        from,
+        to,
+        destructive,
+    }
+}
+
 #[test]
 fn absent_migration_keys_carry_an_empty_list_and_unverified_backup() {
     let snapshot = carried(None, None);
-    assert_eq!(snapshot.parsed_approvals().unwrap(), Vec::new());
+    assert!(snapshot.parsed_approvals().unwrap().is_empty());
     assert!(!snapshot.backup_verified);
     let defaults = Settings::from_config(&config());
-    assert_eq!(defaults.migration.parsed_approvals().unwrap(), Vec::new());
+    assert!(defaults.migration.parsed_approvals().unwrap().is_empty());
     assert!(!defaults.migration.backup_verified);
 }
 
 #[test]
-fn valid_approval_list_is_carried_as_parsed_tokens() {
-    for raw in ["jobs@0>1, voice_rooms@1>2!destructive", "jobs@0>1"] {
-        let snapshot = carried(Some(raw), Some("true"));
-        let parsed = crate::storage::approvals::parse_approvals(raw).expect("fixture parses");
-        assert_eq!(snapshot.parsed_approvals().unwrap(), parsed);
-        assert!(snapshot.backup_verified);
-    }
+fn valid_approval_list_is_carried_as_owned_parsed_tokens() {
+    let snapshot = carried(Some("jobs@0>1, voice_rooms@1>2!destructive"), Some("true"));
+    let parsed = snapshot.parsed_approvals().unwrap();
+    assert!(parsed.len() == 2, "{:?}", parsed.len());
+    assert!(parsed[0] == token("jobs", 0, 1, false));
+    assert!(parsed[1] == token("voice_rooms", 1, 2, true));
+    assert!(snapshot.backup_verified);
 }
 
 #[test]
 fn bad_token_makes_the_whole_list_a_parse_error() {
     let snapshot = carried(Some("jobs@0>1, NOT_A_TOKEN"), None);
     assert_eq!(
-        snapshot.parsed_approvals().unwrap_err(),
-        "migration_approvals_invalid"
+        snapshot.parsed_approvals().err(),
+        Some("migration_approvals_invalid")
     );
+    assert!(snapshot.parsed.is_empty(), "never a partial list");
     assert!(!snapshot.backup_verified);
 }
 
@@ -105,6 +116,22 @@ fn debug_and_display_never_show_the_raw_approval_text() {
         bad_debug.contains("migration_approvals_invalid"),
         "{bad_debug}"
     );
+}
+
+/// The carry holds owned parsed tokens, never raw text to parse again.
+#[test]
+fn carried_tokens_are_owned_parsed_values_not_reparsed_text() {
+    let mut raw = String::from("jobs@0>1, voice_rooms@1>2!destructive");
+    let snapshot = carried(Some(&raw), Some("true"));
+    raw.clear();
+    // Structural: the stored representation is owned parsed tokens.
+    let stored: &[CarriedApproval] = &snapshot.parsed;
+    assert!(stored.len() == 2, "{:?}", stored.len());
+    assert!(stored[0] == token("jobs", 0, 1, false));
+    assert!(stored[1] == token("voice_rooms", 1, 2, true));
+    // The accessor hands back those same tokens; it parses nothing.
+    let parsed: &[CarriedApproval] = snapshot.parsed_approvals().unwrap();
+    assert!(std::ptr::eq(parsed.as_ptr(), stored.as_ptr()));
 }
 
 #[test]

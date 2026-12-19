@@ -244,18 +244,23 @@ impl ReportCounts {
 // Migration settings carry (W8-MIG-C). Inert until a later gate slice.
 // ---------------------------------------------------------------------------
 
-/// Private carry of the registered migration settings.
-///
-/// A valid list keeps its source only so the real parser can rebuild the
-/// borrowed tokens. `Approval` fields stay private to `storage::approvals`.
-/// A bad token drops that source and keeps `migration_approvals_invalid`.
-/// `Debug` and `Display` never format the source text.
+/// One parsed approval token, owned: the raw text is never kept.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct CarriedApproval {
+    feature: String,
+    from: u32,
+    to: u32,
+    destructive: bool,
+}
+
+/// Private carry of the registered migration settings: owned parsed tokens or
+/// the single fixed parse-error code. `Debug` and `Display` never format text.
 #[derive(Clone)]
 pub(crate) struct MigrationSnapshot {
     invalid: Option<&'static str>,
-    /// Valid source only. Malformed input is not stored.
     #[cfg_attr(not(test), allow(dead_code))]
-    parsed_raw: Option<String>,
+    parsed: Vec<CarriedApproval>,
     backup_verified: bool,
 }
 
@@ -265,34 +270,22 @@ impl MigrationSnapshot {
         Self::from_raw(None, None)
     }
 
-    /// Parse with the real approval parser. A bad token drops the whole list.
-    pub(crate) fn from_raw(approvals_raw: Option<&str>, backup_raw: Option<&str>) -> Self {
-        let (invalid, parsed_raw) = match approvals_raw {
-            None => (None, None),
-            Some(raw) => match crate::storage::approvals::parse_approvals(raw) {
-                Ok(_) => (None, Some(raw.to_string())),
-                Err(error) => (Some(error.operator_code()), None),
-            },
-        };
+    /// Scaffold: carries nothing yet.
+    pub(crate) fn from_raw(_approvals_raw: Option<&str>, _backup_raw: Option<&str>) -> Self {
         Self {
-            invalid,
-            parsed_raw,
-            backup_verified: crate::storage::approvals::backup_verified(backup_raw),
+            invalid: None,
+            parsed: Vec::new(),
+            backup_verified: false,
         }
     }
 
-    /// Parsed tokens, or the single fixed parse-error code. Never a partial list.
+    /// Owned parsed tokens, or the single fixed parse-error code.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn parsed_approvals(
-        &self,
-    ) -> Result<Vec<crate::storage::approvals::Approval<'_>>, &'static str> {
-        if let Some(code) = self.invalid {
-            return Err(code);
+    pub(crate) fn parsed_approvals(&self) -> Result<&[CarriedApproval], &'static str> {
+        match self.invalid {
+            Some(code) => Err(code),
+            None => Ok(&self.parsed),
         }
-        let Some(raw) = &self.parsed_raw else {
-            return Ok(Vec::new());
-        };
-        crate::storage::approvals::parse_approvals(raw).map_err(|error| error.operator_code())
     }
 }
 
