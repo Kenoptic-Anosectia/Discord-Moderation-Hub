@@ -442,7 +442,10 @@ mod tests {
                         .is_some_and(|(name, _)| name.trim() == *key)
                 })
                 .expect("example line");
-            assert!(line.starts_with("# "), "{key}: example line is not commented");
+            assert!(
+                line.starts_with("# "),
+                "{key}: example line is not commented"
+            );
         }
         assert!(
             EXAMPLE
