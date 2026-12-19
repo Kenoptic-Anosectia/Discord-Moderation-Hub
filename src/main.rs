@@ -4912,7 +4912,6 @@ async fn main() -> Result<(), Error> {
     let plan = Arc::new(features::plan_features(&loaded.lookup(), &config));
     // The logger routing shadow observer (W8-LG-B): gated plan only, no sender.
     let log_routing = features::compose_log_routing_observer(&loaded.lookup(), &config);
-    // Inert carry (W8-MIG-C): parsed into startup settings, not read by the plan or the gate.
     let migration_approvals = loaded.lookup()("MIGRATION_APPROVALS");
     let migration_backup_verified = loaded.lookup()("MIGRATION_BACKUP_VERIFIED");
     // Filled by `setup` once the feature registry is built, so shutdown can stop its runner.

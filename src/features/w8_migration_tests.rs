@@ -1,8 +1,4 @@
-//! W8-MIG-C: carry migration settings into startup. The carry is inert.
-//!
-//! The registered approval list and backup flag reach the feature settings as
-//! owned parsed tokens. Nothing here authorises a migration, logs the values,
-//! or changes the plan.
+//! W8-MIG-C: migration settings carried into startup, inert and redacted.
 
 use super::*;
 
@@ -40,6 +36,15 @@ fn token(feature: &str, from: u32, to: u32, destructive: bool) -> CarriedApprova
     }
 }
 
+fn rendered(settings: &Settings) -> Vec<String> {
+    vec![
+        format!("{settings:?}"),
+        format!("{:?}", settings.migration),
+        settings.migration.to_string(),
+        settings.summary(),
+    ]
+}
+
 #[test]
 fn absent_migration_keys_carry_an_empty_list_and_unverified_backup() {
     let snapshot = carried(None, None);
@@ -54,7 +59,7 @@ fn absent_migration_keys_carry_an_empty_list_and_unverified_backup() {
 fn valid_approval_list_is_carried_as_owned_parsed_tokens() {
     let snapshot = carried(Some("jobs@0>1, voice_rooms@1>2!destructive"), Some("true"));
     let parsed = snapshot.parsed_approvals().unwrap();
-    assert!(parsed.len() == 2, "{:?}", parsed.len());
+    assert_eq!(parsed.len(), 2);
     assert!(parsed[0] == token("jobs", 0, 1, false));
     assert!(parsed[1] == token("voice_rooms", 1, 2, true));
     assert!(snapshot.backup_verified);
@@ -73,7 +78,7 @@ fn bad_token_makes_the_whole_list_a_parse_error() {
 
 #[test]
 fn backup_word_variants_are_false_unless_exact_true() {
-    let cases = [
+    for (raw, expected) in [
         (None, false),
         (Some("true"), true),
         (Some("True"), false),
@@ -81,8 +86,7 @@ fn backup_word_variants_are_false_unless_exact_true() {
         (Some(" true"), false),
         (Some("true "), false),
         (Some("yes"), false),
-    ];
-    for (raw, expected) in cases {
+    ] {
         assert_eq!(carried(None, raw).backup_verified, expected, "{raw:?}");
     }
 }
@@ -90,32 +94,21 @@ fn backup_word_variants_are_false_unless_exact_true() {
 #[test]
 fn debug_and_display_never_show_the_raw_approval_text() {
     let raw = "zzsentinel@0>1, voice_rooms@0>2";
-    let settings = Settings::from_config_with_migration(&config(), Some(raw), Some("true"));
-    for text in [
-        format!("{settings:?}"),
-        format!("{:?}", settings.migration),
-        settings.migration.to_string(),
-        settings.summary(),
-    ] {
-        assert!(!text.contains(raw), "{text}");
-        assert!(!text.contains("zzsentinel"), "{text}");
-        assert!(!text.contains("voice_rooms"), "{text}");
+    let valid = Settings::from_config_with_migration(&config(), Some(raw), Some("true"));
+    for text in rendered(&valid) {
+        for needle in [raw, "zzsentinel", "voice_rooms"] {
+            assert!(!text.contains(needle), "{text}");
+        }
     }
 
     let bad = "zzsentinelbad, jobs@0>1";
-    let bad_settings = Settings::from_config_with_migration(&config(), Some(bad), Some("TRUE"));
-    let bad_debug = format!("{bad_settings:?}");
-    let bad_display = bad_settings.migration.to_string();
-    assert!(!bad_debug.contains(bad), "{bad_debug}");
-    assert!(!bad_debug.contains("zzsentinelbad"), "{bad_debug}");
-    assert!(!bad_debug.contains("TRUE"), "{bad_debug}");
-    assert!(!bad_display.contains(bad), "{bad_display}");
-    assert!(!bad_display.contains("zzsentinelbad"), "{bad_display}");
-    assert!(!bad_display.contains("TRUE"), "{bad_display}");
-    assert!(
-        bad_debug.contains("migration_approvals_invalid"),
-        "{bad_debug}"
-    );
+    let invalid = Settings::from_config_with_migration(&config(), Some(bad), Some("TRUE"));
+    for text in rendered(&invalid) {
+        for needle in [bad, "zzsentinelbad", "TRUE"] {
+            assert!(!text.contains(needle), "{text}");
+        }
+    }
+    assert!(rendered(&invalid)[0].contains("migration_approvals_invalid"));
 }
 
 /// The carry holds owned parsed tokens, never raw text to parse again.
@@ -124,12 +117,10 @@ fn carried_tokens_are_owned_parsed_values_not_reparsed_text() {
     let mut raw = String::from("jobs@0>1, voice_rooms@1>2!destructive");
     let snapshot = carried(Some(&raw), Some("true"));
     raw.clear();
-    // Structural: the stored representation is owned parsed tokens.
     let stored: &[CarriedApproval] = &snapshot.parsed;
-    assert!(stored.len() == 2, "{:?}", stored.len());
+    assert_eq!(stored.len(), 2);
     assert!(stored[0] == token("jobs", 0, 1, false));
     assert!(stored[1] == token("voice_rooms", 1, 2, true));
-    // The accessor hands back those same tokens; it parses nothing.
     let parsed: &[CarriedApproval] = snapshot.parsed_approvals().unwrap();
     assert!(std::ptr::eq(parsed.as_ptr(), stored.as_ptr()));
 }
@@ -145,34 +136,10 @@ fn migration_keys_leave_the_feature_plan_unchanged() {
         },
         &config(),
     );
-    assert_eq!(bare.lines, with_keys.lines);
     assert!(bare.lines.is_empty(), "unset modes stay silent");
-    assert_eq!(
-        (
-            bare.flash.is_some(),
-            bare.safeword.is_some(),
-            bare.reaction_roles.is_some(),
-            bare.welcome.is_some(),
-            bare.embeds.is_some(),
-            bare.bump.is_some(),
-            bare.log_outbox.is_some(),
-            bare.voice_rooms.is_some(),
-            bare.staff_alert_channel,
-            bare.home_guild,
-        ),
-        (
-            with_keys.flash.is_some(),
-            with_keys.safeword.is_some(),
-            with_keys.reaction_roles.is_some(),
-            with_keys.welcome.is_some(),
-            with_keys.embeds.is_some(),
-            with_keys.bump.is_some(),
-            with_keys.log_outbox.is_some(),
-            with_keys.voice_rooms.is_some(),
-            with_keys.staff_alert_channel,
-            with_keys.home_guild,
-        )
-    );
+    assert_eq!(bare.lines, with_keys.lines);
+    // Every field of both plans, through the derived Debug.
+    assert_eq!(format!("{bare:?}"), format!("{with_keys:?}"));
     let joined = with_keys.lines.join("\n");
     assert!(!joined.contains("zzsentinel"));
     assert!(!joined.contains("jobs@0>1"));

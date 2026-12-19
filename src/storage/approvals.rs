@@ -16,6 +16,26 @@ pub(crate) struct Approval<'a> {
     destructive: bool,
 }
 
+impl Approval<'_> {
+    /// Read-only view of one parsed token, for an owned copy elsewhere.
+    /// Nothing here lets a caller build an `Approval`: only the parser can.
+    pub(crate) fn feature(&self) -> &str {
+        self.feature
+    }
+
+    pub(crate) fn source_version(&self) -> u32 {
+        self.from
+    }
+
+    pub(crate) fn target_version(&self) -> u32 {
+        self.to
+    }
+
+    pub(crate) fn destructive(&self) -> bool {
+        self.destructive
+    }
+}
+
 /// Fieldless so neither `Display` nor `Debug` can carry the input.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) enum ApprovalError {
