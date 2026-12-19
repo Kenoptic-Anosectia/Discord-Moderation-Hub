@@ -829,11 +829,14 @@ pub enum ProbeRefusal {
     CorruptVersion,
     /// The stored version is newer than this code knows.
     NewerVersion,
-    /// A write-ahead log or rollback journal is left in a state the probe cannot read safely.
+    /// A rollback journal beside a WAL-mode header: a layout the probe does not know.
     AmbiguousWal,
+    /// A `-wal` or `-shm` file exists beside the store. Reading a WAL database writes its
+    /// shared-memory index, so the probe does not open the database at all.
+    WalPresent,
     /// A competing writer holds a lock that blocks a read.
     Busy,
-    /// The file or its sidecars changed while the probe read an immutable view.
+    /// The file or a sidecar changed while the probe read an immutable view.
     ChangedDuringProbe,
 }
 
@@ -848,9 +851,16 @@ impl ProbeRefusal {
             ProbeRefusal::CorruptVersion => "corrupt_stored_version",
             ProbeRefusal::NewerVersion => "stored_version_newer",
             ProbeRefusal::AmbiguousWal => "ambiguous_wal",
+            ProbeRefusal::WalPresent => "wal_present",
             ProbeRefusal::Busy => "busy",
             ProbeRefusal::ChangedDuringProbe => "changed_during_probe",
         }
+    }
+}
+
+impl std::fmt::Display for ProbeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
     }
 }
 
@@ -1102,6 +1112,16 @@ fn core_verdicts(conn: &Connection, entries: &[&MigrationInventoryEntry]) -> Pro
                 .map(|row| &row[1])
                 .collect();
             match stored.as_slice() {
+                [] if match entry.feature {
+                    "jobs" => has_table(&tables, "jobs"),
+                    "voice_rooms" => ["voice_rooms", "voice_room_deputies"]
+                        .iter()
+                        .any(|name| has_table(&tables, name)),
+                    _ => false,
+                } =>
+                {
+                    Verdict::refused(ProbeRefusal::UnversionedSchema, None, latest)
+                }
                 [] => Verdict::new(ProbeStatus::Pending, Some(0), latest),
                 [Value::Integer(v)] => match u32::try_from(*v) {
                     Ok(v) => compare_version(v, latest, entry),
@@ -1208,13 +1228,15 @@ enum Journal {
     Wal,
 }
 
-/// Length and modification time of the file and of each sidecar, never their contents.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Snapshot {
+/// Opaque observation of a store: sizes, modification times and a main-file prefix digest.
+/// Equality is a change detector, not an exclusive lock or proof of filesystem identity.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProbeIdentity {
     files: [Option<(u64, Option<std::time::SystemTime>)>; 4],
+    header_digest: [u8; 32],
 }
 
-impl Snapshot {
+impl ProbeIdentity {
     const MAIN: usize = 0;
     const WAL: usize = 1;
     const SHM: usize = 2;
@@ -1232,7 +1254,8 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// `Ok(None)` when the file is missing. A directory or an unreadable entry is a refusal.
-fn snapshot(path: &Path) -> Probed<Option<Snapshot>> {
+fn snapshot(path: &Path) -> Probed<Option<ProbeIdentity>> {
+    use std::io::Read;
     let stat = |p: &Path| -> Probed<Option<(u64, Option<std::time::SystemTime>)>> {
         match std::fs::metadata(p) {
             Ok(meta) if meta.is_file() => Ok(Some((meta.len(), meta.modified().ok()))),
@@ -1244,13 +1267,20 @@ fn snapshot(path: &Path) -> Probed<Option<Snapshot>> {
     let Some(main) = stat(path)? else {
         return Ok(None);
     };
-    Ok(Some(Snapshot {
+    let mut prefix = Vec::with_capacity(4096);
+    std::fs::File::open(path)
+        .and_then(|file| file.take(4096).read_to_end(&mut prefix))
+        .map_err(|_| ProbeRefusal::Unreadable)?;
+    let mut header_digest = [0; 32];
+    header_digest.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, &prefix).as_ref());
+    Ok(Some(ProbeIdentity {
         files: [
             Some(main),
             stat(&sidecar(path, "-wal"))?,
             stat(&sidecar(path, "-shm"))?,
             stat(&sidecar(path, "-journal"))?,
         ],
+        header_digest,
     }))
 }
 
@@ -1275,7 +1305,8 @@ fn read_journal_mode(path: &Path, len: u64) -> Probed<Journal> {
 
 /// Connection that can neither create the file nor write it. With `immutable`, SQLite takes
 /// no locks and never touches a sidecar: a read-only handle on a WAL file would otherwise
-/// create `-wal` and `-shm`. Only use that when no log or index exists to be ignored.
+/// create or write `-wal` and `-shm`. Only use that when no log or index exists to be ignored;
+/// `read_store` checks that first.
 fn open_read_only(path: &Path, immutable: bool) -> Probed<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     if !immutable {
@@ -1319,60 +1350,88 @@ fn immutable_uri(path: &Path) -> Probed<String> {
     Ok(uri)
 }
 
+type IdentifiedVerdicts = (Option<ProbeIdentity>, Vec<Verdict>);
+
 /// Read every inventory row of `family` from the file, or `None` when it is missing.
 fn read_store(
     family: MigrationFamily,
     path: &Path,
     entries: &[&MigrationInventoryEntry],
-) -> Probed<Option<Vec<Verdict>>> {
+) -> Probed<Option<IdentifiedVerdicts>> {
+    // Before anything else, and even when the main file is missing: SQLite writes the
+    // shared-memory file when it reads a WAL database, so the store is never opened.
+    if sidecar_present(path)? {
+        return Err(ProbeRefusal::WalPresent);
+    }
     let Some(before) = snapshot(path)? else {
         return Ok(None);
     };
-    let mode = read_journal_mode(path, before.len(Snapshot::MAIN).unwrap_or(0))?;
-    let wal = before.len(Snapshot::WAL);
-    let shm = before.len(Snapshot::SHM);
-    let journal = before.len(Snapshot::JOURNAL);
-    let log_has_data = wal.is_some_and(|n| n > 0);
-    let ambiguous = match mode {
-        // A leftover log with no shared-memory index cannot be read without recovery,
-        // and recovery writes. A journal beside a WAL header is not a state we know.
-        Journal::Wal => (log_has_data && shm.is_none()) || journal.is_some_and(|n| n > 0),
-        // A log or index beside a rollback header, or beside no header at all.
-        Journal::Rollback | Journal::Empty => log_has_data || shm.is_some(),
-    };
-    if ambiguous {
+    // A sidecar that appeared after the check above is refused for the same reason.
+    if before.len(ProbeIdentity::WAL).is_some() || before.len(ProbeIdentity::SHM).is_some() {
+        return Err(ProbeRefusal::WalPresent);
+    }
+    let mode = read_journal_mode(path, before.len(ProbeIdentity::MAIN).unwrap_or(0))?;
+    let journal = before.len(ProbeIdentity::JOURNAL);
+    // A journal beside a WAL header is not a state we know.
+    if mode == Journal::Wal && journal.is_some_and(|n| n > 0) {
         return Err(ProbeRefusal::AmbiguousWal);
     }
-    // A WAL file with no log data and no index is quiescent: reading it as immutable
-    // creates nothing. Anything else goes through SQLite's own WAL reader, which creates
-    // nothing new because the sidecars already exist.
-    let immutable = mode == Journal::Wal && shm.is_none() && !log_has_data;
+    // With no log and no index, a WAL file can be read as an immutable view: SQLite takes
+    // no locks and creates nothing. Its own WAL reader would create `-wal` and `-shm`.
+    let immutable = mode == Journal::Wal;
     let conn = open_read_only(path, immutable)?;
     let verdicts = read_verdicts(&conn, family, entries)?;
     drop(conn);
-    if immutable && snapshot(path)?.as_ref() != Some(&before) {
-        // Without locks a writer could have raced the read; do not trust it.
+    let quiescent = journal.is_none();
+    if (quiescent || immutable) && snapshot(path)?.as_ref() != Some(&before) {
         return Err(ProbeRefusal::ChangedDuringProbe);
     }
-    Ok(Some(verdicts))
+    Ok(Some((quiescent.then_some(before), verdicts)))
+}
+
+/// Whether a `-wal` or `-shm` entry of any kind or size exists beside `path`. This looks at
+/// the directory entry only; it opens neither the store nor the sidecar.
+fn sidecar_present(path: &Path) -> Probed<bool> {
+    for suffix in ["-wal", "-shm"] {
+        match std::fs::symlink_metadata(sidecar(path, suffix)) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(ProbeRefusal::Unreadable),
+        }
+    }
+    Ok(false)
 }
 
 /// Classify the store at `path` as absent, current, pending or refused, per inventory row.
 ///
 /// Read-only: the file is opened without the create flag and without write access, a
 /// missing file stays missing, and the probe takes no write lock and runs no DDL. A
-/// competing writer's uncommitted work is not seen. It reports only family, feature,
+/// store with a `-wal` or `-shm` beside it is not opened at all and is refused as
+/// `wal_present`, even when it is current. It reports only family, feature,
 /// versions and the destructive bit, never the path or a stored value. A refusal for the
 /// whole file is repeated on each row; it never invents a version. Intended for disposable
 /// copies; no startup caller exists yet.
 #[allow(dead_code)] // No startup caller yet.
 pub fn probe(family: MigrationFamily, path: &Path) -> Vec<ProbeReport> {
+    probe_with_identity(family, path).1
+}
+
+/// Add a comparison token for an observed existing store without sidecars.
+/// No token is issued for an absent file, a file-level refusal or a store with sidecars.
+pub fn probe_with_identity(
+    family: MigrationFamily,
+    path: &Path,
+) -> (Option<ProbeIdentity>, Vec<ProbeReport>) {
     let entries: Vec<&MigrationInventoryEntry> = MIGRATION_INVENTORY
         .iter()
         .filter(|entry| entry.family == family)
         .collect();
+    let mut identity = None;
     let verdicts = match read_store(family, path, &entries) {
-        Ok(Some(verdicts)) if verdicts.len() == entries.len() => verdicts,
+        Ok(Some((observed, verdicts))) if verdicts.len() == entries.len() => {
+            identity = observed;
+            verdicts
+        }
         Ok(Some(_)) => {
             vec![Verdict::refused(ProbeRefusal::UnknownLayout, None, None); entries.len()]
         }
@@ -1385,7 +1444,7 @@ pub fn probe(family: MigrationFamily, path: &Path) -> Vec<ProbeReport> {
             .map(|e| Verdict::refused(reason, None, latest_u32(e)))
             .collect(),
     };
-    entries
+    let reports = entries
         .iter()
         .zip(verdicts)
         .map(|(entry, verdict)| ProbeReport {
@@ -1396,7 +1455,8 @@ pub fn probe(family: MigrationFamily, path: &Path) -> Vec<ProbeReport> {
             to: verdict.to,
             destructive: verdict.destructive,
         })
-        .collect()
+        .collect();
+    (identity, reports)
 }
 
 #[cfg(test)]
@@ -2065,6 +2125,10 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[path = "storage/voice_probe_tests.rs"]
+mod voice_probe_tests;
+
 /// Read-only probe tests. Every database is a synthetic file in a disposable directory; no
 /// real store is opened. Fixtures use raw SQL so no call here goes through the core runner.
 #[cfg(test)]
@@ -2619,24 +2683,74 @@ mod probe_tests {
 
     #[test]
     fn competing_immediate_writer_does_not_block_or_leak_uncommitted_version() {
-        for wal in [false, true] {
-            let dir = Scratch::new(if wal { "writer-wal" } else { "writer-journal" });
-            let writer = writer_with_uncommitted_bump(&dir.db(), wal);
-            let reports = probe(MigrationFamily::Core, &dir.db());
-            let activity = report(&reports, "activity");
-            assert_eq!(activity.status, ProbeStatus::Current, "wal={wal}");
-            assert_eq!(activity.from, Some(1), "wal={wal}");
-            // The writer still owns the lock: the probe never took or released it.
-            writer.execute_batch("COMMIT").unwrap();
-            let after = probe(MigrationFamily::Core, &dir.db());
-            let activity = report(&after, "activity");
-            assert_eq!(
-                activity.status,
-                refused(ProbeRefusal::NewerVersion),
-                "wal={wal}"
-            );
-            assert_eq!(activity.from, Some(2), "wal={wal}");
+        // A live WAL writer is covered by `live_wal_writer_is_refused_without_any_change`:
+        // reading a WAL database writes its shared-memory file, so it is never opened.
+        let dir = Scratch::new("writer-journal");
+        let writer = writer_with_uncommitted_bump(&dir.db(), false);
+        let reports = probe(MigrationFamily::Core, &dir.db());
+        let activity = report(&reports, "activity");
+        assert_eq!(activity.status, ProbeStatus::Current);
+        assert_eq!(activity.from, Some(1));
+        // The writer still owns the lock: the probe never took or released it.
+        writer.execute_batch("COMMIT").unwrap();
+        let after = probe(MigrationFamily::Core, &dir.db());
+        let activity = report(&after, "activity");
+        assert_eq!(activity.status, refused(ProbeRefusal::NewerVersion));
+        assert_eq!(activity.from, Some(2));
+    }
+
+    /// Name, length, modified time and bytes of every entry. Windows refuses to read a
+    /// `-shm` file while a transaction holds its lock; those bytes are `None`.
+    fn contents(dir: &Path) -> Vec<(String, u64, SystemTime, Option<Vec<u8>>)> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let meta = entry.metadata().unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    meta.len(),
+                    meta.modified().unwrap(),
+                    std::fs::read(entry.path()).ok(),
+                )
+            })
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    #[test]
+    fn live_wal_writer_is_refused_without_any_change() {
+        let dir = Scratch::new("writer-wal-refused");
+        let writer = writer_with_uncommitted_bump(&dir.db(), true);
+        assert_eq!(
+            names(&dir.0),
+            ["store.sqlite", "store.sqlite-shm", "store.sqlite-wal"],
+            "fixture must hold all three files"
+        );
+        let before = contents(&dir.0);
+        for family in [
+            MigrationFamily::Core,
+            MigrationFamily::Ticket,
+            MigrationFamily::ReactionRole,
+        ] {
+            all_refused(&probe(family, &dir.db()), ProbeRefusal::WalPresent);
         }
+        assert!(
+            contents(&dir.0) == before,
+            "bytes, mtimes or listing changed"
+        );
+        // A committed change does not make the sidecars harmless.
+        writer.execute_batch("COMMIT").unwrap();
+        let before = contents(&dir.0);
+        all_refused(
+            &probe(MigrationFamily::Core, &dir.db()),
+            ProbeRefusal::WalPresent,
+        );
+        assert!(
+            contents(&dir.0) == before,
+            "bytes, mtimes or listing changed"
+        );
     }
 
     #[test]
@@ -2663,7 +2777,7 @@ mod probe_tests {
         );
         let before = listing(&crashed.0);
         let reports = probe(MigrationFamily::Core, &crashed.db());
-        all_refused(&reports, ProbeRefusal::AmbiguousWal);
+        all_refused(&reports, ProbeRefusal::WalPresent);
         assert_eq!(listing(&crashed.0), before, "no sidecar may be created");
         drop(writer);
     }
@@ -2688,7 +2802,7 @@ mod probe_tests {
         let before = listing(&rollback.0);
         all_refused(
             &probe(MigrationFamily::Core, &rollback.db()),
-            ProbeRefusal::AmbiguousWal,
+            ProbeRefusal::WalPresent,
         );
         assert_eq!(listing(&rollback.0), before);
 
@@ -2711,7 +2825,7 @@ mod probe_tests {
         std::fs::write(&log, b"orphan log").unwrap();
         all_refused(
             &probe(MigrationFamily::ReactionRole, &empty.db()),
-            ProbeRefusal::AmbiguousWal,
+            ProbeRefusal::WalPresent,
         );
     }
 
@@ -2725,6 +2839,7 @@ mod probe_tests {
             ProbeRefusal::CorruptVersion,
             ProbeRefusal::NewerVersion,
             ProbeRefusal::AmbiguousWal,
+            ProbeRefusal::WalPresent,
             ProbeRefusal::Busy,
             ProbeRefusal::ChangedDuringProbe,
         ];
