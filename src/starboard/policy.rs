@@ -845,10 +845,75 @@ impl Observation {
     }
 }
 
+/// Stand-in id for the unseen source channel; never leaves [`observe_star_change`].
+const OBSERVED_ID: u64 = 1;
+
+fn ignored_outcome(reason: Reason) -> Observation {
+    match reason {
+        Reason::ModeOff | Reason::Ineligible(Ineligible::UnknownFacts | Ineligible::ZeroId) => {
+            Observation::RefuseFactsUnknown
+        }
+        Reason::Ineligible(Ineligible::Dm | Ineligible::Ticket | Ineligible::LogExcluded) => {
+            Observation::SkipPrivateSource
+        }
+        Reason::Ineligible(Ineligible::BoardChannel | Ineligible::ExcludedChannel) => {
+            Observation::SkipExcludedChannel
+        }
+    }
+}
+
 /// Observes one star reaction change and returns exactly one [`Observation`].
+///
+/// Reuses [`decide`] (which runs [`eligible`]) on the facts mapped onto the existing types, so
+/// eligibility, threshold and update rules are not restated. Precedence: scope refusal, then
+/// an unusable threshold, then opt-out, then the policy decision.
 #[allow(dead_code)] // attached to the shadow entry by a later card
-pub fn observe_star_change(_facts: StarChangeFacts) -> Observation {
-    Observation::RefuseFactsUnknown
+pub fn observe_star_change(facts: StarChangeFacts) -> Observation {
+    let settings = StarboardSettings {
+        mode: Mode::Shadow,
+        channel_id: None,
+        threshold: facts.threshold,
+        excluded_channel_ids: match facts.scope {
+            SourceScope::Excluded => vec![OBSERVED_ID],
+            _ => Vec::new(),
+        },
+    };
+    let channel = ChannelFacts {
+        channel_id: OBSERVED_ID,
+        category_id: None,
+        parent_channel_id: None,
+        is_dm: false,
+        is_ticket: false,
+        is_log_excluded: facts.scope == SourceScope::Private,
+        is_unknown: facts.scope == SourceScope::Unknown,
+    };
+    // `decide` reads only the state and the shown count of a row.
+    let row = facts.board_copy.map(|shown| Row {
+        state: RowState::Posted,
+        board_message: None,
+        count: shown,
+    });
+    let event = Event::StarsChanged { count: facts.stars };
+    let decision = decide(event, row.as_ref(), &settings, channel);
+    if let Decision::Ignore(reason) = decision {
+        return ignored_outcome(reason);
+    }
+    if !(MIN_THRESHOLD..=MAX_THRESHOLD).contains(&facts.threshold) {
+        return Observation::RefuseFactsUnknown;
+    }
+    if facts.author_opted_out {
+        return Observation::SkipOptedOut;
+    }
+    match decision {
+        Decision::Post => Observation::WouldPost,
+        Decision::UpdateCount(_) => Observation::WouldUpdate,
+        Decision::NoAction if facts.board_copy.is_some() => Observation::SkipNoChange,
+        Decision::NoAction => Observation::SkipBelowThreshold,
+        // A star change cannot produce these; ignored decisions returned above. Fail closed.
+        Decision::Ignore(_) | Decision::RemovePostAndRow | Decision::MarkRemovedByStaff => {
+            Observation::RefuseFactsUnknown
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2734,7 +2799,6 @@ mod observation_tests {
         facts(S::Public, stars, board_copy)
     }
 
-    /// Asserts `want` for every star count and copy state of one scope and opt-out value.
     fn assert_always(scope: S, opted_out: bool, want: O) {
         for stars in [0, 2, 3, 50] {
             for copy in [None, Some(3)] {
@@ -2765,13 +2829,15 @@ mod observation_tests {
     }
 
     #[test]
-    fn observation_private_source_is_skipped() {
+    fn observation_private_source_is_skipped_even_when_opted_out() {
         assert_always(S::Private, false, O::SkipPrivateSource);
+        assert_always(S::Private, true, O::SkipPrivateSource);
     }
 
     #[test]
-    fn observation_excluded_channel_is_skipped() {
+    fn observation_excluded_channel_is_skipped_even_when_opted_out() {
         assert_always(S::Excluded, false, O::SkipExcludedChannel);
+        assert_always(S::Excluded, true, O::SkipExcludedChannel);
     }
 
     #[test]
@@ -2783,12 +2849,6 @@ mod observation_tests {
     fn observation_unknown_facts_are_refused_even_when_opted_out() {
         assert_always(S::Unknown, false, O::RefuseFactsUnknown);
         assert_always(S::Unknown, true, O::RefuseFactsUnknown);
-    }
-
-    #[test]
-    fn observation_scope_refusal_outranks_opt_out() {
-        assert_always(S::Private, true, O::SkipPrivateSource);
-        assert_always(S::Excluded, true, O::SkipExcludedChannel);
     }
 
     #[test]
@@ -2851,7 +2911,7 @@ mod observation_tests {
 
     #[test]
     fn observation_codes_are_stable_and_carry_no_values() {
-        let codes: Vec<&str> = O::ALL.iter().map(|o| o.code()).collect();
+        let codes = O::ALL.map(O::code);
         let want = [
             "would_post",
             "would_update",
