@@ -3,13 +3,13 @@
 //!
 //! The adapter turns a plain snapshot of what a cache holds about its guilds into the
 //! [`policy::Facts`] of ONE home guild, and one pure tick threads the shadow memory
-//! through [`shadow::simulate`] with those facts. It is the data half of a later
-//! runtime: it reads nothing, calls nothing and nothing calls it yet.
+//! through [`shadow::simulate`] with those facts. [`SerenitySnapshotSource`] builds
+//! that snapshot from the gateway cache; the fact and tick functions stay pure.
 //!
 //! The rules:
-//! * Cache only. The input is a plain value the caller built from a cache it already
-//!   holds. There is no serenity type, no HTTP call, no port, no clock read and no
-//!   file or environment read here; `now` comes in with the call.
+//! * Cache only. The source holds only the cache and the home id, not a Serenity
+//!   context or HTTP client. No clock, file or environment read is needed to make a
+//!   snapshot; `now` comes in with the tick.
 //! * A count that is unknown or incomplete is `None`, never zero. A known zero stays
 //!   `Some(0)`.
 //! * Only the home guild is read. Another guild in the snapshot never reaches the facts.
@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use serenity::all::{Cache, GuildId};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -307,20 +308,80 @@ pub trait SnapshotSource: Send + Sync + 'static {
 
 /// Snapshot source scoped to the configured home guild in the gateway cache.
 pub struct SerenitySnapshotSource {
-    cache: Arc<serenity::all::Cache>,
+    cache: Arc<Cache>,
     home: u64,
 }
 
 impl SerenitySnapshotSource {
-    pub fn new(cache: Arc<serenity::all::Cache>, home: u64) -> Self {
+    /// Uses the existing gateway cache. A zero home id always yields a cache miss.
+    pub fn new(cache: Arc<Cache>, home: u64) -> Self {
         Self { cache, home }
     }
 }
 
 impl SnapshotSource for SerenitySnapshotSource {
     fn snapshot(&self) -> CacheSnapshot {
-        // Fail closed until the converter is implemented.
-        CacheSnapshot::default()
+        if self.home == 0 {
+            return CacheSnapshot::default();
+        }
+
+        let id = GuildId::new(self.home);
+        let unavailable = || {
+            CacheSnapshot::from_guilds(vec![CachedGuild {
+                id: self.home,
+                ..CachedGuild::default()
+            }])
+        };
+        if self.cache.unavailable_guilds().get(&id).is_some() {
+            return unavailable();
+        }
+        let Some(guild) = self.cache.guild(id) else {
+            return CacheSnapshot::default();
+        };
+        if guild.unavailable {
+            return unavailable();
+        }
+
+        // Read the totals and member map from the same cache view. On a mismatch,
+        // do not scan members or publish counts from the subset we have.
+        let cached_members = u64::try_from(guild.members.len()).ok();
+        let complete = cached_members == Some(guild.member_count);
+        let mut holders: BTreeMap<_, _> = guild
+            .roles
+            .keys()
+            .map(|role| (role.get(), complete.then_some(0)))
+            .collect();
+        let cached_bots = complete.then(|| {
+            let mut bots = 0;
+            for member in guild.members.values() {
+                bots += u64::from(member.user.bot);
+                for role in &member.roles {
+                    if let Some(Some(count)) = holders.get_mut(&role.get()) {
+                        *count += 1;
+                    }
+                }
+            }
+            // The guild-wide role is implicit in Discord member role lists.
+            if let Some(count) = holders.get_mut(&self.home) {
+                *count = Some(guild.member_count);
+            }
+            bots
+        });
+        let roles = holders
+            .into_iter()
+            .map(|(id, holders)| CachedRole { id, holders })
+            .collect();
+        CacheSnapshot::from_guilds(vec![CachedGuild {
+            id: self.home,
+            available: true,
+            member_count: Some(guild.member_count),
+            cached_members,
+            cached_bots,
+            roles,
+            boost_count: guild.premium_subscription_count,
+            // The guild channel map excludes threads, which are cached separately.
+            channel_count: u64::try_from(guild.channels.len()).ok(),
+        }])
     }
 }
 
