@@ -765,6 +765,92 @@ pub fn render_post(source: SourceFacts, count: u32, jump_url: &str) -> PostPlan 
 // Tests
 // ---------------------------------------------------------------------------
 
+// 6. Shadow observation outcome
+
+/// Caller-resolved visibility of the source channel of one star reaction change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceScope {
+    /// Positively known public channel that is not excluded.
+    Public,
+    /// Private source (direct message, ticket or log-excluded channel).
+    Private,
+    /// Channel, category or parent listed in `STARBOARD_EXCLUDED_CHANNEL_IDS`.
+    Excluded,
+    /// The caller could not resolve the channel or privacy facts (fail closed).
+    Unknown,
+}
+
+/// Typed facts of one star reaction change. Plain values only: no id, name or content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StarChangeFacts {
+    /// Resolved visibility of the source channel.
+    pub scope: SourceScope,
+    /// Current distinct valid star count after the change (see [`count_stars`]).
+    pub stars: u32,
+    /// Configured threshold (`MIN_THRESHOLD..=MAX_THRESHOLD`).
+    pub threshold: u32,
+    /// `None` when no board copy exists, else the star count the copy currently shows.
+    pub board_copy: Option<u32>,
+    /// True when the message author has opted out of the starboard.
+    pub author_opted_out: bool,
+}
+
+/// The one outcome of observing a star reaction change; never carries an id or content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Observation {
+    /// The live policy would post the message to the board.
+    WouldPost,
+    /// The live policy would update the count on the board copy. A drop below the threshold
+    /// also lands here: [`decide`] never removes a board post on a star drop.
+    WouldUpdate,
+    /// No copy exists and the count is below the threshold.
+    SkipBelowThreshold,
+    /// A copy exists and already shows the current count.
+    SkipNoChange,
+    /// The source channel is excluded.
+    SkipExcludedChannel,
+    /// The source is private.
+    SkipPrivateSource,
+    /// The author opted out.
+    SkipOptedOut,
+    /// Facts were unknown or unusable, so nothing was decided (fail closed).
+    RefuseFactsUnknown,
+}
+
+impl Observation {
+    /// Every outcome, in report order.
+    pub const ALL: [Observation; 8] = [
+        Observation::WouldPost,
+        Observation::WouldUpdate,
+        Observation::SkipBelowThreshold,
+        Observation::SkipNoChange,
+        Observation::SkipExcludedChannel,
+        Observation::SkipPrivateSource,
+        Observation::SkipOptedOut,
+        Observation::RefuseFactsUnknown,
+    ];
+
+    /// Stable machine-readable reason code for the shadow report.
+    pub fn code(self) -> &'static str {
+        match self {
+            Observation::WouldPost => "would_post",
+            Observation::WouldUpdate => "would_update",
+            Observation::SkipBelowThreshold => "skip:below_threshold",
+            Observation::SkipNoChange => "skip:no_change",
+            Observation::SkipExcludedChannel => "skip:excluded_channel",
+            Observation::SkipPrivateSource => "skip:private_source",
+            Observation::SkipOptedOut => "skip:opted_out",
+            Observation::RefuseFactsUnknown => "refuse:facts_unknown",
+        }
+    }
+}
+
+/// Observes one star reaction change and returns exactly one [`Observation`].
+#[allow(dead_code)] // attached to the shadow entry by a later card
+pub fn observe_star_change(_facts: StarChangeFacts) -> Observation {
+    Observation::RefuseFactsUnknown
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2625,5 +2711,158 @@ mod more_tests {
         assert!(!format!("{d:?}").contains("3001"));
         let err = eligible(f, &s).unwrap_err();
         assert!(!format!("{err:?} {err}").contains("3001"));
+    }
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    use Observation as O;
+    use SourceScope as S;
+
+    fn facts(scope: S, stars: u32, board_copy: Option<u32>) -> StarChangeFacts {
+        StarChangeFacts {
+            scope,
+            stars,
+            threshold: 3,
+            board_copy,
+            author_opted_out: false,
+        }
+    }
+
+    fn public(stars: u32, board_copy: Option<u32>) -> StarChangeFacts {
+        facts(S::Public, stars, board_copy)
+    }
+
+    /// Asserts `want` for every star count and copy state of one scope and opt-out value.
+    fn assert_always(scope: S, opted_out: bool, want: O) {
+        for stars in [0, 2, 3, 50] {
+            for copy in [None, Some(3)] {
+                let f = StarChangeFacts {
+                    author_opted_out: opted_out,
+                    ..facts(scope, stars, copy)
+                };
+                assert_eq!(observe_star_change(f), want, "{stars} {copy:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn observation_threshold_crossing_posts_only_at_the_threshold() {
+        assert_eq!(observe_star_change(public(2, None)), O::SkipBelowThreshold);
+        assert_eq!(observe_star_change(public(3, None)), O::WouldPost);
+        assert_eq!(observe_star_change(public(4, None)), O::WouldPost);
+    }
+
+    #[test]
+    fn observation_reversal_below_threshold_updates_and_never_removes() {
+        for stars in 0..3 {
+            let got = observe_star_change(public(stars, Some(3)));
+            assert_eq!(got, O::WouldUpdate, "stars {stars}");
+            assert!(!got.code().contains("remove"));
+        }
+        assert_eq!(observe_star_change(public(3, Some(3))), O::SkipNoChange);
+    }
+
+    #[test]
+    fn observation_private_source_is_skipped() {
+        assert_always(S::Private, false, O::SkipPrivateSource);
+    }
+
+    #[test]
+    fn observation_excluded_channel_is_skipped() {
+        assert_always(S::Excluded, false, O::SkipExcludedChannel);
+    }
+
+    #[test]
+    fn observation_opted_out_author_is_skipped_below_and_above_the_threshold() {
+        assert_always(S::Public, true, O::SkipOptedOut);
+    }
+
+    #[test]
+    fn observation_unknown_facts_are_refused_even_when_opted_out() {
+        assert_always(S::Unknown, false, O::RefuseFactsUnknown);
+        assert_always(S::Unknown, true, O::RefuseFactsUnknown);
+    }
+
+    #[test]
+    fn observation_scope_refusal_outranks_opt_out() {
+        assert_always(S::Private, true, O::SkipPrivateSource);
+        assert_always(S::Excluded, true, O::SkipExcludedChannel);
+    }
+
+    #[test]
+    fn observation_unusable_threshold_is_refused() {
+        for threshold in [0, 1, MAX_THRESHOLD + 1, u32::MAX] {
+            let f = StarChangeFacts {
+                threshold,
+                ..public(u32::MAX, None)
+            };
+            assert_eq!(observe_star_change(f), O::RefuseFactsUnknown);
+        }
+    }
+
+    #[test]
+    fn observation_public_scope_agrees_with_decide_for_every_threshold() {
+        let channel = ChannelFacts {
+            channel_id: 1_001,
+            category_id: None,
+            parent_channel_id: None,
+            is_dm: false,
+            is_ticket: false,
+            is_log_excluded: false,
+            is_unknown: false,
+        };
+        for threshold in MIN_THRESHOLD..=MAX_THRESHOLD {
+            let settings = StarboardSettings {
+                mode: Mode::Shadow,
+                channel_id: Some(9_001),
+                threshold,
+                excluded_channel_ids: Vec::new(),
+            };
+            for stars in [0, threshold - 1, threshold, threshold + 1] {
+                for copy in [None, Some(0), Some(threshold), Some(threshold + 1)] {
+                    let row = copy.map(|count| Row {
+                        state: RowState::Posted,
+                        board_message: Some(7),
+                        count,
+                    });
+                    let event = Event::StarsChanged { count: stars };
+                    let expect = match decide(event, row.as_ref(), &settings, channel) {
+                        Decision::Post => O::WouldPost,
+                        Decision::UpdateCount(_) => O::WouldUpdate,
+                        Decision::NoAction if copy.is_some() => O::SkipNoChange,
+                        Decision::NoAction => O::SkipBelowThreshold,
+                        other => panic!("unexpected {other:?}"),
+                    };
+                    let f = StarChangeFacts {
+                        threshold,
+                        ..public(stars, copy)
+                    };
+                    assert_eq!(
+                        observe_star_change(f),
+                        expect,
+                        "{threshold} {stars} {copy:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn observation_codes_are_stable_and_carry_no_values() {
+        let codes: Vec<&str> = O::ALL.iter().map(|o| o.code()).collect();
+        let want = [
+            "would_post",
+            "would_update",
+            "skip:below_threshold",
+            "skip:no_change",
+            "skip:excluded_channel",
+            "skip:private_source",
+            "skip:opted_out",
+            "refuse:facts_unknown",
+        ];
+        assert_eq!(codes, want);
+        assert!(codes.iter().all(|c| !c.bytes().any(|b| b.is_ascii_digit())));
     }
 }
