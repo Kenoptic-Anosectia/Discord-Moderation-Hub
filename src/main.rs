@@ -29,6 +29,7 @@ mod role_menus;
 mod roles;
 mod safeword;
 mod settings;
+mod shadow_report;
 mod starboard;
 mod statdocks;
 mod statroles;
