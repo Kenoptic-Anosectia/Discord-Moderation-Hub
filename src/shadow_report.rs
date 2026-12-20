@@ -1,128 +1,27 @@
 #![allow(dead_code)]
-
 use std::io::Write;
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const SECS_PER_DAY: u64 = 86_400;
+const DAY: u64 = 86_400;
 pub const SINK_FAILURE_HEALTH_LINE: &str = "shadow_health code=report_sink_failed";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Feature {
-    StatDocks = 0,
-    Logger = 1,
-    LogRouting = 2,
-    Welcome = 3,
-    JoinRoles = 4,
-    VoiceRooms = 5,
-    Flash = 6,
-    Safeword = 7,
-    ReactionRoles = 8,
-    Bump = 9,
-    Activity = 10,
-    Levels = 11,
-}
-
-impl Feature {
-    pub const COUNT: usize = 12;
-    pub const ALL: [Self; Self::COUNT] = [
-        Self::StatDocks,
-        Self::Logger,
-        Self::LogRouting,
-        Self::Welcome,
-        Self::JoinRoles,
-        Self::VoiceRooms,
-        Self::Flash,
-        Self::Safeword,
-        Self::ReactionRoles,
-        Self::Bump,
-        Self::Activity,
-        Self::Levels,
-    ];
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::StatDocks => "statdocks",
-            Self::Logger => "logger",
-            Self::LogRouting => "log_routing",
-            Self::Welcome => "welcome",
-            Self::JoinRoles => "join_roles",
-            Self::VoiceRooms => "voice_rooms",
-            Self::Flash => "flash",
-            Self::Safeword => "safeword",
-            Self::ReactionRoles => "reaction_roles",
-            Self::Bump => "bump",
-            Self::Activity => "activity",
-            Self::Levels => "levels",
+macro_rules! code_enum {
+    ($n:ident, $k:expr; $($v:ident => $c:expr),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        pub enum $n { $($v),+ }
+        impl $n {
+            pub const COUNT: usize = $k;
+            pub const ALL: [Self; $k] = [$(Self::$v),+];
+            pub fn code(self) -> &'static str { match self { $(Self::$v => $c),+ } }
         }
-    }
+    };
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Outcome {
-    Would = 0,
-    Skip = 1,
-    Refuse = 2,
-    Error = 3,
-}
-impl Outcome {
-    pub const COUNT: usize = 4;
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Reason {
-    BudgetCapped = 0,
-    CacheIncomplete = 1,
-    ConfigRefused = 2,
-    Excluded = 3,
-    FactsUnknown = 4,
-    ObserverFailed = 5,
-    PolicySkip = 6,
-    Unchanged = 7,
-    WouldAct = 8,
-    WouldCreate = 9,
-    WouldGrant = 10,
-    WouldPost = 11,
-    WouldRename = 12,
-}
-impl Reason {
-    pub const COUNT: usize = 13;
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::BudgetCapped => "budget_capped",
-            Self::CacheIncomplete => "cache_incomplete",
-            Self::ConfigRefused => "config_refused",
-            Self::Excluded => "excluded",
-            Self::FactsUnknown => "facts_unknown",
-            Self::ObserverFailed => "observer_failed",
-            Self::PolicySkip => "policy_skip",
-            Self::Unchanged => "unchanged",
-            Self::WouldAct => "would_act",
-            Self::WouldCreate => "would_create",
-            Self::WouldGrant => "would_grant",
-            Self::WouldPost => "would_post",
-            Self::WouldRename => "would_rename",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RefuseCause {
-    ConfigInvalid,
-    PreflightFailed,
-    PrivacyScopeMissing,
-}
-impl RefuseCause {
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::ConfigInvalid => "config_invalid",
-            Self::PreflightFailed => "preflight_failed",
-            Self::PrivacyScopeMissing => "privacy_scope_missing",
-        }
-    }
-}
+code_enum!(Feature, 12; StatDocks => "statdocks", Logger => "logger", LogRouting => "log_routing", Welcome => "welcome", JoinRoles => "join_roles", VoiceRooms => "voice_rooms", Flash => "flash", Safeword => "safeword", ReactionRoles => "reaction_roles", Bump => "bump", Activity => "activity", Levels => "levels");
+code_enum!(Outcome, 4; Would => "would", Skip => "skip", Refuse => "refuse", Error => "error");
+code_enum!(Reason, 12; BudgetCapped => "budget_capped", CacheIncomplete => "cache_incomplete", ConfigRefused => "config_refused", Excluded => "excluded", FactsUnknown => "facts_unknown", ObserverFailed => "observer_failed", PolicySkip => "policy_skip", Unchanged => "unchanged", WouldAct => "would_act", WouldGrant => "would_grant", WouldPost => "would_post", WouldRename => "would_rename");
+code_enum!(RefuseCause, 3; ConfigInvalid => "config_invalid", PreflightFailed => "preflight_failed", PrivacyScopeMissing => "privacy_scope_missing");
+code_enum!(Coverage, 3; Complete => "complete", Partial => "partial", Gap => "gap");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeatureState {
@@ -131,262 +30,334 @@ pub enum FeatureState {
     Unsupported,
     Refused(RefuseCause),
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Coverage {
-    Complete,
-    Partial,
-    Gap,
-}
-
-pub trait Clock: Send + Sync {
-    fn now_utc_secs(&self) -> u64;
-    fn now_mono_millis(&self) -> u64;
-}
-
-pub struct SystemClock;
-impl Clock for SystemClock {
-    fn now_utc_secs(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
-    }
-    fn now_mono_millis(&self) -> u64 {
-        0
+impl FeatureState {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Observing => "observing",
+            Self::Off => "off",
+            Self::Unsupported => "unsupported",
+            Self::Refused(_) => "refused",
+        }
     }
 }
-
-pub trait ReportSink: Send + Sync {
-    fn emit_stdout(&mut self, line: &str) -> Result<(), ()>;
-    fn emit_stderr(&mut self, line: &str);
+pub fn system_clock() -> (u64, u64) {
+    static E: OnceLock<Instant> = OnceLock::new();
+    let u = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    (u, E.get_or_init(Instant::now).elapsed().as_millis() as u64)
 }
-
-pub struct StdoutSink;
-impl ReportSink for StdoutSink {
-    fn emit_stdout(&mut self, line: &str) -> Result<(), ()> {
-        let mut out = std::io::stdout().lock();
-        writeln!(out, "{line}").map_err(|_| ())
-    }
-    fn emit_stderr(&mut self, line: &str) {
-        let _ = writeln!(std::io::stderr().lock(), "{line}");
+pub fn stdout_sink(stderr: bool, l: &str) -> bool {
+    if stderr {
+        let _ = writeln!(std::io::stderr().lock(), "{l}");
+        true
+    } else {
+        writeln!(std::io::stdout().lock(), "{l}").is_ok()
     }
 }
 
-pub struct ShadowReport<C: Clock, S: ReportSink> {
-    _clock: C,
-    _sink: Mutex<S>,
+type Counters = ([u64; 4], [u64; Reason::COUNT]);
+type Clk = Box<dyn Fn() -> (u64, u64) + Send + Sync>;
+type Snk = Box<dyn FnMut(bool, &str) -> bool + Send>;
+struct Inner {
+    clock: Clk,
+    sink: Snk,
+    secs: u64,
+    st: [FeatureState; 12],
+    wins: [[Counters; 12]; 2],
+    iv: u64,
+    dl: u64,
+    day: u64,
+    cov: [Coverage; 2],
+    stop: bool,
 }
+pub struct ShadowReport(Mutex<Inner>);
 
-impl<C: Clock, S: ReportSink> ShadowReport<C, S> {
-    pub fn new(clock: C, sink: S, _interval_secs: u64) -> Result<Self, &'static str> {
-        Ok(Self {
-            _clock: clock,
-            _sink: Mutex::new(sink),
-        })
+impl ShadowReport {
+    pub fn new(
+        clock: impl Fn() -> (u64, u64) + Send + Sync + 'static,
+        sink: impl FnMut(bool, &str) -> bool + Send + 'static,
+        secs: u64,
+    ) -> Result<Self, &'static str> {
+        if !(60..=3600).contains(&secs) {
+            return Err("shadow_interval_invalid");
+        }
+        let (u, m) = clock();
+        Ok(Self(Mutex::new(Inner {
+            clock: Box::new(clock),
+            sink: Box::new(sink),
+            secs,
+            st: [FeatureState::Off; 12],
+            wins: [[([0; 4], [0; 12]); 12]; 2],
+            iv: u,
+            dl: m.saturating_add(secs * 1000),
+            day: u / DAY,
+            cov: [Coverage::Complete, Coverage::Partial],
+            stop: false,
+        })))
     }
-    pub fn set_state(&self, _feature: Feature, _state: FeatureState) {}
-    pub fn record(&self, _feature: Feature, _outcome: Outcome, _reason: Reason) {}
-    pub fn mark_gap(&self) {}
-    pub fn tick(&self) {}
-    pub fn stop(&self) {}
+    fn act(&self, f: impl FnOnce(&mut Inner)) {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.stop {
+            f(&mut g);
+        }
+    }
+    pub fn set_state(&self, f: Feature, s: FeatureState) {
+        self.act(|g| {
+            let c = match (std::mem::replace(&mut g.st[f as usize], s), s) {
+                (p, FeatureState::Refused(x)) if p != s => x.code(),
+                (FeatureState::Refused(_), FeatureState::Observing) => "recovered",
+                _ => return,
+            };
+            let (ts, fc, sc) = (fmt_ts((g.clock)().0), f.code(), s.code());
+            emit(
+                g,
+                &format!("shadow_state utc={ts} feature={fc} state={sc} cause={c}"),
+            );
+        });
+    }
+    pub fn record(&self, f: Feature, o: Outcome, r: Reason) {
+        self.act(|g| {
+            check_day(g, (g.clock)().0);
+            for w in 0..2 {
+                let c = &mut g.wins[w][f as usize];
+                for slot in [&mut c.0[o as usize], &mut c.1[r as usize]] {
+                    if *slot == u64::MAX {
+                        g.cov[w] = g.cov[w].max(Coverage::Partial);
+                    } else {
+                        *slot += 1;
+                    }
+                }
+            }
+        });
+    }
+    pub fn mark_gap(&self) {
+        self.act(|g| g.cov = [Coverage::Gap; 2]);
+    }
+    pub fn tick(&self) {
+        self.act(|g| {
+            let (u, m) = (g.clock)();
+            if m > g.dl.saturating_add(g.secs * 1000) {
+                g.cov = [Coverage::Gap; 2];
+            }
+            if !check_day(g, u) {
+                flush(g, 0, g.cov[0]);
+                g.iv = u;
+                g.cov[0] = Coverage::Complete;
+            }
+            g.dl = m.saturating_add(g.secs * 1000);
+        });
+    }
+    pub fn stop(&self) {
+        self.act(|g| {
+            flush(g, 0, g.cov[0].max(Coverage::Partial));
+            flush(g, 1, g.cov[1].max(Coverage::Partial));
+            g.stop = true;
+        });
+    }
+}
+fn check_day(g: &mut Inner, u: u64) -> bool {
+    if u < g.iv {
+        g.cov = [Coverage::Gap; 2];
+    }
+    if u / DAY <= g.day {
+        return false;
+    }
+    if u / DAY > g.day + 1 {
+        g.cov[1] = Coverage::Gap;
+    }
+    flush(g, 0, g.cov[0]);
+    flush(g, 1, g.cov[1]);
+    g.day = u / DAY;
+    g.cov = [Coverage::Complete; 2];
+    g.iv = u;
+    true
+}
+fn emit(g: &mut Inner, l: &str) {
+    if !g.stop && !(g.sink)(false, l) {
+        (g.sink)(true, SINK_FAILURE_HEALTH_LINE);
+        g.stop = true;
+    }
+}
+fn flush(g: &mut Inner, w: usize, cov: Coverage) {
+    let ts = fmt_ts(if w == 0 { g.iv } else { g.day * DAY });
+    let hdr = if w == 0 {
+        format!("shadow_interval utc={ts}")
+    } else {
+        format!("shadow_daily date={}", &ts[..10])
+    };
+    for f in Feature::ALL {
+        let (c, st) = (g.wins[w][f as usize], g.st[f as usize]);
+        let seen = c.0.iter().fold(0u64, |a, &x| a.saturating_add(x));
+        let rs: Vec<_> = Reason::ALL
+            .into_iter()
+            .filter(|r| c.1[*r as usize] > 0)
+            .map(|r| format!("{}:{}", r.code(), c.1[r as usize]))
+            .collect();
+        let rs = if rs.is_empty() {
+            "none".into()
+        } else {
+            rs.join(",")
+        };
+        let cause = if let (0, FeatureState::Refused(r)) = (w, st) {
+            format!(" cause={}", r.code())
+        } else {
+            String::new()
+        };
+        let (fc, sc, cc, o) = (f.code(), st.code(), cov.code(), c.0);
+        emit(g, &format!("{hdr} feature={fc} state={sc}{cause} seen={seen} would={} skip={} refuse={} error={} reasons={rs} coverage={cc}", o[0], o[1], o[2], o[3]));
+    }
+    g.wins[w] = [([0; 4], [0; 12]); 12];
+}
+fn fmt_ts(secs: u64) -> String {
+    let z = (secs / DAY) as i64 + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097) as u64);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let (d, y, s) = (
+        doy - (153 * mp + 2) / 5 + 1,
+        yoe as i64 + era * 400 + i64::from(m <= 2),
+        secs % DAY,
+    );
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        s / 3600,
+        (s % 3600) / 60,
+        s % 60
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-    struct FakeClock {
-        utc: AtomicU64,
-        mono: AtomicU64,
-    }
-    impl FakeClock {
-        fn new(utc: u64, mono: u64) -> Self {
-            Self {
-                utc: AtomicU64::new(utc),
-                mono: AtomicU64::new(mono),
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+        Arc,
+    };
+    type Log = Mutex<Vec<String>>;
+    type Fake = (AtomicU64, AtomicU64, AtomicBool, Log, Log);
+    fn mk(u: u64, s: u64) -> (Arc<ShadowReport>, Arc<Fake>) {
+        let h = Arc::new((
+            AtomicU64::new(u),
+            AtomicU64::new(1_000),
+            AtomicBool::default(),
+            Log::default(),
+            Log::default(),
+        ));
+        let (c, k) = (Arc::clone(&h), Arc::clone(&h));
+        let snk = move |e: bool, l: &str| {
+            if !e && k.2.load(SeqCst) {
+                return false;
             }
-        }
-        fn advance(&self, secs: u64) {
-            self.utc.fetch_add(secs, Ordering::SeqCst);
-            self.mono.fetch_add(secs * 1000, Ordering::SeqCst);
-        }
+            (if e { &k.4 } else { &k.3 }).lock().unwrap().push(l.into());
+            true
+        };
+        (
+            Arc::new(
+                ShadowReport::new(move || (c.0.load(SeqCst), c.1.load(SeqCst)), snk, s).unwrap(),
+            ),
+            h,
+        )
     }
-    impl Clock for FakeClock {
-        fn now_utc_secs(&self) -> u64 {
-            self.utc.load(Ordering::SeqCst)
-        }
-        fn now_mono_millis(&self) -> u64 {
-            self.mono.load(Ordering::SeqCst)
-        }
-    }
-
-    #[derive(Clone, Default)]
-    struct RecordingSink {
-        stdout: Arc<Mutex<Vec<String>>>,
-        stderr: Arc<Mutex<Vec<String>>>,
-        fail_stdout: Arc<AtomicBool>,
-    }
-    impl ReportSink for RecordingSink {
-        fn emit_stdout(&mut self, line: &str) -> Result<(), ()> {
-            if self.fail_stdout.load(Ordering::SeqCst) {
-                return Err(());
-            }
-            self.stdout.lock().unwrap().push(line.to_string());
-            Ok(())
-        }
-        fn emit_stderr(&mut self, line: &str) {
-            self.stderr.lock().unwrap().push(line.to_string());
-        }
-    }
-
-    #[test]
-    fn idle_emits_one_row_per_feature() {
-        let clock = FakeClock::new(1_700_000_000, 1_000);
-        let sink = RecordingSink::default();
-        let out = sink.stdout.clone();
-        let rep = ShadowReport::new(clock, sink, 900).unwrap();
-        rep.set_state(Feature::StatDocks, FeatureState::Observing);
-        rep.set_state(Feature::Levels, FeatureState::Off);
-        rep.set_state(Feature::Bump, FeatureState::Unsupported);
-        rep.tick();
-        let lines = out.lock().unwrap();
-        let iv: Vec<&String> = lines
-            .iter()
-            .filter(|l| l.starts_with("shadow_interval "))
-            .collect();
-        assert_eq!(iv.len(), Feature::COUNT);
-        assert!(iv
-            .iter()
-            .any(|l| l.contains("feature=statdocks state=observing seen=0")));
-        assert!(iv
-            .iter()
-            .any(|l| l.contains("feature=levels state=off seen=0")));
-        assert!(iv
-            .iter()
-            .any(|l| l.contains("feature=bump state=unsupported seen=0")));
-    }
-
-    #[test]
-    fn mixed_codes_reconcile_with_seen_and_sorted_reasons() {
-        let clock = FakeClock::new(1_700_000_000, 1_000);
-        let sink = RecordingSink::default();
-        let out = sink.stdout.clone();
-        let rep = ShadowReport::new(clock, sink, 900).unwrap();
-        rep.set_state(Feature::StatDocks, FeatureState::Observing);
-        rep.record(Feature::StatDocks, Outcome::Would, Reason::WouldRename);
-        rep.record(Feature::StatDocks, Outcome::Would, Reason::WouldRename);
-        rep.record(Feature::StatDocks, Outcome::Skip, Reason::Unchanged);
-        rep.record(Feature::StatDocks, Outcome::Refuse, Reason::CacheIncomplete);
-        rep.record(Feature::StatDocks, Outcome::Error, Reason::ObserverFailed);
-        rep.tick();
-        let lines = out.lock().unwrap();
-        let row = lines
-            .iter()
-            .find(|l| l.contains("shadow_interval ") && l.contains("feature=statdocks"))
-            .unwrap();
+    fn chk(v: &Log, p: &str, c: &str) {
         assert!(
-            row.contains("seen=5 would=2 skip=1 refuse=1 error=1"),
-            "{row}"
-        );
-        assert!(
-            row.contains("reasons=cache_incomplete:1,observer_failed:1,unchanged:1,would_rename:2"),
-            "{row}"
+            v.lock()
+                .unwrap()
+                .iter()
+                .any(|x| x.starts_with(p) && x.contains(c)),
+            "{p} :: {c}"
         );
     }
-
     #[test]
-    fn midnight_splits_utc_day_rollup_and_stop_flushes_partial() {
-        // 2023-11-14T23:55:00Z = 1_700_006_100
-        let clock = FakeClock::new(1_700_006_100, 1_000);
-        let sink = RecordingSink::default();
-        let out = sink.stdout.clone();
-        let rep = ShadowReport::new(clock, sink, 900).unwrap();
-        rep.set_state(Feature::StatDocks, FeatureState::Observing);
-        rep.record(Feature::StatDocks, Outcome::Would, Reason::WouldRename);
-        rep._clock.advance(600); // crosses 00:00:00Z -> 2023-11-15T00:05:00Z
-        rep.record(Feature::StatDocks, Outcome::Skip, Reason::Unchanged);
-        rep.stop();
-        let lines = out.lock().unwrap();
-        assert!(lines.iter().any(|l| l
-            .starts_with("shadow_daily date=2023-11-14 feature=statdocks")
-            && l.contains("seen=1 would=1")));
-        assert!(lines.iter().any(|l| l
-            .starts_with("shadow_daily date=2023-11-15 feature=statdocks")
-            && l.contains("seen=1 skip=1")
-            && l.contains("coverage=partial")));
-    }
-
-    #[test]
-    fn redaction_blocks_sentinels_and_sink_failure_stops() {
-        let clock = FakeClock::new(1_700_000_000, 1_000);
-        let sink = RecordingSink::default();
-        let out = sink.stdout.clone();
-        let err = sink.stderr.clone();
-        let fail = sink.fail_stdout.clone();
-        let rep = ShadowReport::new(clock, sink, 900).unwrap();
-        let sentinels = [
-            "SENTINEL_GUILD_999",
-            "secret_tok",
-            "/var/private/path",
-            "raw_err_msg",
-        ];
-        rep.set_state(
-            Feature::Welcome,
-            FeatureState::Refused(RefuseCause::PreflightFailed),
+    fn idle_mixed_midnight_and_redaction() {
+        use {Feature::*, FeatureState::*, Outcome::*, Reason::*};
+        assert!(ShadowReport::new(system_clock, stdout_sink, 59).is_err());
+        let (r, h) = mk(1_700_006_100, 900);
+        r.set_state(StatDocks, Observing);
+        r.set_state(VoiceRooms, Unsupported);
+        r.set_state(Welcome, Refused(RefuseCause::PreflightFailed));
+        let rec = |o, n| r.record(StatDocks, o, n);
+        rec(Would, WouldRename);
+        rec(Would, WouldRename);
+        rec(Skip, Unchanged);
+        rec(Refuse, CacheIncomplete);
+        rec(Error, ObserverFailed);
+        r.tick();
+        let i = "shadow_interval ";
+        assert_eq!(
+            h.3.lock()
+                .unwrap()
+                .iter()
+                .filter(|x| x.starts_with(i))
+                .count(),
+            12
         );
-        rep.record(Feature::Welcome, Outcome::Error, Reason::ObserverFailed);
-        rep.tick();
-        for line in out.lock().unwrap().iter().chain(err.lock().unwrap().iter()) {
-            for s in sentinels {
-                assert!(!line.contains(s), "leaked {s} in {line}");
-            }
+        let c = |p, s| chk(&h.3, p, s);
+        c(i, "feature=levels state=off seen=0");
+        c(i, "feature=voice_rooms state=unsupported seen=0");
+        let s1 = "statdocks state=observing seen=5 would=2 skip=1 refuse=1 error=1";
+        c(i, s1);
+        c(
+            i,
+            "reasons=cache_incomplete:1,observer_failed:1,unchanged:1,would_rename:2",
+        );
+        h.0.fetch_add(600, SeqCst);
+        rec(Skip, Unchanged);
+        r.stop();
+        c("shadow_daily date=2023-11-14", s1);
+        let d15 = "shadow_daily date=2023-11-15";
+        c(
+            d15,
+            "statdocks state=observing seen=1 would=0 skip=1 refuse=0 error=0",
+        );
+        c(d15, "reasons=unchanged:1 coverage=partial");
+        for sn in ["SENTINEL_999", "secret_tok", "/var/priv", "raw_err"] {
+            assert!(!h.3.lock().unwrap().iter().any(|x| x.contains(sn)));
         }
-        let before = out.lock().unwrap().len();
-        fail.store(true, Ordering::SeqCst);
-        rep.tick();
-        assert!(err
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|l| l == SINK_FAILURE_HEALTH_LINE));
-        fail.store(false, Ordering::SeqCst);
-        rep.tick();
-        assert_eq!(out.lock().unwrap().len(), before);
     }
-
     #[test]
-    fn interval_rollover_race_preserves_exact_totals() {
-        let clock = FakeClock::new(1_700_000_000, 1_000);
-        let sink = RecordingSink::default();
-        let out = sink.stdout.clone();
-        let rep = Arc::new(ShadowReport::new(clock, sink, 60).unwrap());
-        rep.set_state(Feature::Logger, FeatureState::Observing);
-        std::thread::scope(|s| {
+    fn gap_sink_failure_and_rollover_race() {
+        use {Feature::Logger, Outcome::Would, Reason::WouldAct};
+        let (r, h) = mk(1_700_000_000, 60);
+        r.set_state(Logger, FeatureState::Observing);
+        std::thread::scope(|sc| {
             for _ in 0..4 {
-                let r = Arc::clone(&rep);
-                s.spawn(move || {
-                    for _ in 0..25 {
-                        r.record(Feature::Logger, Outcome::Would, Reason::WouldAct);
-                    }
-                });
+                sc.spawn(|| (0..25).for_each(|_| r.record(Logger, Would, WouldAct)));
             }
-            let r = Arc::clone(&rep);
-            s.spawn(move || {
+            sc.spawn(|| {
                 for _ in 0..5 {
-                    r._clock.advance(60);
+                    h.0.fetch_add(60, SeqCst);
+                    h.1.fetch_add(60_000, SeqCst);
                     r.tick();
                 }
             });
         });
-        rep.stop();
-        let lines = out.lock().unwrap();
-        let iv_sum: u64 = lines
-            .iter()
-            .filter(|l| l.starts_with("shadow_interval ") && l.contains("feature=logger"))
-            .filter_map(|l| l.split_whitespace().find(|w| w.starts_with("seen=")))
-            .map(|w| w.strip_prefix("seen=").unwrap().parse::<u64>().unwrap())
-            .sum();
-        assert_eq!(iv_sum, 100);
+        r.mark_gap();
+        r.tick();
+        chk(&h.3, "shadow_interval ", "coverage=gap");
+        let sum: u64 =
+            h.3.lock()
+                .unwrap()
+                .iter()
+                .filter(|x| x.starts_with("shadow_interval ") && x.contains("feature=logger"))
+                .filter_map(|x| {
+                    x.split("seen=")
+                        .nth(1)?
+                        .split(' ')
+                        .next()?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .sum();
+        assert_eq!(sum, 100);
+        h.2.store(true, SeqCst);
+        let before = h.3.lock().unwrap().len();
+        r.stop();
+        chk(&h.4, SINK_FAILURE_HEALTH_LINE, "");
+        h.2.store(false, SeqCst);
+        r.tick();
+        assert_eq!(h.3.lock().unwrap().len(), before);
     }
 }
