@@ -271,6 +271,89 @@ mod tests {
         );
     }
     #[test]
+    fn deadlines_precede_new_decisions_and_ignore_early_ticks() {
+        let (r, h) = mk(0, 60);
+        r.set_state(Feature::Logger, FeatureState::Observing);
+        let record = || r.record(Feature::Logger, Outcome::Skip, Reason::Unchanged);
+        record();
+        r.tick();
+        assert!(h.3.lock().unwrap().is_empty());
+        h.0.store(60, SeqCst);
+        h.1.store(61_000, SeqCst);
+        record(); // This thread wins the lock before the ticker at the deadline.
+        r.tick();
+        chk(
+            &h.3,
+            "shadow_interval utc=1970-01-01T00:00:00Z end=1970-01-01T00:01:00Z feature=logger",
+            "seen=1",
+        );
+        assert_eq!(h.3.lock().unwrap().len(), Feature::COUNT);
+        r.stop();
+        chk(
+            &h.3,
+            "shadow_interval utc=1970-01-01T00:01:00Z",
+            "feature=logger state=observing seen=1",
+        );
+        chk(
+            &h.3,
+            "shadow_daily date=1970-01-01",
+            "feature=logger state=observing seen=2",
+        );
+    }
+
+    #[test]
+    fn missed_deadlines_and_clock_rollback_do_not_emit_catchup_rows() {
+        let (r, h) = mk(0, 60);
+        h.0.store(120, SeqCst);
+        h.1.store(121_000, SeqCst);
+        r.tick();
+        assert_eq!(h.3.lock().unwrap().len(), Feature::COUNT);
+        chk(&h.3, "shadow_interval ", "coverage=gap");
+        h.0.store(100, SeqCst);
+        h.1.store(122_000, SeqCst);
+        r.stop();
+        chk(&h.3, "shadow_daily date=1970-01-01", "coverage=gap");
+    }
+
+    #[test]
+    fn stop_splits_at_midnight_and_restart_starts_a_new_segment() {
+        let midnight = 1_700_006_400;
+        let (r, h) = mk(midnight - 1, 60);
+        r.set_state(Feature::Logger, FeatureState::Observing);
+        r.record(Feature::Logger, Outcome::Skip, Reason::Unchanged);
+        h.0.store(midnight + 1, SeqCst);
+        h.1.store(3_000, SeqCst);
+        r.stop();
+        chk(
+            &h.3,
+            "shadow_daily date=2023-11-14 feature=logger",
+            "seen=1",
+        );
+        chk(
+            &h.3,
+            "shadow_daily date=2023-11-15 feature=logger",
+            "seen=0",
+        );
+        chk(
+            &h.3,
+            "shadow_daily date=2023-11-15 feature=logger",
+            "utc=2023-11-15T00:00:00Z end=2023-11-15T00:00:01Z",
+        );
+        let (restarted, log) = mk(midnight + 10, 60);
+        restarted.stop();
+        chk(
+            &log.3,
+            "shadow_daily date=2023-11-15 feature=logger",
+            "utc=2023-11-15T00:00:10Z end=2023-11-15T00:00:10Z",
+        );
+        chk(
+            &log.3,
+            "shadow_daily date=2023-11-15 feature=logger",
+            "coverage=partial",
+        );
+    }
+
+    #[test]
     fn idle_mixed_midnight_and_redaction() {
         use {Feature::*, FeatureState::*, Outcome::*, Reason::*};
         assert!(ShadowReport::new(system_clock, stdout_sink, 59).is_err());
