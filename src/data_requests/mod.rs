@@ -3,3 +3,4 @@
 pub mod inventory;
 pub mod policy;
 pub mod preview;
+pub mod scope;
