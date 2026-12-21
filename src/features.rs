@@ -240,6 +240,79 @@ impl ReportCounts {
     }
 }
 
+/// One parsed approval token, owned: the raw text is never kept.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct CarriedApproval {
+    feature: String,
+    from: u32,
+    to: u32,
+    destructive: bool,
+}
+
+/// Owned parsed tokens or the single fixed parse-error code; never raw text.
+#[derive(Clone)]
+pub(crate) struct MigrationSnapshot {
+    invalid: Option<&'static str>,
+    parsed: Vec<CarriedApproval>,
+    backup_verified: bool,
+}
+
+impl MigrationSnapshot {
+    pub(crate) fn absent() -> Self {
+        Self::from_raw(None, None)
+    }
+
+    /// Parse with the real parser and copy the fields out into owned tokens.
+    pub(crate) fn from_raw(approvals_raw: Option<&str>, backup_raw: Option<&str>) -> Self {
+        let parsed = match approvals_raw.map(crate::storage::approvals::parse_approvals) {
+            None => Ok(Vec::new()),
+            Some(Ok(tokens)) => Ok(tokens
+                .iter()
+                .map(|token| CarriedApproval {
+                    feature: token.feature().to_string(),
+                    from: token.source_version(),
+                    to: token.target_version(),
+                    destructive: token.destructive(),
+                })
+                .collect()),
+            Some(Err(error)) => Err(error),
+        };
+        let (invalid, parsed) = parsed.map_or_else(
+            |error| (Some(error.operator_code()), Vec::new()),
+            |parsed| (None, parsed),
+        );
+        let backup = crate::storage::approvals::backup_verified(backup_raw);
+        Self {
+            invalid,
+            parsed,
+            backup_verified: backup,
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn parsed_approvals(&self) -> Result<&[CarriedApproval], &'static str> {
+        self.invalid.map_or(Ok(self.parsed.as_slice()), Err)
+    }
+}
+
+impl std::fmt::Display for MigrationSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let approvals = self.invalid.unwrap_or("redacted");
+        write!(
+            f,
+            "MigrationSnapshot {{ approvals: {approvals}, backup_verified: {} }}",
+            self.backup_verified
+        )
+    }
+}
+
+impl std::fmt::Debug for MigrationSnapshot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, formatter)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------
@@ -256,6 +329,9 @@ pub struct Settings {
     pub protected_role_count: usize,
     pub log_excluded_channels: usize,
     pub log_excluded_categories: usize,
+    /// Parsed migration settings. Startup does not read this.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) migration: MigrationSnapshot,
 }
 
 impl Settings {
@@ -272,7 +348,20 @@ impl Settings {
             protected_role_count: config.protected_role_ids.len(),
             log_excluded_channels: config.log_excluded_channel_ids.len(),
             log_excluded_categories: config.log_excluded_category_ids.len(),
+            migration: MigrationSnapshot::absent(),
         }
+    }
+
+    /// Carries the registered migration settings. Inert: nothing reads them to
+    /// authorise, log or change the feature plan.
+    pub fn from_config_with_migration(
+        config: &Config,
+        approvals_raw: Option<&str>,
+        backup_raw: Option<&str>,
+    ) -> Self {
+        let mut settings = Self::from_config(config);
+        settings.migration = MigrationSnapshot::from_raw(approvals_raw, backup_raw);
+        settings
     }
 
     /// One start-up line with states and counts. It carries no id and no path.
@@ -3051,6 +3140,13 @@ mod w8_log_routing_tests;
 
 #[cfg(test)]
 mod w8_voice_rooms_tests;
+
+// ---------------------------------------------------------------------------
+// W8-MIG-C: migration settings carried into startup, inert and redacted.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod w8_migration_tests;
 
 #[cfg(test)]
 mod w3c_tests {

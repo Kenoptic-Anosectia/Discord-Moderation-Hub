@@ -1216,6 +1216,7 @@ mod tests {
                 protected_role_count: 0,
                 log_excluded_channels: 0,
                 log_excluded_categories: 0,
+                migration: crate::features::MigrationSnapshot::absent(),
             };
             Self {
                 dir,

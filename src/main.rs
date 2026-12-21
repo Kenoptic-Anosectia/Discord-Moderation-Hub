@@ -789,6 +789,7 @@ mod tests {
             protected_role_count: 0,
             log_excluded_channels: 0,
             log_excluded_categories: 0,
+            migration: features::MigrationSnapshot::absent(),
         }
     }
 
@@ -4912,6 +4913,8 @@ async fn main() -> Result<(), Error> {
     let plan = Arc::new(features::plan_features(&loaded.lookup(), &config));
     // The logger routing shadow observer (W8-LG-B): gated plan only, no sender.
     let log_routing = features::compose_log_routing_observer(&loaded.lookup(), &config);
+    let migration_approvals = loaded.lookup()("MIGRATION_APPROVALS");
+    let migration_backup_verified = loaded.lookup()("MIGRATION_BACKUP_VERIFIED");
     // Filled by `setup` once the feature registry is built, so shutdown can stop its runner.
     let features_slot: Arc<std::sync::OnceLock<Arc<AppFeatures>>> =
         Arc::new(std::sync::OnceLock::new());
@@ -4941,11 +4944,15 @@ async fn main() -> Result<(), Error> {
             let features_slot = features_slot.clone();
             let plan = plan.clone();
             let log_routing = log_routing.clone();
+            let migration_approvals = migration_approvals.clone();
+            let migration_backup_verified = migration_backup_verified.clone();
             move |ctx, ready, framework| {
                 let config = config.clone();
                 let features_slot = features_slot.clone();
                 let plan = plan.clone();
                 let log_routing = log_routing.clone();
+                let migration_approvals = migration_approvals.clone();
+                let migration_backup_verified = migration_backup_verified.clone();
                 Box::pin(async move {
                     println!("Bot is online as {}", ready.user.name);
 
@@ -4965,7 +4972,11 @@ async fn main() -> Result<(), Error> {
                     }
                     if config.ticket_privacy_lockdown { println!("Ticket privacy lockdown: channel events in private ticket scope are skipped fail-closed; ticket opening remains gated."); }
 
-                    let mut feature_settings = features::Settings::from_config(&config);
+                    let mut feature_settings = features::Settings::from_config_with_migration(
+                        &config,
+                        migration_approvals.as_deref(),
+                        migration_backup_verified.as_deref(),
+                    );
                     if let Some(path) = plan.log_outbox.as_ref().and_then(|outbox| outbox.ticket_path.as_ref()) {
                         feature_settings.reserved_db_paths.push(std::path::PathBuf::from(path));
                     }

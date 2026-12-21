@@ -830,6 +830,7 @@ fn settings(path: Option<&Path>, guild: GuildFilter) -> Settings {
         protected_role_count: 0,
         log_excluded_channels: 0,
         log_excluded_categories: 0,
+        migration: MigrationSnapshot::absent(),
     }
 }
 
