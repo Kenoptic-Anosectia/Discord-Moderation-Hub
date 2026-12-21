@@ -1,15 +1,15 @@
 # Cutover Checklist — per-feature, per-bot
 
-> **Inspected base:** `2b33e469570156b9f2254e4a1357705d8c4aed4d`. Everything in this document
-> was read out of the tracked tree at that commit.
+> **Inspected base:** `e290a1a434793cb3823d3afec30e6ca8a118d619` (the integrated state after
+> waves 12-16). Everything in this document was read out of the tracked tree at that commit.
 > **Historical base:** `9cdaf86b406788e91eaa8123bdef046702d5295c` (the Wave 6 clean landing). It
 > is quoted where the prose describes what that landing added; it stays in the text as history.
-> Between the two bases the **wiring did not change** — `src/features.rs`, `src/main.rs` and
-> `src/app_config/` are byte-identical — so every "WIRED" label below still holds, and the four
-> adapters listed under "Wave 6 and after — built, not wired" are still **built, not wired**.
+> Between the two bases the wiring **did** change: the voice-room shadow hook, the log-routing
+> shadow observer and the migration settings that startup reads and carries are on `main`. The
+> four adapters are still **built, not wired**, and so is everything waves 12-16 added.
 >
-> Wiring on `main` at `9cdaf86b406788e91eaa8123bdef046702d5295c` (Wave 6 clean landing), not
-> live approval. Key names are literal; supply your own IDs, paths and templates privately.
+> Wiring on `main` at `e290a1a434793cb3823d3afec30e6ca8a118d619`, not live approval. Key names
+> are literal; supply your own IDs, paths and templates privately.
 > Config file: WIRED. The settings file is read from the path in the `CONFIG_PATH` environment
 > variable and defaults to config.toml in the working directory. It wins over the environment
 > for non-secret keys.
@@ -59,8 +59,8 @@ candidate on this base.
 `src/main.rs` declares these modules (`src/main.rs`: 2 `alt_signal`, `src/main.rs`: 15 `levels`,
 `src/main.rs`: 19 `mod_tools`,
 `src/main.rs`: 20 `moderation`, `src/main.rs`: 21 `permissions`, `src/main.rs`: 27 `role_memory`,
-`src/main.rs`: 35 `stats_history`,
-`src/main.rs`: 41 `verification`), but `src/features.rs`: `plan_features`
+`src/main.rs`: 37 `stats_history`,
+`src/main.rs`: 43 `verification`), but `src/features.rs`: `plan_features`
 plans only flash, safeword, reaction roles, welcome, embeds, bump and the log outbox, and
 `src/main.rs`: `framework_commands` registers only `/age-verified`, `/reactionrole`, the ticket
 commands (when `TICKETS_ENABLED`), `/safeword`, `/embed` and `/bump`. A declared module is not
@@ -68,8 +68,8 @@ a wired feature: the label follows the caller, not the `mod` line.
 
 ### The four built-but-unwired adapters
 
-After Wave 6, four **adapters** were added, up to the inspected base
-`2b33e469570156b9f2254e4a1357705d8c4aed4d`. Each adapter is a thin, pure shell around a
+After Wave 6, four **adapters** were added, and all four are still on the inspected base. Each
+adapter is a thin, pure shell around a
 policy that already existed: it answers "what would happen?" and returns counts, without
 touching Discord, the clock or a database. **All four are BUILT, NOT WIRED.** None of them is
 planned by `plan_features`, none of them has a registered command, none of them has a job kind
@@ -87,13 +87,13 @@ verification document.
 **How the "not wired" label was checked.** For each adapter the tracked tree at the inspected
 base was searched for a caller. The only references outside the four modules are the `mod`
 declarations in `src/main.rs` (`src/main.rs`: 8 `data_requests`, `src/main.rs`: 19 `mod_tools`,
-`src/main.rs`: 27 `role_memory`, `src/main.rs`: 33 `statdocks`) and the `pub mod` lines inside
-the modules themselves (`src/statdocks/mod.rs`: 17, `src/data_requests/mod.rs`: 4,
+`src/main.rs`: 27 `role_memory`, `src/main.rs`: 34 `statdocks`) and the `pub mod` lines inside
+the modules themselves (`src/statdocks/mod.rs`: 18, `src/data_requests/mod.rs`: 5,
 `src/role_memory/mod.rs`: 5, `src/mod_tools/mod.rs`: 11). Every `crate::` reference is an
 import **inside the module's own files**, and the two `role_memory` strings in
 `src/data_requests/policy.rs`: 58 and `src/data_requests/policy.rs`: 868 are a store **name**,
-not a code reference. `src/features.rs`, `src/main.rs` and `src/app_config/` are byte-identical
-between the two bases, so no planner, command or startup path changed.
+not a code reference. `src/features.rs` can compose the statdocks shadow, but no caller in
+`src/main.rs` starts it, and the other three have no caller outside their own module.
 
 **What each adapter is, and what it is not.**
 
@@ -136,6 +136,29 @@ below are quoted exactly as their own verification documents record them.
 
 The historical base `9cdaf86b406788e91eaa8123bdef046702d5295c` and the historical test SHAs
 above stay in this document as history. They are **not** a claim that the wiring moved.
+
+## Waves 12-16 — landed, and what it does not change
+
+Seven additions landed on `main` after the four adapters. None of them is a cutover candidate
+and none of them may be enabled on this base.
+
+- **Migration probe and inventory** (`src/storage.rs`): `probe` reports a store's version
+  without writing, and has no startup caller. See [migration gate](MIGRATION-GATE.md).
+- **Approval parser and settings** (`src/storage/approvals.rs`): startup reads
+  `MIGRATION_APPROVALS` and `MIGRATION_BACKUP_VERIFIED` and carries the parsed tokens in
+  `Settings`. **Nothing reads that result, so no startup gate exists on this base**: every
+  store still opens and migrates exactly as it did before.
+- **Shadow report core** (`src/shadow_report.rs`): counts decisions and writes redacted lines;
+  no caller. See [shadow report](SHADOW-REPORT.md).
+- **Shadow settings keys** (`SHADOW_ALL`, `SHADOW_REPORT_INTERVAL_SECS`): registered and
+  inert; setting them changes no behaviour.
+- **Statdocks snapshot conversion** (`src/statdocks/runtime.rs`): the cache-to-snapshot adapter
+  exists; the shadow scheduler is still composed only in tests, so no channel name changes.
+- **Starboard observation outcome** (`src/starboard/policy.rs`): pure, unattached.
+- **Data-request policy, inventory and preview** (`src/data_requests/mod.rs`): all unwired.
+
+The evidence layers below are unchanged: these additions are layer 1 to layer 3 work, not
+layer 4. Do not describe a passing test as a live capability.
 
 ## The four evidence layers
 
@@ -321,9 +344,9 @@ separate card with its own port and its own owner gate.
    `src/log_routing/shadow.rs`: the counter. The composition tests are
    `src/features/w8_log_routing_tests.rs`; the routing-seam tests are in `src/main.rs`.
 7. **Not executed by any test:** the observer call itself is inside the production seam
-   `log_event_guarded` (`src/main.rs:3445`), and the offline tests drive that seam, so the
+   `log_event_guarded` (`src/main.rs:3447`), and the offline tests drive that seam, so the
    call and its position behind the guards ARE executed. What no test executes is the
-   hand-off in `log_event` (`src/main.rs:3416-3424`), which passes `data` and `&ctx.cache`
+   hand-off in `log_event` (`src/main.rs:3418-3426`), which passes `data` and `&ctx.cache`
    to the seam: it needs a live `serenity::Context`, and serenity's `Context::new` is
    `pub(crate)` and needs a `ShardRunner`, so it cannot be built offline. The seam reads
    the observer out of `data` itself, so the choice of observer is inside the executed
@@ -369,9 +392,9 @@ Three steps are different things and only the first one is in the bot:
    `GUILD_ID` is unset or unusable. None of them stops the bot from starting.
 6. **Rollback:** `VC_MODE=off`, restart. The tally lives in memory only: there is no persisted
    state, no database row, no file and no channel, so nothing is left behind.
-7. **Evidence:** `src/features.rs`: `plan_voice_rooms` (line 2283), the request in
-   `preflight_requests` (line 1294), the drop in `gate_plan` (line 1405), `compose_voice_rooms`
-   (line 2478), `VoiceRoomsHook` (line 2435) and the registration in `start_gated` (line 2639);
+7. **Evidence:** `src/features.rs`: `plan_voice_rooms` (line 2372), the request in
+   `preflight_requests` (line 1388), the drop in `gate_plan` (line 1495), `compose_voice_rooms`
+   (line 2567), `VoiceRoomsHook` (line 2524) and the registration in `start_gated` (line 2734);
    `src/voice_rooms/runtime.rs`: `process` (the shadow branch), `classify` (the guild, bot and
    unknown-member rules). The tests are `src/features/w8_voice_rooms_tests.rs`: they drive
    the real `Features::dispatch` with recording room ports and assert no port call, no
@@ -761,17 +784,19 @@ name keys; they remove nothing.
   storage and tests, not runtime behaviour: all four remain BUILT, NOT WIRED, and each needs
   its own per-feature owner approval before any staging switch.
 - The four adapters — `statdocks/shadow`, `data_requests/preview`, `role_memory/preview` and
-  `mod_tools/scoped_summary` — are BUILT, NOT WIRED as well. Between the historical base
-  `9cdaf86b406788e91eaa8123bdef046702d5295c` and the inspected base
-  `2b33e469570156b9f2254e4a1357705d8c4aed4d` the wiring did not change; what changed is
-  unwired code. They have no startup line, no registered command and no job kind, so there is
-  nothing to enable and no enablement to undo. They are not cutover candidates.
+  `mod_tools/scoped_summary` — are BUILT, NOT WIRED as well. They have no startup line, no
+  registered command and no job kind, so there is nothing to enable and no enablement to undo.
+  They are not cutover candidates.
+- The waves 12-16 additions — the read-only probe, the approval parser and its two settings,
+  the shadow report core, the two shadow keys, the statdocks snapshot conversion, the starboard
+  observation outcome and the data-request modules — are BUILT, NOT WIRED or inert. **No
+  startup gate exists on this base**, and no shadow report is produced.
 - Per-feature owner approval: each feature below is approved, enabled and rolled back on its
   own, by the owner, for its own scope. Approval of one feature is never approval of the next,
   and a rollback of one feature is never a rollback of another.
 - Evidence rule: a passing test is layer 3. A feature is enabled only when layer 4 exists and
   the owner has seen it. Nothing in this document asserts live evidence; every statement here
   is about the tracked source at the inspected base
-  `2b33e469570156b9f2254e4a1357705d8c4aed4d`, and the historical base
+  `e290a1a434793cb3823d3afec30e6ca8a118d619`, and the historical base
   `9cdaf86b406788e91eaa8123bdef046702d5295c` is quoted only as history.
 - Slash commands are guild-only (owner decision Q4): every registered command and subcommand carries `guild_only`, enforced by a test in `src/main.rs` that walks the real registered command list (`every_registered_slash_command_and_subcommand_is_guild_only`); registration scope (global vs guild) is unchanged and still open.
