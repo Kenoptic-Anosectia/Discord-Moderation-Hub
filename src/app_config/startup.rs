@@ -10,11 +10,56 @@ use std::path::Path;
 use super::keys::KNOWN_KEYS;
 use super::loader::{ConfigError, ConfigFile, ErrorCode, Layered, KEY_CONFIG_PATH, MAX_TEXT_BYTES};
 
+/// File validity only: callers still validate required settings and their values.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConfigValidity {
+    Valid,
+    FileCorrupt,
+    UnknownKeyPresent,
+}
+
+impl ConfigValidity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Valid => "valid",
+            Self::FileCorrupt => "file_corrupt",
+            Self::UnknownKeyPresent => "unknown_key_present",
+        }
+    }
+}
+
+impl fmt::Display for ConfigValidity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for ConfigValidity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
 pub struct Loaded {
     file: Option<ConfigFile>,
+    validity: ConfigValidity,
 }
 
 impl Loaded {
+    #[allow(dead_code, reason = "consumed by the follow-up shadow selector")]
+    pub fn validity(&self) -> ConfigValidity {
+        self.validity
+    }
+
+    /// Like `lookup`, but never reads a value when the config file is invalid.
+    #[allow(dead_code, reason = "consumed by the follow-up shadow selector")]
+    pub fn checked_lookup(&self, key: &str) -> Result<Option<String>, ConfigValidity> {
+        match self.validity() {
+            ConfigValidity::Valid => Ok(self.lookup()(key)),
+            invalid => Err(invalid),
+        }
+    }
+
     pub fn lookup(&self) -> impl Fn(&str) -> Option<String> + '_ {
         let env: &dyn Fn(&str) -> Option<String> = &|key| match std::env::var(key) {
             Ok(value) => Some(value),
@@ -37,6 +82,15 @@ impl Loaded {
 pub struct StartupError {
     code: &'static str,
     key: Option<String>,
+}
+
+impl StartupError {
+    /// A refused file never creates a `Loaded`; selectors can report this verdict
+    /// instead of formatting the ordinary startup diagnostic.
+    #[allow(dead_code, reason = "consumed by the follow-up shadow selector")]
+    pub fn validity(&self) -> ConfigValidity {
+        ConfigValidity::FileCorrupt
+    }
 }
 
 impl fmt::Display for StartupError {
@@ -141,7 +195,12 @@ pub fn load() -> Result<Loaded, StartupError> {
         "Config env keys to move",
         &report.env_keys_to_move(&names, KNOWN_KEYS),
     );
-    Ok(Loaded { file })
+    let validity = if unknown.is_empty() {
+        ConfigValidity::Valid
+    } else {
+        ConfigValidity::UnknownKeyPresent
+    };
+    Ok(Loaded { file, validity })
 }
 
 fn report_names(label: &str, names: &[String]) {
