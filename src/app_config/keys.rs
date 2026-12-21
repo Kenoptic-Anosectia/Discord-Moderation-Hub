@@ -18,7 +18,6 @@ pub const KNOWN_KEYS: &[&str] = &[
     "BUMP_ROLE_ID",
     "BUMP_SUCCESS_MARKER",
     "CORE_DB_PATH",
-    "DSR_DEADLINE_DAYS",
     "DSR_EXPORT_MAX_ROWS_PER_STORE",
     "DSR_MODE",
     "DSR_OPT_OUT_DEFAULT_SCOPE",

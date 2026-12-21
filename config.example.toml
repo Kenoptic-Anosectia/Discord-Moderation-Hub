@@ -281,9 +281,8 @@
 # Data requests
 # Data request mode: off (default), shadow, live; unknown is off.
 # DSR_MODE = "off"
-# Request deadline in days (7–90); default 30.
-# DSR_DEADLINE_DAYS = "30"
-# Remind this many days before the deadline (1–30, no greater than the deadline); default 7.
+# The answer is due at 23:59:59 UTC one calendar month after receipt. Not a setting.
+# Remind this many days before the due date (1–27); default 7.
 # DSR_REMINDER_DAYS_BEFORE = "7"
 # Maximum export rows per store (100–10000000); default 100000.
 # DSR_EXPORT_MAX_ROWS_PER_STORE = "100000"
