@@ -462,3 +462,9 @@
 # VC_SORT_ORDER = "looking,ask_to_join,open,do_not_disturb"
 # Most position moves planned in one run (1-20); default 5.
 # VC_SORT_MAX_MOVES_PER_RUN = "5"
+
+# Shadow mode (registered only; nothing reads these yet)
+# Master switch for full shadow mode: true or false (default false, which is off).
+# SHADOW_ALL = "false"
+# Seconds between shadow reports (60-3600); default 900.
+# SHADOW_REPORT_INTERVAL_SECS = "900"

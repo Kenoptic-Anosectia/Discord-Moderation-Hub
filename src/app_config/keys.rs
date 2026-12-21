@@ -115,6 +115,8 @@ pub const KNOWN_KEYS: &[&str] = &[
     "SAFEWORD_MODE",
     "SAFEWORD_RESTRICTED_ROLE_IDS",
     "SAFEWORD_ROLE_ID",
+    "SHADOW_ALL",
+    "SHADOW_REPORT_INTERVAL_SECS",
     "STAFF_ALERT_CHANNEL_ID",
     "STAFF_ROLE_ID",
     "STARBOARD_CHANNEL_ID",
@@ -411,6 +413,48 @@ mod tests {
             );
             assert!(EXPECTED_VC_KEYS.contains(&key), "{key}: not a VC_ key");
         }
+    }
+
+    /// Shadow-mode settings: registered and documented, but nothing reads them yet.
+    const SHADOW_KEYS: &[&str] = &["SHADOW_ALL", "SHADOW_REPORT_INTERVAL_SECS"];
+
+    #[test]
+    fn shadow_keys_are_registered_once_and_the_example_stays_inert() {
+        let example = example_assignment_keys();
+        for key in SHADOW_KEYS {
+            assert_eq!(
+                KNOWN_KEYS.iter().filter(|known| *known == key).count(),
+                1,
+                "{key}: must be registered exactly once"
+            );
+            assert_eq!(
+                example.iter().filter(|name| *name == key).count(),
+                1,
+                "{key}: needs exactly one example assignment"
+            );
+            // Inert: the example line is a comment, so copying the file changes nothing.
+            let line = EXAMPLE
+                .lines()
+                .find(|line| {
+                    line.trim_start_matches('#')
+                        .trim_start()
+                        .split_once('=')
+                        .is_some_and(|(name, _)| name.trim() == *key)
+                })
+                .expect("example line");
+            assert!(
+                line.starts_with("# "),
+                "{key}: example line is not commented"
+            );
+        }
+        assert!(
+            EXAMPLE
+                .lines()
+                .all(|line| !line.trim_start().starts_with("SHADOW_")),
+            "a SHADOW_ key is active in the example"
+        );
+        assert!(EXAMPLE.contains("# SHADOW_ALL = \"false\""));
+        assert!(EXAMPLE.contains("# SHADOW_REPORT_INTERVAL_SECS = \"900\""));
     }
 
     #[test]
