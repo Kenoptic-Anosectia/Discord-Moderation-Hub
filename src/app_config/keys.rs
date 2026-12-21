@@ -458,6 +458,18 @@ mod tests {
     }
 
     #[test]
+    fn retired_deadline_days_is_not_a_known_key() {
+        assert!(
+            KNOWN_KEYS.binary_search(&"DSR_DEADLINE_DAYS").is_err(),
+            "DSR_DEADLINE_DAYS is still registered"
+        );
+        assert!(
+            !example_assignment_keys().contains(&"DSR_DEADLINE_DAYS"),
+            "DSR_DEADLINE_DAYS is still assigned in the example"
+        );
+    }
+
+    #[test]
     fn includes_documented_example_assignments() {
         for line in include_str!("../../.env.example").lines() {
             let line = line.trim().trim_start_matches('#').trim_start();

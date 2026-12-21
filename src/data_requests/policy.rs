@@ -394,6 +394,11 @@ pub fn advance(req: &Request, event: Event, now: i64) -> Result<Request, Refusal
     })
 }
 
+/// Stand-in: `months` times 30 days. The calendar-month tests must fail on this.
+pub fn due_by(received_at: i64, months: u32) -> i64 {
+    received_at.saturating_add(i64::from(months).saturating_mul(30 * SECS_PER_DAY))
+}
+
 /// `received_at + deadline_days`, saturating.
 pub fn due_at(req: &Request, settings: &DsrSettings) -> i64 {
     req.received_at
@@ -1156,6 +1161,76 @@ mod tests {
     }
 
     // ---- deadline ----
+
+    #[test]
+    fn calendar_month_due_by_matches_the_contract_table() {
+        // (receipt unix, months, due unix at 23:59:59 UTC)
+        let cases = [
+            (1_805_068_800, 1, 1_807_833_599), // 15 Mar 2027 -> 15 Apr 2027
+            (1_801_267_200, 1, 1_803_859_199), // 30 Jan 2027 -> 28 Feb 2027
+            (1_801_353_600, 1, 1_803_859_199), // 31 Jan 2027 -> 28 Feb 2027
+            (1_832_889_600, 1, 1_835_481_599), // 31 Jan 2028 -> 29 Feb 2028
+            (1_835_395_200, 1, 1_837_987_199), // 29 Feb 2028 -> 29 Mar 2028
+            (1_806_451_200, 1, 1_809_129_599), // 31 Mar 2027 -> 30 Apr 2027
+            (1_819_670_400, 1, 1_822_348_799), // 31 Aug 2027 -> 30 Sep 2027
+            (1_830_211_200, 1, 1_832_975_999), // 31 Dec 2027 -> 31 Jan 2028
+            (1_801_353_600, 3, 1_809_129_599), // 31 Jan + 3 months -> 30 Apr, not 28 Apr
+            (1_801_396_800, 1, 1_803_859_199), // 31 Jan 2027 12:00 still ends 28 Feb
+            (1_805_151_600, 1, 1_807_833_599), // 15 Mar 2027 23:00 still ends 15 Apr
+        ];
+        for (recv, months, due) in cases {
+            assert_eq!(due_by(recv, months), due, "recv={recv} n={months}");
+        }
+    }
+
+    #[test]
+    fn exact_due_second_stays_reminder_due() {
+        let s = DsrSettings::default();
+        let r = Request {
+            received_at: 1_805_068_800, // 15 Mar 2027 00:00:00 UTC
+            ..req(RequestKind::Export, State::Received)
+        };
+        let due = 1_807_833_599_i64; // 15 Apr 2027 23:59:59 UTC
+        let start = 1_807_142_400_i64; // 8 Apr 2027 00:00:00 UTC, seven days before
+        assert_eq!(due_at(&r, &s), due);
+        assert_eq!(status(&r, start - 1, &s), Timing::OnTrack);
+        assert_eq!(status(&r, start, &s), Timing::ReminderDue);
+        assert_eq!(status(&r, due, &s), Timing::ReminderDue);
+        assert_eq!(status(&r, due + 1, &s), Timing::Overdue);
+    }
+
+    #[test]
+    fn reminder_of_27_starts_after_a_january_31_receipt() {
+        let s = settings(&[(KEY_REMINDER_DAYS_BEFORE, "27")]).unwrap();
+        let r = Request {
+            received_at: 1_801_439_999, // 31 Jan 2027 23:59:59 UTC
+            ..req(RequestKind::Export, State::Received)
+        };
+        assert_eq!(due_at(&r, &s), 1_803_859_199); // 28 Feb 2027 23:59:59
+        assert_eq!(status(&r, r.received_at, &s), Timing::OnTrack);
+        assert_eq!(status(&r, 1_801_440_000, &s), Timing::ReminderDue); // 1 Feb 00:00
+    }
+
+    #[test]
+    fn retired_deadline_days_does_not_move_the_due_date() {
+        let plain = settings(&[]).unwrap();
+        let old = settings(&[("DSR_DEADLINE_DAYS", "7")]).unwrap();
+        assert_eq!(old, plain);
+        let r = req(RequestKind::Export, State::Received);
+        assert_eq!(due_at(&r, &old), due_at(&r, &plain));
+    }
+
+    #[test]
+    fn reminder_days_above_27_are_rejected() {
+        let bad = settings(&[(KEY_REMINDER_DAYS_BEFORE, "28")]);
+        assert_eq!(bad.unwrap_err().key, KEY_REMINDER_DAYS_BEFORE);
+        assert_eq!(
+            settings(&[(KEY_REMINDER_DAYS_BEFORE, "27")])
+                .unwrap()
+                .reminder_days_before,
+            27
+        );
+    }
 
     #[test]
     fn deadline_math_literal() {
