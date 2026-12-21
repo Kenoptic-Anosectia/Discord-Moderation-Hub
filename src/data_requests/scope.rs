@@ -89,13 +89,35 @@ fn sum_rows(inv: &Inventory, store: D) -> Result<u64, Outcome> {
     Ok(total)
 }
 
-/// RED stub: plans nothing.
+/// `facts` goes to `plan_export` / `plan_erasure`.
 pub fn coverage(main: &Inventory, tickets: Option<&Inventory>, hold: &[HoldFacts; 11]) -> Coverage {
-    let _ = (main, tickets, hold, sum_rows, ALL_STORES, StoreFacts::plain);
-    Coverage {
-        facts: Vec::new(),
-        report: Vec::new(),
+    let (mut facts, mut report) = (Vec::new(), Vec::new());
+    for (store, h) in ALL_STORES.into_iter().zip(hold) {
+        // Tickets come only from the ticket DB; everything else only from the main DB.
+        let rows = match (store, tickets) {
+            (D::Tickets, None) => Err(Outcome::TicketDbMissing),
+            (D::Tickets, Some(inv)) => sum_rows(inv, store),
+            _ => sum_rows(main, store),
+        };
+        let outcome = match rows {
+            Ok(rows) => {
+                facts.push(StoreFacts {
+                    legal_hold: h.legal_hold,
+                    ban_active: h.ban_active,
+                    ban_lifted_within_tail: h.ban_lifted_within_tail,
+                    open_moderation_case: h.open_moderation_case,
+                    ..StoreFacts::plain(store, rows)
+                });
+                match NO_SUBJECT_ROWS.contains(&store) {
+                    true => Outcome::NoSubjectRows,
+                    false => Outcome::Counted,
+                }
+            }
+            Err(outcome) => outcome,
+        };
+        report.push((store, outcome));
     }
+    Coverage { facts, report }
 }
 
 #[cfg(test)]
