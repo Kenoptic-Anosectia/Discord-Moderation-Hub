@@ -9,7 +9,6 @@ use std::fmt;
 use crate::settings::{parse_duration_secs, parse_mode, Mode};
 
 pub const KEY_MODE: &str = "DSR_MODE";
-pub const KEY_DEADLINE_DAYS: &str = "DSR_DEADLINE_DAYS";
 pub const KEY_REMINDER_DAYS_BEFORE: &str = "DSR_REMINDER_DAYS_BEFORE";
 pub const KEY_EXPORT_MAX_ROWS: &str = "DSR_EXPORT_MAX_ROWS_PER_STORE";
 pub const KEY_OPT_OUT_SCOPE: &str = "DSR_OPT_OUT_DEFAULT_SCOPE";
@@ -171,7 +170,6 @@ impl std::error::Error for SettingsError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DsrSettings {
     pub mode: Mode,
-    pub deadline_days: u32,
     pub reminder_days_before: u32,
     pub export_max_rows_per_store: u64,
     pub opt_out_default_scope: Scope,
@@ -181,7 +179,6 @@ impl Default for DsrSettings {
     fn default() -> Self {
         Self {
             mode: Mode::Off,
-            deadline_days: 30,
             reminder_days_before: 7,
             export_max_rows_per_store: 100_000,
             opt_out_default_scope: Scope::Both,
@@ -201,16 +198,8 @@ impl DsrSettings {
         if let Some(raw) = get(KEY_MODE) {
             s.mode = parse_mode(KEY_MODE, Some(&raw)).unwrap_or(Mode::Off);
         }
-        if let Some(raw) = get(KEY_DEADLINE_DAYS) {
-            s.deadline_days = parse_int(KEY_DEADLINE_DAYS, &raw, 7, 90)? as u32;
-        }
         if let Some(raw) = get(KEY_REMINDER_DAYS_BEFORE) {
-            s.reminder_days_before = parse_int(KEY_REMINDER_DAYS_BEFORE, &raw, 1, 30)? as u32;
-        }
-        if s.reminder_days_before > s.deadline_days {
-            return Err(SettingsError {
-                key: KEY_REMINDER_DAYS_BEFORE,
-            });
+            s.reminder_days_before = parse_int(KEY_REMINDER_DAYS_BEFORE, &raw, 1, 27)? as u32;
         }
         if let Some(raw) = get(KEY_EXPORT_MAX_ROWS) {
             s.export_max_rows_per_store = parse_int(KEY_EXPORT_MAX_ROWS, &raw, 100, 10_000_000)?;
@@ -394,10 +383,20 @@ pub fn advance(req: &Request, event: Event, now: i64) -> Result<Request, Refusal
     })
 }
 
-/// `received_at + deadline_days`, saturating.
-pub fn due_at(req: &Request, settings: &DsrSettings) -> i64 {
-    req.received_at
-        .saturating_add(i64::from(settings.deadline_days).saturating_mul(SECS_PER_DAY))
+/// UTC due-by instant: `months` calendar months after `received_at` (same day
+/// number, clamped to that month) at 23:59:59. Counted from receipt, so `1` is
+/// the deadline and `3` is the extension.
+pub fn due_by(received_at: i64, months: u32) -> i64 {
+    match calendar_due(received_at, months) {
+        Some(due) => due,
+        None if received_at < 0 => i64::MIN,
+        None => i64::MAX,
+    }
+}
+
+/// One calendar month after receipt, at 23:59:59 UTC on the due date.
+pub fn due_at(req: &Request, _settings: &DsrSettings) -> i64 {
+    due_by(req.received_at, 1)
 }
 
 pub fn status(req: &Request, now: i64, settings: &DsrSettings) -> Timing {
@@ -408,14 +407,85 @@ pub fn status(req: &Request, now: i64, settings: &DsrSettings) -> Timing {
         return Timing::OnTrack;
     }
     let due = due_at(req, settings);
-    let window = i64::from(settings.reminder_days_before).saturating_mul(SECS_PER_DAY);
+    let remind = reminder_at(due, settings.reminder_days_before);
     if now > due {
         Timing::Overdue
-    } else if now >= due.saturating_sub(window) {
+    } else if now >= remind {
         Timing::ReminderDue
     } else {
         Timing::OnTrack
     }
+}
+
+/// 00:00:00 UTC, `days_before` days before the due date.
+fn reminder_at(due: i64, days_before: u32) -> i64 {
+    let midnight = due.saturating_sub(SECS_PER_DAY - 1);
+    midnight.saturating_sub(i64::from(days_before).saturating_mul(SECS_PER_DAY))
+}
+
+fn calendar_due(received_at: i64, months: u32) -> Option<i64> {
+    let (year, month, day) = civil_from_unix_days(received_at.div_euclid(SECS_PER_DAY))?;
+    let (year, month, day) = add_calendar_months(year, month, day, months)?;
+    unix_days_from_civil(year, month, day)?
+        .checked_mul(SECS_PER_DAY)?
+        .checked_add(SECS_PER_DAY - 1)
+}
+
+fn leap(year: i64) -> bool {
+    year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0)
+}
+
+fn month_length(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if leap(year) {
+                29
+            } else {
+                28
+            }
+        }
+    }
+}
+
+fn add_calendar_months(year: i64, month: u32, day: u32, months: u32) -> Option<(i64, u32, u32)> {
+    let index = i64::from(month - 1).checked_add(i64::from(months))?;
+    let year = year.checked_add(index.div_euclid(12))?;
+    let month = u32::try_from(index.rem_euclid(12)).ok()? + 1;
+    Some((year, month, day.min(month_length(year, month))))
+}
+
+/// Howard Hinnant's `civil_from_days`, shifted so day 0 is 1970-01-01.
+fn civil_from_unix_days(days: i64) -> Option<(i64, u32, u32)> {
+    let z = days.checked_add(719_468)?;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = era.checked_mul(400)?.checked_add(yoe)?;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year = year.checked_add(1)?;
+    }
+    Some((year, u32::try_from(month).ok()?, u32::try_from(day).ok()?))
+}
+
+/// Howard Hinnant's `days_from_civil`, as days since 1970-01-01.
+fn unix_days_from_civil(mut year: i64, month: u32, day: u32) -> Option<i64> {
+    let m = i64::from(month);
+    if m <= 2 {
+        year = year.checked_sub(1)?;
+    }
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
 }
 
 // ---------------------------------------------------------------------------
@@ -904,13 +974,12 @@ mod tests {
     fn settings_defaults() {
         let s = settings(&[]).unwrap();
         assert_eq!(s.mode, Mode::Off);
-        assert_eq!(s.deadline_days, 30);
         assert_eq!(s.reminder_days_before, 7);
         assert_eq!(s.export_max_rows_per_store, 100_000);
         assert_eq!(s.opt_out_default_scope, Scope::Both);
         assert_eq!(s, DsrSettings::default());
         // blank takes the default
-        assert_eq!(settings(&[(KEY_DEADLINE_DAYS, "  ")]).unwrap(), s);
+        assert_eq!(settings(&[(KEY_REMINDER_DAYS_BEFORE, "  ")]).unwrap(), s);
     }
 
     #[test]
@@ -926,21 +995,17 @@ mod tests {
 
     #[test]
     fn settings_bounds_table() {
-        let cases: [(&str, &str, bool); 14] = [
-            (KEY_DEADLINE_DAYS, "6", false),
-            (KEY_DEADLINE_DAYS, "7", true),
-            (KEY_DEADLINE_DAYS, "90", true),
-            (KEY_DEADLINE_DAYS, "91", false),
+        let cases: [(&str, &str, bool); 10] = [
             (KEY_REMINDER_DAYS_BEFORE, "0", false),
             (KEY_REMINDER_DAYS_BEFORE, "1", true),
-            (KEY_REMINDER_DAYS_BEFORE, "30", true), // == default deadline of 30
-            (KEY_REMINDER_DAYS_BEFORE, "31", false),
+            (KEY_REMINDER_DAYS_BEFORE, "27", true),
+            (KEY_REMINDER_DAYS_BEFORE, "28", false),
             (KEY_EXPORT_MAX_ROWS, "99", false),
             (KEY_EXPORT_MAX_ROWS, "100", true),
             (KEY_EXPORT_MAX_ROWS, "10000000", true),
             (KEY_EXPORT_MAX_ROWS, "10000001", false),
-            (KEY_DEADLINE_DAYS, "-5", false),
-            (KEY_DEADLINE_DAYS, "abc", false),
+            (KEY_REMINDER_DAYS_BEFORE, "-5", false),
+            (KEY_REMINDER_DAYS_BEFORE, "abc", false),
         ];
         for (key, val, ok) in cases {
             let r = settings(&[(key, val)]);
@@ -953,19 +1018,17 @@ mod tests {
     }
 
     #[test]
-    fn settings_reminder_upper_bound_independent_of_deadline() {
-        let ok = settings(&[(KEY_DEADLINE_DAYS, "90"), (KEY_REMINDER_DAYS_BEFORE, "30")]);
-        assert_eq!(ok.unwrap().reminder_days_before, 30);
-        let bad = settings(&[(KEY_DEADLINE_DAYS, "90"), (KEY_REMINDER_DAYS_BEFORE, "31")]);
+    fn settings_reminder_upper_bound_is_27() {
+        let ok = settings(&[(KEY_REMINDER_DAYS_BEFORE, "27")]);
+        assert_eq!(ok.unwrap().reminder_days_before, 27);
+        let bad = settings(&[(KEY_REMINDER_DAYS_BEFORE, "28")]);
         assert_eq!(bad.unwrap_err().key, KEY_REMINDER_DAYS_BEFORE);
     }
 
     #[test]
-    fn settings_reminder_may_not_exceed_deadline() {
-        let r = settings(&[(KEY_DEADLINE_DAYS, "7"), (KEY_REMINDER_DAYS_BEFORE, "8")]);
-        assert_eq!(r.unwrap_err().key, KEY_REMINDER_DAYS_BEFORE);
-        let ok = settings(&[(KEY_DEADLINE_DAYS, "7"), (KEY_REMINDER_DAYS_BEFORE, "7")]);
-        assert!(ok.is_ok());
+    fn settings_reminder_ignores_a_retired_deadline() {
+        let ok = settings(&[("DSR_DEADLINE_DAYS", "7"), (KEY_REMINDER_DAYS_BEFORE, "8")]);
+        assert_eq!(ok.unwrap().reminder_days_before, 8);
     }
 
     #[test]
@@ -1158,26 +1221,98 @@ mod tests {
     // ---- deadline ----
 
     #[test]
+    fn calendar_month_due_by_matches_the_contract_table() {
+        // (receipt unix, months, due unix at 23:59:59 UTC)
+        let cases = [
+            (1_805_068_800, 1, 1_807_833_599), // 15 Mar 2027 -> 15 Apr 2027
+            (1_801_267_200, 1, 1_803_859_199), // 30 Jan 2027 -> 28 Feb 2027
+            (1_801_353_600, 1, 1_803_859_199), // 31 Jan 2027 -> 28 Feb 2027
+            (1_832_889_600, 1, 1_835_481_599), // 31 Jan 2028 -> 29 Feb 2028
+            (1_835_395_200, 1, 1_837_987_199), // 29 Feb 2028 -> 29 Mar 2028
+            (1_806_451_200, 1, 1_809_129_599), // 31 Mar 2027 -> 30 Apr 2027
+            (1_819_670_400, 1, 1_822_348_799), // 31 Aug 2027 -> 30 Sep 2027
+            (1_830_211_200, 1, 1_832_975_999), // 31 Dec 2027 -> 31 Jan 2028
+            (1_801_353_600, 3, 1_809_129_599), // 31 Jan + 3 months -> 30 Apr, not 28 Apr
+            (1_801_396_800, 1, 1_803_859_199), // 31 Jan 2027 12:00 still ends 28 Feb
+            (1_805_151_600, 1, 1_807_833_599), // 15 Mar 2027 23:00 still ends 15 Apr
+        ];
+        for (recv, months, due) in cases {
+            assert_eq!(due_by(recv, months), due, "recv={recv} n={months}");
+        }
+    }
+
+    #[test]
+    fn exact_due_second_stays_reminder_due() {
+        let s = DsrSettings::default();
+        let r = Request {
+            received_at: 1_805_068_800, // 15 Mar 2027 00:00:00 UTC
+            ..req(RequestKind::Export, State::Received)
+        };
+        let due = 1_807_833_599_i64; // 15 Apr 2027 23:59:59 UTC
+        let start = 1_807_142_400_i64; // 8 Apr 2027 00:00:00 UTC, seven days before
+        assert_eq!(due_at(&r, &s), due);
+        assert_eq!(status(&r, start - 1, &s), Timing::OnTrack);
+        assert_eq!(status(&r, start, &s), Timing::ReminderDue);
+        assert_eq!(status(&r, due, &s), Timing::ReminderDue);
+        assert_eq!(status(&r, due + 1, &s), Timing::Overdue);
+    }
+
+    #[test]
+    fn reminder_of_27_starts_after_a_january_31_receipt() {
+        let s = settings(&[(KEY_REMINDER_DAYS_BEFORE, "27")]).unwrap();
+        let r = Request {
+            received_at: 1_801_439_999, // 31 Jan 2027 23:59:59 UTC
+            ..req(RequestKind::Export, State::Received)
+        };
+        assert_eq!(due_at(&r, &s), 1_803_859_199); // 28 Feb 2027 23:59:59
+        assert_eq!(status(&r, r.received_at, &s), Timing::OnTrack);
+        assert_eq!(status(&r, 1_801_440_000, &s), Timing::ReminderDue); // 1 Feb 00:00
+    }
+
+    #[test]
+    fn retired_deadline_days_does_not_move_the_due_date() {
+        let plain = settings(&[]).unwrap();
+        let old = settings(&[("DSR_DEADLINE_DAYS", "7")]).unwrap();
+        assert_eq!(old, plain);
+        let r = req(RequestKind::Export, State::Received);
+        assert_eq!(due_at(&r, &old), due_at(&r, &plain));
+    }
+
+    #[test]
+    fn reminder_days_above_27_are_rejected() {
+        let bad = settings(&[(KEY_REMINDER_DAYS_BEFORE, "28")]);
+        assert_eq!(bad.unwrap_err().key, KEY_REMINDER_DAYS_BEFORE);
+        assert_eq!(
+            settings(&[(KEY_REMINDER_DAYS_BEFORE, "27")])
+                .unwrap()
+                .reminder_days_before,
+            27
+        );
+    }
+
+    #[test]
     fn deadline_math_literal() {
-        // received 2023-11-14T22:13:20Z = 1_700_000_000; +30d = +2_592_000 s.
+        // 2023-11-14T22:13:20Z is due 2023-12-14T23:59:59Z.
         let s = DsrSettings::default();
         let r = req(RequestKind::Export, State::Received);
-        assert_eq!(due_at(&r, &s), 1_702_592_000);
+        let due = 1_702_598_399;
+        assert_eq!(due_at(&r, &s), due);
         let table = [
             (1_699_999_999, Timing::Blocked(BlockReason::Clock)),
             (1_700_000_000, Timing::OnTrack),
-            (1_701_987_199, Timing::OnTrack), // 1 s before the reminder window
-            (1_701_987_200, Timing::ReminderDue), // due - 7d
-            (1_702_592_000, Timing::ReminderDue), // exactly at due
-            (1_702_592_001, Timing::Overdue),
+            (1_701_907_199, Timing::OnTrack), // 1 s before 7 Dec 00:00
+            (1_701_907_200, Timing::ReminderDue),
+            (due, Timing::ReminderDue),
+            (due + 1, Timing::Overdue),
         ];
         for (now, want) in table {
             assert_eq!(status(&r, now, &s), want, "now={now}");
         }
-        let s90 = settings(&[(KEY_DEADLINE_DAYS, "90"), (KEY_REMINDER_DAYS_BEFORE, "1")]).unwrap();
-        assert_eq!(due_at(&r, &s90), 1_707_776_000);
-        assert_eq!(status(&r, 1_707_689_599, &s90), Timing::OnTrack);
-        assert_eq!(status(&r, 1_707_689_600, &s90), Timing::ReminderDue);
+        let soon = settings(&[(KEY_REMINDER_DAYS_BEFORE, "1")]).unwrap();
+        assert_eq!(due_at(&r, &soon), due);
+        // 13 Dec 2023 00:00:00 is one day before the due date.
+        assert_eq!(status(&r, 1_702_425_599, &soon), Timing::OnTrack);
+        assert_eq!(status(&r, 1_702_425_600, &soon), Timing::ReminderDue);
     }
 
     #[test]
@@ -1196,7 +1331,7 @@ mod tests {
 
     #[test]
     fn deadline_extremes_do_not_panic() {
-        let s = settings(&[(KEY_DEADLINE_DAYS, "90")]).unwrap();
+        let s = DsrSettings::default();
         for received_at in [i64::MIN, i64::MIN + 1, -1, 0, i64::MAX - 1, i64::MAX] {
             for now in [i64::MIN, 0, i64::MAX] {
                 let r = Request {
