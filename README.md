@@ -30,9 +30,11 @@ Feature status is described honestly, because much of the work is built and test
 | Welcome messages and join roles, managed rules embeds | Available, off by default |
 | Flash-media expiry timer, bump reminders, member-triggered role snapshot and restore ("safeword") | Available, off by default |
 | Audit-log retry queue (re-sends log entries that failed to post) | Available, off by default |
-| Role commands and menus, temporary voice rooms, XP and levels, activity statistics | Built and tested, not yet connected |
+| Role commands and menus, XP and levels, activity statistics | Built and tested, not yet connected |
+| Temporary voice rooms | Shadow observation only: counts hub joins, creates no rooms |
 | Moderation case records and commands, starboard | Built and tested, not yet connected |
-| Raid detection, join screening, role memory (decision logic only) | Built and tested, not yet connected |
+| Raid detection, join screening, role memory (decision logic and storage) | Built and tested, not yet connected |
+| Shadow report counters, stat roles, data-request inventory | Built and tested, not yet connected |
 
 Most wired optional features have three modes: `off`, `shadow` (observe and report without acting)
 and `live`. Changing a setting for an unwired feature cannot enable it.
@@ -57,9 +59,10 @@ one; `shadow` is refused.
   action instead of guessing.
 - **Durable by design.** State is stored in SQLite with versioned migrations, and background work
   runs through a persistent job queue with bounded retries.
-- **Tested.** More than 3,100 automated tests (unit and integration). Continuous integration on
-  GitHub runs formatting checks, a locked-dependency build and the test suite on Linux with a pinned
-  Rust version (1.99.1). Strict Clippy lints are also run locally before changes are merged.
+- **Tested.** More than 4,400 automated tests (unit and integration). Reproduce the count with
+  `cargo test --locked --offline` and add up the `test result: ok. N passed` lines. Continuous
+  integration on GitHub runs formatting checks, strict Clippy, a locked-dependency build, the
+  test suite and the Python ops tests on Linux with a pinned Rust version (1.99.1).
 - **Documented.** The [architecture guide](docs/architecture.md) explains the code layout with
   diagrams, and `docs/verification/` has a design and test note for most features.
 
@@ -96,8 +99,9 @@ To run the checks:
 
 ```bash
 cargo fmt --all -- --check
-cargo test --locked
 cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked --offline
+python3 -B -m unittest discover -s tests/ops
 ```
 
 ## Before you reuse it
@@ -108,6 +112,10 @@ your server, and test everything in a staging server before production use.
 ## Project status
 
 Actively developed. Features are added in small, tested steps and switched on one at a time.
+The migration approval settings and the shadow report core are built and tested but not
+connected: no startup gate exists and no shadow report is produced. See
+[migration gate](docs/verification/MIGRATION-GATE.md) and
+[shadow report](docs/verification/SHADOW-REPORT.md).
 
 ## License
 

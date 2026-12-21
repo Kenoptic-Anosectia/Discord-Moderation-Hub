@@ -1,9 +1,11 @@
 # Migration gate: inventory and read-only probe
 
 The owner approved the design for **all stores**. The inventory and its source drift check are
-landed, and `storage::probe` now reports a store's state without writing. Nothing calls the
-probe or the pure approval policy: startup, store opens and `storage::migrate` are unchanged.
-The approval keys are reserved but not read yet; the gate is not active.
+landed, and `storage::probe` reports a store's state without writing. **Nothing calls the
+probe**: startup, store opens and `storage::migrate` are unchanged. Startup does read
+`MIGRATION_APPROVALS` and `MIGRATION_BACKUP_VERIFIED` and parses them into owned tokens that
+`Settings` carries, but nothing reads that result, so no store open is gated. **The gate is not
+active, and no startup gate exists at this base.**
 
 ## Inventory
 
@@ -133,6 +135,11 @@ include `wal_present`; adding it is outside this slice. No startup integration, 
 real-file run or operational safety claim is made.
 
 ## Approval grammar (implemented, unwired)
+
+The parser, the decision function and the token suggestion are implemented. Only
+`parse_approvals` and `backup_verified` have a caller outside the module
+(`src/features.rs:268`, `src/features.rs:285`); `decide`, `PendingStep` and `suggest_token`
+have none, and the module itself is marked "No startup caller yet" (`src/storage.rs:13`).
 
 `MIGRATION_APPROVALS` is a comma-separated ASCII list of `FEATURE@FROM>TO[!destructive]` tokens.
 Ignore ASCII whitespace around each token. A blank list is valid; empty comma entries are not.
