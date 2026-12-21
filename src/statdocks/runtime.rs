@@ -3,13 +3,13 @@
 //!
 //! The adapter turns a plain snapshot of what a cache holds about its guilds into the
 //! [`policy::Facts`] of ONE home guild, and one pure tick threads the shadow memory
-//! through [`shadow::simulate`] with those facts. It is the data half of a later
-//! runtime: it reads nothing, calls nothing and nothing calls it yet.
+//! through [`shadow::simulate`] with those facts. [`SerenitySnapshotSource`] builds
+//! that snapshot from the gateway cache; the fact and tick functions stay pure.
 //!
 //! The rules:
-//! * Cache only. The input is a plain value the caller built from a cache it already
-//!   holds. There is no serenity type, no HTTP call, no port, no clock read and no
-//!   file or environment read here; `now` comes in with the call.
+//! * Cache only. The source holds only the cache and the home id, not a Serenity
+//!   context or HTTP client. No clock, file or environment read is needed to make a
+//!   snapshot; `now` comes in with the tick.
 //! * A count that is unknown or incomplete is `None`, never zero. A known zero stays
 //!   `Some(0)`.
 //! * Only the home guild is read. Another guild in the snapshot never reaches the facts.
@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use serenity::all::{Cache, GuildId};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -303,6 +304,85 @@ pub fn tick(
 pub trait SnapshotSource: Send + Sync + 'static {
     /// Returns the current cache snapshot.
     fn snapshot(&self) -> CacheSnapshot;
+}
+
+/// Snapshot source scoped to the configured home guild in the gateway cache.
+pub struct SerenitySnapshotSource {
+    cache: Arc<Cache>,
+    home: u64,
+}
+
+impl SerenitySnapshotSource {
+    /// Uses the existing gateway cache. A zero home id always yields a cache miss.
+    pub fn new(cache: Arc<Cache>, home: u64) -> Self {
+        Self { cache, home }
+    }
+}
+
+impl SnapshotSource for SerenitySnapshotSource {
+    fn snapshot(&self) -> CacheSnapshot {
+        if self.home == 0 {
+            return CacheSnapshot::default();
+        }
+
+        let id = GuildId::new(self.home);
+        let unavailable = || {
+            CacheSnapshot::from_guilds(vec![CachedGuild {
+                id: self.home,
+                ..CachedGuild::default()
+            }])
+        };
+        if self.cache.unavailable_guilds().get(&id).is_some() {
+            return unavailable();
+        }
+        let Some(guild) = self.cache.guild(id) else {
+            return CacheSnapshot::default();
+        };
+        if guild.unavailable {
+            return unavailable();
+        }
+
+        // Read the totals and member map from the same cache view. On a mismatch,
+        // do not scan members or publish counts from the subset we have.
+        let cached_members = u64::try_from(guild.members.len()).ok();
+        let complete = cached_members == Some(guild.member_count);
+        let mut holders: BTreeMap<_, _> = guild
+            .roles
+            .keys()
+            .map(|role| (role.get(), complete.then_some(0)))
+            .collect();
+        let cached_bots = complete.then(|| {
+            let mut bots = 0;
+            for member in guild.members.values() {
+                bots += u64::from(member.user.bot);
+                for role in &member.roles {
+                    if let Some(Some(count)) = holders.get_mut(&role.get()) {
+                        *count += 1;
+                    }
+                }
+            }
+            // The guild-wide role is implicit in Discord member role lists.
+            if let Some(count) = holders.get_mut(&self.home) {
+                *count = Some(guild.member_count);
+            }
+            bots
+        });
+        let roles = holders
+            .into_iter()
+            .map(|(id, holders)| CachedRole { id, holders })
+            .collect();
+        CacheSnapshot::from_guilds(vec![CachedGuild {
+            id: self.home,
+            available: true,
+            member_count: Some(guild.member_count),
+            cached_members,
+            cached_bots,
+            roles,
+            boost_count: guild.premium_subscription_count,
+            // The guild channel map excludes threads, which are cached separately.
+            channel_count: u64::try_from(guild.channels.len()).ok(),
+        }])
+    }
 }
 
 /// Redacted summary emitted by one scheduled shadow tick.
@@ -1169,6 +1249,148 @@ mod tests {
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
+    }
+
+    fn seed_serenity_guild(cache: &serenity::all::Cache, id: u64, total: u64, members: &[bool]) {
+        use serenity::all::{
+            ChannelId, Guild, GuildChannel, GuildCreateEvent, GuildId, Member, Role, RoleId, UserId,
+        };
+
+        let mut guild = Guild::default();
+        guild.id = GuildId::new(id);
+        guild.member_count = total;
+        guild.premium_subscription_count = (id == HOME).then_some(0);
+        for raw_id in [444, 555, id] {
+            let mut role = Role::default();
+            role.id = RoleId::new(raw_id);
+            role.guild_id = guild.id;
+            guild.roles.insert(role.id, role);
+        }
+        for (i, &bot) in members.iter().enumerate() {
+            let mut member = Member::default();
+            member.guild_id = guild.id;
+            member.user.id = UserId::new(i as u64 + 1);
+            member.user.bot = bot;
+            if i == 0 {
+                member.roles.push(RoleId::new(444));
+            }
+            guild.members.insert(member.user.id, member);
+        }
+        let mut channel = GuildChannel::default();
+        channel.id = ChannelId::new(777);
+        channel.guild_id = guild.id;
+        guild.channels.insert(channel.id, channel);
+        let mut event: GuildCreateEvent =
+            serde_json::from_value(serde_json::to_value(&guild).unwrap()).unwrap();
+        cache.update(&mut event);
+    }
+
+    #[test]
+    fn serenity_snapshot_converts_only_the_home_guild() {
+        let cache = Arc::new(serenity::all::Cache::default());
+        seed_serenity_guild(&cache, OTHER, 1, &[false]);
+        seed_serenity_guild(&cache, HOME, 2, &[false, true]);
+        let source = SerenitySnapshotSource::new(cache.clone(), HOME);
+        let snapshot = source.snapshot();
+        assert_eq!(snapshot.guild_count(), 1);
+        let home = home_facts(&snapshot, HOME, NOW);
+        assert_eq!(home.status, HomeStatus::Complete);
+        assert_eq!(home.facts.member_total, Some(2));
+        assert_eq!(home.facts.human_total, Some(1));
+        assert_eq!(home.facts.bot_total, Some(1));
+        assert_eq!(home.facts.role_count(444), Some(1));
+        assert_eq!(home.facts.role_count(555), Some(0));
+        assert_eq!(home.facts.role_count(HOME), Some(2)); // implicit @everyone
+        assert_eq!(home.facts.role_count(666), None); // uncached role
+        assert_eq!(home.facts.boost_count, Some(0));
+        assert_eq!(home.facts.channel_count, Some(1));
+        assert_eq!(
+            home_facts(&snapshot, OTHER, NOW).status,
+            HomeStatus::Missing
+        );
+        let other = SerenitySnapshotSource::new(cache, OTHER).snapshot();
+        assert_eq!(home_facts(&other, OTHER, NOW).facts.boost_count, None);
+    }
+
+    #[test]
+    fn serenity_snapshot_does_not_publish_partial_member_counts_as_facts() {
+        for (total, members) in [
+            (3, &[false, true][..]),
+            (1, &[false, true][..]),
+            (2, &[][..]),
+        ] {
+            let cache = Arc::new(serenity::all::Cache::default());
+            seed_serenity_guild(&cache, HOME, total, members);
+            let snapshot = SerenitySnapshotSource::new(cache, HOME).snapshot();
+            assert_eq!(snapshot.guild_count(), 1);
+            let guild = &snapshot.guilds[0];
+            assert_eq!(guild.cached_bots, None);
+            assert!(guild.roles.iter().all(|role| role.holders.is_none()));
+            let home = home_facts(&snapshot, HOME, NOW);
+            assert_eq!(home.status, HomeStatus::Partial);
+            assert_eq!(home.facts.member_total, Some(total));
+            assert_eq!(home.facts.human_total, None);
+            assert_eq!(home.facts.bot_total, None);
+            assert_eq!(home.facts.role_count(444), None);
+            assert_eq!(home.facts.role_count(555), None);
+            assert_eq!(home.facts.role_count(HOME), None);
+        }
+    }
+
+    #[test]
+    fn serenity_snapshot_discards_facts_for_an_unavailable_home() {
+        let cache = Arc::new(serenity::all::Cache::default());
+        let source = SerenitySnapshotSource::new(cache.clone(), HOME);
+        assert_eq!(
+            home_facts(&source.snapshot(), HOME, NOW).status,
+            HomeStatus::Missing
+        );
+        seed_serenity_guild(&cache, HOME, 1, &[false]);
+        let mut event: serenity::all::GuildDeleteEvent =
+            serde_json::from_value(serde_json::json!({
+                "id": HOME.to_string(), "unavailable": true
+            }))
+            .unwrap();
+        cache.update(&mut event);
+        let snapshot = source.snapshot();
+        let home = home_facts(&snapshot, HOME, NOW);
+        assert_eq!(home.status, HomeStatus::Unavailable);
+        assert_eq!(home.facts, empty_facts(NOW));
+        assert_eq!(
+            SerenitySnapshotSource::new(cache, 0)
+                .snapshot()
+                .guild_count(),
+            0
+        );
+    }
+
+    #[test]
+    fn serenity_snapshot_scheduler_records_only_simulated_renames_with_known_facts() {
+        test_rt().block_on(async {
+            for (total, simulated) in [(1, 3), (2, 1)] {
+                let cache = Arc::new(serenity::all::Cache::default());
+                seed_serenity_guild(&cache, HOME, total, &[false]);
+                let source = Arc::new(SerenitySnapshotSource::new(cache, HOME));
+                let sink = TestSink::new();
+                let clock = FakeClock::new(NOW);
+                let docks = "111=members:FixtureMembers {n}|222=humans:FixtureHumans {n}|444=role:444:FixtureRole {n}";
+                let config = settings("shadow", &[(KEY_DOCKS, docks)]);
+                let handle = ShadowScheduler::new(clock.clone(), source, sink.clone(), HOME, config).spawn();
+                settle().await;
+                handle.shutdown();
+                handle.join().await;
+                clock.advance(3_600);
+                settle().await;
+
+                let reports = sink.take();
+                assert_eq!(reports.len(), 1);
+                assert_eq!(reports[0].simulated_renames, simulated);
+                assert_eq!(reports[0].skipped_docks, 3 - simulated);
+                let rendered = format!("{} {:?}", reports[0], reports[0]);
+                assert!(!rendered.contains("Fixture"));
+                assert!(!rendered.contains(&HOME.to_string()));
+            }
+        });
     }
 
     #[test]
