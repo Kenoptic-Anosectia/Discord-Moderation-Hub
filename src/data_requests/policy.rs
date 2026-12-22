@@ -173,6 +173,9 @@ pub struct DsrSettings {
     pub reminder_days_before: u32,
     pub export_max_rows_per_store: u64,
     pub opt_out_default_scope: Scope,
+    pub confirm_lifetime_minutes: u32,
+    pub confirm_max_failures: u32,
+    pub confirm_failure_window_minutes: u32,
 }
 
 impl Default for DsrSettings {
@@ -182,6 +185,9 @@ impl Default for DsrSettings {
             reminder_days_before: 7,
             export_max_rows_per_store: 100_000,
             opt_out_default_scope: Scope::Both,
+            confirm_lifetime_minutes: 10,
+            confirm_max_failures: 5,
+            confirm_failure_window_minutes: 15,
         }
     }
 }
@@ -222,6 +228,26 @@ impl DsrSettings {
 
 fn parse_int(key: &'static str, raw: &str, min: u64, max: u64) -> Result<u64, SettingsError> {
     parse_duration_secs(key, Some(raw), min, max).map_err(|_| SettingsError { key })
+}
+
+/// Verdict for one confirmation attempt. Binding the attempt to an account,
+/// home server, kind and request belongs to the journal, not here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmAttempt {
+    Accept,
+    Expired,
+    TooManyFailures,
+    ClockFault,
+}
+
+/// Placeholder until the lifetime and failure-window rules land. Always accepts.
+pub fn confirm_attempt(
+    _issued_at: i64,
+    _now: i64,
+    _recent_failures: &[i64],
+    _settings: &DsrSettings,
+) -> ConfirmAttempt {
+    ConfirmAttempt::Accept
 }
 
 // ---------------------------------------------------------------------------
@@ -1054,6 +1080,73 @@ mod tests {
         assert!(format!("{e}").len() < 200);
     }
 
+    #[test]
+    fn confirm_setting_bounds_reject_outside_the_inclusive_range() {
+        let cases = [
+            ("DSR_CONFIRM_LIFETIME_MINUTES", "1", false),
+            ("DSR_CONFIRM_LIFETIME_MINUTES", "2", true),
+            ("DSR_CONFIRM_LIFETIME_MINUTES", "60", true),
+            ("DSR_CONFIRM_LIFETIME_MINUTES", "61", false),
+            ("DSR_CONFIRM_MAX_FAILURES", "0", false),
+            ("DSR_CONFIRM_MAX_FAILURES", "1", true),
+            ("DSR_CONFIRM_MAX_FAILURES", "20", true),
+            ("DSR_CONFIRM_MAX_FAILURES", "21", false),
+            ("DSR_CONFIRM_FAILURE_WINDOW_MINUTES", "4", false),
+            ("DSR_CONFIRM_FAILURE_WINDOW_MINUTES", "5", true),
+            ("DSR_CONFIRM_FAILURE_WINDOW_MINUTES", "1440", true),
+            ("DSR_CONFIRM_FAILURE_WINDOW_MINUTES", "1441", false),
+            ("DSR_CONFIRM_LIFETIME_MINUTES", "abc", false),
+        ];
+        for (key, val, ok) in cases {
+            let r = settings(&[(key, val)]);
+            assert_eq!(r.is_ok(), ok, "{key}={val}");
+            if let Err(e) = r {
+                assert_eq!(e.key, key);
+                assert!(!e.to_string().contains(val), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn confirm_attempt_accepts_the_exact_lifetime_second() {
+        let s = DsrSettings::default();
+        let issued = 1_700_000_000_i64;
+        let exact = issued + i64::from(s.confirm_lifetime_minutes) * 60;
+        assert_eq!(
+            confirm_attempt(issued, exact, &[], &s),
+            ConfirmAttempt::Accept
+        );
+        assert_eq!(
+            confirm_attempt(issued, exact + 1, &[], &s),
+            ConfirmAttempt::Expired
+        );
+        assert_eq!(
+            confirm_attempt(issued, issued - 1, &[], &s),
+            ConfirmAttempt::ClockFault
+        );
+    }
+
+    #[test]
+    fn confirm_attempt_blocks_at_the_failure_count_limit() {
+        let s = DsrSettings::default();
+        let now = 1_700_000_000_i64;
+        let start = now - i64::from(s.confirm_failure_window_minutes) * 60;
+        let five = [start, start, now, now, now];
+        assert_eq!(
+            confirm_attempt(now, now, &five, &s),
+            ConfirmAttempt::TooManyFailures
+        );
+        let four_inside = [start - 1, start, now, now, now];
+        assert_eq!(
+            confirm_attempt(now, now, &four_inside, &s),
+            ConfirmAttempt::Accept
+        );
+        assert_eq!(
+            confirm_attempt(now, now, &[now + 1], &s),
+            ConfirmAttempt::ClockFault
+        );
+    }
+
     // ---- transitions ----
 
     #[test]
@@ -1147,7 +1240,7 @@ mod tests {
             (member(42), 42, false, OptOut, Ok(())),
             (member(42), 42, false, OptIn, Ok(())),
             (member(42), 42, false, Export, Ok(())),
-            (member(42), 42, false, Erasure, Err(Refusal::NotAuthorized)),
+            (member(42), 42, false, Erasure, Ok(())),
             (member(43), 42, false, OptOut, Err(Refusal::NotAuthorized)),
             (member(43), 42, false, Export, Err(Refusal::NotAuthorized)),
             (member(43), 42, false, Erasure, Err(Refusal::NotAuthorized)),
@@ -1174,20 +1267,36 @@ mod tests {
     }
 
     #[test]
-    fn erasure_verify_needs_explicit_owner_event() {
-        let r = req(RequestKind::Erasure, State::Received);
-        let now = 1_700_000_001;
+    fn member_opens_and_self_verifies_erasure_but_cannot_release_it() {
+        let now = 1_700_000_000;
+        let opened = open(9, 42, false, member(42), RequestKind::Erasure, now).unwrap();
+        assert_eq!(opened.state, State::Received);
+        let verified = advance(&opened, Event::Verify(member(42)), now).unwrap();
+        assert_eq!(verified.state, State::Verified);
         assert_eq!(
-            advance(&r, Event::Verify(member(42)), now).unwrap_err(),
-            Refusal::OwnerConfirmationRequired
+            advance(&verified, Event::Start(member(42)), now).unwrap_err(),
+            Refusal::NotAuthorized
+        );
+        let started = advance(&verified, Event::Start(owner()), now).unwrap();
+        assert_eq!(
+            advance(&started, Event::Complete(member(42)), now).unwrap_err(),
+            Refusal::NotAuthorized
         );
         assert_eq!(
-            advance(&r, Event::Verify(unknown(1)), now).unwrap_err(),
+            open(9, 42, false, member(43), RequestKind::Erasure, now).unwrap_err(),
+            Refusal::NotAuthorized
+        );
+        assert_eq!(
+            advance(&opened, Event::Verify(member(43)), now).unwrap_err(),
+            Refusal::NotAuthorized
+        );
+        assert_eq!(
+            advance(&opened, Event::Verify(unknown(42)), now).unwrap_err(),
             Refusal::AuthUnknown
         );
         assert_eq!(
-            advance(&r, Event::Verify(owner()), now).unwrap().state,
-            State::Verified
+            open(9, 42, true, member(42), RequestKind::Erasure, now).unwrap_err(),
+            Refusal::BotSubject
         );
     }
 
