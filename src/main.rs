@@ -29,6 +29,8 @@ mod role_menus;
 mod roles;
 mod safeword;
 mod settings;
+#[cfg(test)]
+mod shadow_entry;
 mod shadow_report;
 mod starboard;
 mod statdocks;
