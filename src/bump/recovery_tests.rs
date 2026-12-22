@@ -40,6 +40,12 @@ struct TestTime {
     /// When `hold` is set, a taken helper lock waits here instead of sleeping
     /// for 6s. The fixed sleep is what a late write can outlast.
     lock_gate: Arc<LockGate>,
+    /// Real-time stalls for the next runner clock reads, taken one per read in
+    /// order. Models a runner thread that is descheduled while it holds a claim.
+    runner_stalls_ms: std::sync::Mutex<Vec<u64>>,
+    /// One-shot real-time stall applied after the next `Rig::job` read, so the
+    /// caller acts on a view that is stale by this long.
+    stale_read_ms: AtomicU64,
 }
 
 struct LockGate {
@@ -65,6 +71,8 @@ impl TestTime {
                 release: std::sync::Mutex::new(false),
                 cv: std::sync::Condvar::new(),
             }),
+            runner_stalls_ms: std::sync::Mutex::new(Vec::new()),
+            stale_read_ms: AtomicU64::new(0),
         })
     }
 
@@ -156,6 +164,17 @@ impl Clock for TestTime {
 
 impl runner::Clock for TestTime {
     fn now(&self) -> i64 {
+        let stall = {
+            let mut stalls = self.runner_stalls_ms.lock().unwrap();
+            if stalls.is_empty() {
+                0
+            } else {
+                stalls.remove(0)
+            }
+        };
+        if stall > 0 {
+            std::thread::sleep(Duration::from_millis(stall));
+        }
         self.runner_secs()
     }
 
@@ -395,7 +414,12 @@ impl Rig {
     }
 
     fn job(&self, id: i64) -> Option<queue::JobView> {
-        queue::get(&self.inspect(), id).unwrap()
+        let view = queue::get(&self.inspect(), id).unwrap();
+        let stale = self.time.stale_read_ms.swap(0, SeqCst);
+        if stale > 0 {
+            std::thread::sleep(Duration::from_millis(stale));
+        }
+        view
     }
 
     fn row(&self) -> Option<BumpStateRow> {
@@ -510,8 +534,9 @@ impl Rig {
             .await;
             assert!(
                 progressed,
-                "timed out waiting for runner to reclaim job {id}: {:?}",
-                self.job(id)
+                "timed out waiting for runner to reclaim job {id}: {:?} DIAG runner={} before={before_attempts}",
+                self.job(id),
+                self.time.runner_secs()
             );
         }
         panic!(
@@ -985,6 +1010,9 @@ async fn r9_wake_path_contention_stops_at_the_attempt_limit() {
     let due = rig.t0 + INTERVAL;
     let job_id = rig.jobs()[0].id;
 
+    // A write that starts more than 1s after the helper lock is taken outlives
+    // the fixed 6s sleep (the real connection gives up after 5s).
+    rig.time.stall_after_lock_ms.store(1_500, SeqCst);
     rig.time.lock_reads_left.store(50, SeqCst);
     rig.time.set(due);
     assert!(
@@ -999,7 +1027,12 @@ async fn r9_wake_path_contention_stops_at_the_attempt_limit() {
     );
     assert!(
         wait_for(|| rig.has_alert("bump_reminder_retry_exhausted"), 5).await,
-        "exhaustion alert not delivered"
+        "exhaustion alert not delivered DIAG jobs={:?} alerts={:?} locks={} reads={} runner={}",
+        rig.jobs(),
+        rig.alerts(),
+        rig.time.locks_taken.load(SeqCst),
+        rig.time.clock_reads.load(SeqCst),
+        rig.time.runner_secs()
     );
 
     let jobs = rig.jobs();
@@ -1103,6 +1136,35 @@ async fn exhaustion_without_alert_channel_uses_redacted_fallback() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drive_to_terminal_waits_for_a_claim_that_lands_late() {
+    let rig = Rig::new();
+    let runtime = rig.runtime();
+    let registry = rig.start(&runtime).await;
+    registry.dispatch(&(), &confirmation(MESSAGE), &()).await;
+    let due = rig.t0 + INTERVAL;
+    let job_id = rig.jobs()[0].id;
+
+    *rig.time.bump_freeze.lock().unwrap() = Some(due - 1);
+    // The runner is slow to claim (first read) and slow to stamp the ack
+    // (second read), so the claim is `Running` for about half a second. The
+    // caller's first view of the job is stale: it still shows the job unclaimed
+    // while the claim is already running.
+    rig.time.runner_stalls_ms.lock().unwrap().extend([100, 400]);
+    rig.time.stale_read_ms.store(300, SeqCst);
+    rig.time.set(due);
+    rig.drive_to_terminal(&runtime, job_id, 8).await;
+    registry.stop().await;
+
+    let job = rig.job(job_id).unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(
+        job.attempts,
+        i64::from(queue::RetryPolicy::DEFAULT.max_attempts)
+    );
+    assert_eq!(job.last_error_code.as_deref(), Some("not_yet_due"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn guard_corrupt_load_is_terminal_in_one_attempt() {
     let rig = Rig::new();
     let runtime = rig.runtime();
@@ -1155,6 +1217,17 @@ async fn guard_failed_send_stays_marked_and_terminal_in_one_attempt() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn guard_early_wake_does_not_clear_independent_retry_work() {
+    early_wake_keeps_the_retry_armed().await;
+}
+
+/// The same guard when the retry worker is not scheduled until the test first
+/// yields, as happens on a loaded machine. On one thread that order is fixed.
+#[tokio::test(flavor = "current_thread")]
+async fn guard_early_wake_keeps_retry_when_the_retry_worker_runs_late() {
+    early_wake_keeps_the_retry_armed().await;
+}
+
+async fn early_wake_keeps_the_retry_armed() {
     let rig = Rig::new();
     let runtime = rig.runtime();
     let registry = rig.start(&runtime).await;
