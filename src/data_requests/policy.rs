@@ -12,6 +12,9 @@ pub const KEY_MODE: &str = "DSR_MODE";
 pub const KEY_REMINDER_DAYS_BEFORE: &str = "DSR_REMINDER_DAYS_BEFORE";
 pub const KEY_EXPORT_MAX_ROWS: &str = "DSR_EXPORT_MAX_ROWS_PER_STORE";
 pub const KEY_OPT_OUT_SCOPE: &str = "DSR_OPT_OUT_DEFAULT_SCOPE";
+pub const KEY_CONFIRM_LIFETIME_MINUTES: &str = "DSR_CONFIRM_LIFETIME_MINUTES";
+pub const KEY_CONFIRM_MAX_FAILURES: &str = "DSR_CONFIRM_MAX_FAILURES";
+pub const KEY_CONFIRM_FAILURE_WINDOW_MINUTES: &str = "DSR_CONFIRM_FAILURE_WINDOW_MINUTES";
 
 const SECS_PER_DAY: i64 = 86_400;
 
@@ -222,6 +225,17 @@ impl DsrSettings {
                 }
             };
         }
+        if let Some(raw) = get(KEY_CONFIRM_LIFETIME_MINUTES) {
+            s.confirm_lifetime_minutes =
+                parse_int(KEY_CONFIRM_LIFETIME_MINUTES, &raw, 2, 60)? as u32;
+        }
+        if let Some(raw) = get(KEY_CONFIRM_MAX_FAILURES) {
+            s.confirm_max_failures = parse_int(KEY_CONFIRM_MAX_FAILURES, &raw, 1, 20)? as u32;
+        }
+        if let Some(raw) = get(KEY_CONFIRM_FAILURE_WINDOW_MINUTES) {
+            s.confirm_failure_window_minutes =
+                parse_int(KEY_CONFIRM_FAILURE_WINDOW_MINUTES, &raw, 5, 1440)? as u32;
+        }
         Ok(s)
     }
 }
@@ -240,13 +254,40 @@ pub enum ConfirmAttempt {
     ClockFault,
 }
 
-/// Placeholder until the lifetime and failure-window rules land. Always accepts.
+/// Whether one confirmation attempt is acceptable.
+///
+/// `issued_at` and `now` are unix seconds. The lifetime is inclusive: the exact
+/// expiry second is still [`ConfirmAttempt::Accept`], and the next second is
+/// [`ConfirmAttempt::Expired`]. Failures at or after `now` minus the failure
+/// window count, including one at that exact start; `max` failures already
+/// recorded is [`ConfirmAttempt::TooManyFailures`]. A `now` before `issued_at`,
+/// a failure after `now`, or a lifetime that does not fit in the clock is
+/// [`ConfirmAttempt::ClockFault`]. This does not bind the attempt to an account.
 pub fn confirm_attempt(
-    _issued_at: i64,
-    _now: i64,
-    _recent_failures: &[i64],
-    _settings: &DsrSettings,
+    issued_at: i64,
+    now: i64,
+    recent_failures: &[i64],
+    settings: &DsrSettings,
 ) -> ConfirmAttempt {
+    if now < issued_at || recent_failures.iter().any(|&stamp| stamp > now) {
+        return ConfirmAttempt::ClockFault;
+    }
+    let lifetime = i64::from(settings.confirm_lifetime_minutes).saturating_mul(60);
+    let Some(expiry) = issued_at.checked_add(lifetime) else {
+        return ConfirmAttempt::ClockFault;
+    };
+    if now > expiry {
+        return ConfirmAttempt::Expired;
+    }
+    let window = i64::from(settings.confirm_failure_window_minutes).saturating_mul(60);
+    let window_start = now.saturating_sub(window);
+    let failures = recent_failures
+        .iter()
+        .filter(|&&stamp| stamp >= window_start && stamp <= now)
+        .count();
+    if failures >= settings.confirm_max_failures as usize {
+        return ConfirmAttempt::TooManyFailures;
+    }
     ConfirmAttempt::Accept
 }
 
@@ -329,8 +370,9 @@ pub enum Timing {
     Blocked(BlockReason),
 }
 
-/// Open a request. A bot subject is refused; the owner may open anything for anyone;
-/// a member may open an export / opt-out / opt-in for THEMSELVES only.
+/// Open a request. A bot subject is refused. The owner may record any kind for a
+/// member. A member may open an export, opt-out, opt-in, or erasure for
+/// THEMSELVES only. Unknown owner status still refuses an erasure.
 pub fn open(
     id: u64,
     subject: u64,
@@ -352,8 +394,9 @@ pub fn open(
     })
 }
 
-/// The owner may act on anyone's behalf. A member may act for THEMSELVES only, never on
-/// an erasure and never where `needs_owner` is set. Unknown ownership is refused.
+/// The owner may act for anyone. A known member may act for themselves, including
+/// opening or confirming their own erasure, unless `needs_owner` is set. Unknown
+/// owner status still allows non-erasure self-service and still refuses an erasure.
 fn authorize(
     kind: RequestKind,
     subject: u64,
@@ -363,7 +406,11 @@ fn authorize(
     if actor.is_owner == Tri::Yes {
         return Ok(());
     }
-    if !needs_owner && kind != RequestKind::Erasure && actor.id == subject {
+    let self_service = !needs_owner && actor.id == subject;
+    if self_service && actor.is_owner == Tri::No {
+        return Ok(());
+    }
+    if self_service && kind != RequestKind::Erasure {
         return Ok(());
     }
     match actor.is_owner {
@@ -373,25 +420,16 @@ fn authorize(
 }
 
 /// Legal transitions only: Received -> Verified -> InProgress -> Completed, and any
-/// non-terminal state -> Refused. An erasure's Verify needs an explicit owner event.
+/// non-terminal state -> Refused. The subject or the owner may verify an erasure.
+/// Starting or completing an erasure stays owner-only, as does every refusal.
 pub fn advance(req: &Request, event: Event, now: i64) -> Result<Request, Refusal> {
-    let (actor, needs_owner) = match event {
-        Event::Verify(a) => (a, false),
-        // `authorize` already keeps an erasure owner-only for every event.
-        Event::Start(a) | Event::Complete(a) => (a, false),
-        Event::Refuse(a) => (a, true),
+    let actor = match event {
+        Event::Verify(a) | Event::Start(a) | Event::Complete(a) | Event::Refuse(a) => a,
     };
-    match (req.kind, event) {
-        // An erasure is verified only by an explicit owner event.
-        (RequestKind::Erasure, Event::Verify(a)) if a.is_owner != Tri::Yes => {
-            return Err(if a.is_owner == Tri::Unknown {
-                Refusal::AuthUnknown
-            } else {
-                Refusal::OwnerConfirmationRequired
-            });
-        }
-        _ => authorize(req.kind, req.subject, actor, needs_owner)?,
-    }
+    let needs_owner = matches!(event, Event::Refuse(_))
+        || (req.kind == RequestKind::Erasure
+            && matches!(event, Event::Start(_) | Event::Complete(_)));
+    authorize(req.kind, req.subject, actor, needs_owner)?;
     if req.received_at > now {
         return Err(Refusal::Clock);
     }
@@ -1003,6 +1041,9 @@ mod tests {
         assert_eq!(s.reminder_days_before, 7);
         assert_eq!(s.export_max_rows_per_store, 100_000);
         assert_eq!(s.opt_out_default_scope, Scope::Both);
+        assert_eq!(s.confirm_lifetime_minutes, 10);
+        assert_eq!(s.confirm_max_failures, 5);
+        assert_eq!(s.confirm_failure_window_minutes, 15);
         assert_eq!(s, DsrSettings::default());
         // blank takes the default
         assert_eq!(settings(&[(KEY_REMINDER_DAYS_BEFORE, "  ")]).unwrap(), s);
@@ -1103,6 +1144,17 @@ mod tests {
             if let Err(e) = r {
                 assert_eq!(e.key, key);
                 assert!(!e.to_string().contains(val), "{key}");
+            } else {
+                let stored = r.unwrap();
+                let got = match key {
+                    KEY_CONFIRM_LIFETIME_MINUTES => u64::from(stored.confirm_lifetime_minutes),
+                    KEY_CONFIRM_MAX_FAILURES => u64::from(stored.confirm_max_failures),
+                    KEY_CONFIRM_FAILURE_WINDOW_MINUTES => {
+                        u64::from(stored.confirm_failure_window_minutes)
+                    }
+                    _ => panic!("unexpected key"),
+                };
+                assert_eq!(got, val.parse::<u64>().unwrap(), "{key}");
             }
         }
     }

@@ -288,6 +288,12 @@
 # DSR_EXPORT_MAX_ROWS_PER_STORE = "100000"
 # Default opt-out scope: stats, levels, or both (default).
 # DSR_OPT_OUT_DEFAULT_SCOPE = "both"
+# Minutes a self-confirmation stays valid (2-60); default 10.
+# DSR_CONFIRM_LIFETIME_MINUTES = "10"
+# Failed confirmation attempts allowed in the window (1-20); default 5.
+# DSR_CONFIRM_MAX_FAILURES = "5"
+# Minutes that count those failures (5-1440); default 15.
+# DSR_CONFIRM_FAILURE_WINDOW_MINUTES = "15"
 
 # Levels XP retention
 # XP retention mode: off (default), shadow, live; unknown is off.

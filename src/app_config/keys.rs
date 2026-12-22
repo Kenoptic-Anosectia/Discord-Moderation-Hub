@@ -18,6 +18,9 @@ pub const KNOWN_KEYS: &[&str] = &[
     "BUMP_ROLE_ID",
     "BUMP_SUCCESS_MARKER",
     "CORE_DB_PATH",
+    "DSR_CONFIRM_FAILURE_WINDOW_MINUTES",
+    "DSR_CONFIRM_LIFETIME_MINUTES",
+    "DSR_CONFIRM_MAX_FAILURES",
     "DSR_EXPORT_MAX_ROWS_PER_STORE",
     "DSR_MODE",
     "DSR_OPT_OUT_DEFAULT_SCOPE",
@@ -466,6 +469,41 @@ mod tests {
             !example_assignment_keys().contains(&"DSR_DEADLINE_DAYS"),
             "DSR_DEADLINE_DAYS is still assigned in the example"
         );
+    }
+
+    #[test]
+    fn confirm_settings_are_registered_once_and_the_example_stays_inert() {
+        const KEYS: &[&str] = &[
+            "DSR_CONFIRM_FAILURE_WINDOW_MINUTES",
+            "DSR_CONFIRM_LIFETIME_MINUTES",
+            "DSR_CONFIRM_MAX_FAILURES",
+        ];
+        let example = example_assignment_keys();
+        for key in KEYS {
+            assert_eq!(
+                KNOWN_KEYS.iter().filter(|known| *known == key).count(),
+                1,
+                "{key}: must be registered exactly once"
+            );
+            assert_eq!(
+                example.iter().filter(|name| *name == key).count(),
+                1,
+                "{key}: needs exactly one example assignment"
+            );
+            let line = EXAMPLE
+                .lines()
+                .find(|line| {
+                    line.trim_start_matches('#')
+                        .trim_start()
+                        .split_once('=')
+                        .is_some_and(|(name, _)| name.trim() == *key)
+                })
+                .expect("example line");
+            assert!(
+                line.starts_with("# "),
+                "{key}: example line is not commented"
+            );
+        }
     }
 
     #[test]
