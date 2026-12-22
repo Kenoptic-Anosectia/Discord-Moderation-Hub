@@ -552,6 +552,11 @@ impl Rig {
             if current.state.is_terminal() {
                 return;
             }
+            assert_ne!(
+                self.job(id).map(|j| j.state),
+                Some(JobState::Running),
+                "the fake clock must not move while claim {claim} of job {id} is in flight"
+            );
             self.time.advance(300);
             runtime.retry_signal.notify_one();
         }
