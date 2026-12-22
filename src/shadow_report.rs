@@ -495,4 +495,60 @@ mod tests {
             assert!(!all.contains(sentinel));
         }
     }
+
+    #[test]
+    fn shadow_state_lines_cover_refusal_failure_and_recovery() {
+        let (r, h) = mk(0, 60);
+        r.set_state(LOGGER, FeatureState::Refused(RefuseCause::ConfigInvalid));
+        r.set_state(LOGGER, FeatureState::Observing);
+        r.record(LOGGER, Outcome::Error, Reason::ObserverFailed);
+        r.record(LOGGER, Outcome::Error, Reason::ObserverFailed); // A repeat adds no line.
+        r.record(LOGGER, Outcome::Skip, Reason::Unchanged);
+        let expected = [
+            "shadow_state feature=logger state=refused cause=config_invalid",
+            "shadow_state feature=logger state=observing cause=recovered",
+            "shadow_state feature=logger state=observing cause=observer_failed",
+            "shadow_state feature=logger state=observing cause=recovered",
+        ];
+        assert_eq!(h.lines(), expected.map(String::from));
+    }
+
+    #[test]
+    fn full_interval_row_reports_complete_coverage() {
+        let (r, h) = mk(0, 60);
+        r.set_state(LOGGER, FeatureState::Observing);
+        r.record(LOGGER, Outcome::Skip, Reason::Unchanged);
+        h.advance(60);
+        r.tick();
+        chk(&h, IV, "feature=logger state=observing seen=1");
+        chk(&h, IV, "coverage=complete");
+    }
+
+    #[test]
+    fn interval_setting_accepts_bounds_and_rejects_outside() {
+        for secs in [60, 3600] {
+            assert!(ShadowReport::new(system_clock, stdout_sink, secs).is_ok());
+        }
+        for secs in [59, 3601] {
+            assert_eq!(
+                ShadowReport::new(system_clock, stdout_sink, secs).err(),
+                Some("shadow_interval_invalid")
+            );
+        }
+    }
+
+    #[test]
+    fn day_counter_at_u64_max_drops_decision_and_marks_partial() {
+        let (r, h) = mk(0, 60);
+        r.set_state(LOGGER, FeatureState::Observing);
+        r.record(LOGGER, Outcome::Skip, Reason::Unchanged);
+        // Counting alone cannot overflow the day window; seed it to its limit.
+        r.0.lock().unwrap().counts[1][LOGGER as usize].0 = u64::MAX;
+        r.record(LOGGER, Outcome::Skip, Reason::Unchanged); // Dropped from both windows.
+        h.advance(60);
+        r.tick();
+        chk(&h, IV, "feature=logger");
+        chk(&h, IV, "seen=1");
+        chk(&h, IV, "coverage=partial");
+    }
 }
