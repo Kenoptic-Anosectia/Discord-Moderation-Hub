@@ -37,6 +37,8 @@ struct TestTime {
     /// Bump-clock reads. A busy mark fails before the staff alert reads the
     /// clock again, which is the second read of that claim.
     clock_reads: AtomicUsize,
+    /// `clock_reads` when the latest helper lock was taken (before that read counts).
+    reads_at_lock: AtomicUsize,
     /// When `hold` is set, a taken helper lock waits here instead of sleeping
     /// for 6s. The fixed sleep is what a late write can outlast.
     lock_gate: Arc<LockGate>,
@@ -66,6 +68,7 @@ impl TestTime {
             locks_taken: AtomicUsize::new(0),
             stall_after_lock_ms: AtomicU64::new(0),
             clock_reads: AtomicUsize::new(0),
+            reads_at_lock: AtomicUsize::new(0),
             lock_gate: Arc::new(LockGate {
                 hold: AtomicBool::new(false),
                 release: std::sync::Mutex::new(false),
@@ -107,9 +110,17 @@ impl TestTime {
         conn.execute_batch("BEGIN IMMEDIATE").unwrap();
         self.last_lock_at.store(runner, SeqCst);
         self.lock_reads_left.fetch_sub(1, SeqCst);
+        // Before `locks_taken` moves, so a waiter that sees lock N sees its read count.
+        self.reads_at_lock
+            .store(self.clock_reads.load(SeqCst), SeqCst);
         self.locks_taken.fetch_add(1, SeqCst);
         let gate = Arc::clone(&self.lock_gate);
         let hold = gate.hold.load(SeqCst);
+        if hold {
+            // The previous held lock is gone (this one could not start before its
+            // rollback), so the gate is closed again for this lock.
+            *gate.release.lock().unwrap() = false;
+        }
         std::thread::spawn(move || {
             if hold {
                 let mut released = gate.release.lock().unwrap();
@@ -480,64 +491,69 @@ impl Rig {
 
     /// Keep the helper lock until the busy mark has failed.
     ///
-    /// `reads_before` is the bump-clock count just before this claim is released.
-    /// The claim reads the clock, then marks. The staff alert after `storage_busy`
-    /// reads it again, still before the runner records the retry. Releasing on
-    /// that second read lets the acknowledgement land, and the caller must not
+    /// `nth_lock` is the 1-based helper lock of the claim being held. The claim
+    /// reads the bump clock (taking the lock), then marks. The staff alert after
+    /// `storage_busy` reads it again, still before the runner records the retry,
+    /// so that second read is the observable event "the mark has failed".
+    /// Releasing on it lets the acknowledgement land, and the caller must not
     /// advance the fake clock until it has observed `Pending`.
-    async fn hold_lock_until_busy_mark_fails(&self, reads_before: usize) {
+    async fn hold_lock_until_busy_mark_fails(&self, nth_lock: usize) {
         assert!(
-            wait_for(|| self.time.locks_taken.load(SeqCst) >= 1, 10).await,
-            "handler did not take the busy lock"
+            wait_for(|| self.time.locks_taken.load(SeqCst) >= nth_lock, 25).await,
+            "handler did not take busy lock {nth_lock}"
         );
         let failed = wait_for(
-            || self.time.clock_reads.load(SeqCst) >= reads_before + 2,
+            || self.time.clock_reads.load(SeqCst) >= self.time.reads_at_lock.load(SeqCst) + 2,
             20,
         )
         .await;
         assert!(
             failed,
-            "busy mark did not fail while the lock was held; reads={}",
+            "busy mark did not fail while lock {nth_lock} was held; reads={}",
             self.time.clock_reads.load(SeqCst)
         );
         self.time.release_held_lock();
     }
 
+    /// Drive `id` to a terminal state, one claim per round.
+    ///
+    /// Round N waits until claim N has been acknowledged (`attempts >= N` and
+    /// not running, judged from a single read), and only then advances the fake
+    /// clock past the retry delay. "Not running" alone is not enough: a job
+    /// that has not been claimed yet is not running either, and a clock moved
+    /// while a claim is in flight is what that claim's acknowledgement is
+    /// stamped with, so its retry would not be due.
     async fn drive_to_terminal(&self, runtime: &Arc<BumpRuntime>, id: i64, max_rounds: usize) {
-        for _ in 0..max_rounds {
-            let not_running = wait_for(
-                || self.job(id).is_some_and(|j| j.state != JobState::Running),
+        for claim in 1..=max_rounds {
+            if self.time.lock_gate.hold.load(SeqCst) {
+                self.hold_lock_until_busy_mark_fails(claim).await;
+            }
+            let wanted = i64::try_from(claim).unwrap();
+            let mut seen = None;
+            let acked = wait_for(
+                || {
+                    seen = self
+                        .job(id)
+                        .filter(|j| j.attempts >= wanted && j.state != JobState::Running);
+                    seen.is_some()
+                },
                 25,
             )
             .await;
             assert!(
-                not_running,
-                "timed out waiting for job {id} to leave running: {:?}",
-                self.job(id)
+                acked,
+                "timed out waiting for claim {claim} of job {id} to be acknowledged: {:?} runner={}",
+                self.job(id),
+                self.time.runner_secs()
             );
-            let Some(current) = self.job(id) else {
+            let Some(current) = seen else {
                 panic!("job {id} disappeared before reaching terminal");
             };
             if current.state.is_terminal() {
                 return;
             }
-            let before_attempts = current.attempts;
             self.time.advance(300);
             runtime.retry_signal.notify_one();
-            let progressed = wait_for(
-                || {
-                    self.job(id)
-                        .is_some_and(|j| j.attempts > before_attempts || j.state.is_terminal())
-                },
-                10,
-            )
-            .await;
-            assert!(
-                progressed,
-                "timed out waiting for runner to reclaim job {id}: {:?} DIAG runner={} before={before_attempts}",
-                self.job(id),
-                self.time.runner_secs()
-            );
         }
         panic!(
             "job {id} did not reach terminal within {max_rounds} rounds: {:?}",
@@ -608,10 +624,9 @@ async fn r1_busy_mark_is_retried_by_the_runner_and_posts_once() {
     // late write commits and the claim is Done.
     rig.time.stall_after_lock_ms.store(4_500, SeqCst);
     rig.time.lock_gate.hold.store(true, SeqCst);
-    let reads_before = rig.time.clock_reads.load(SeqCst);
     rig.time.lock_reads_left.store(1, SeqCst);
     rig.time.set(due);
-    rig.hold_lock_until_busy_mark_fails(reads_before).await;
+    rig.hold_lock_until_busy_mark_fails(1).await;
     rig.settle(job_id).await;
     let after_first = rig.jobs();
     assert_eq!(after_first.len(), 1);
@@ -812,10 +827,9 @@ async fn r6c_mixed_early_and_busy_failures_share_one_claim_budget() {
 
     rig.time.stall_after_lock_ms.store(4_500, SeqCst);
     rig.time.lock_gate.hold.store(true, SeqCst);
-    let reads_before = rig.time.clock_reads.load(SeqCst);
     rig.time.lock_reads_left.store(1, SeqCst);
     rig.time.set(after_first.due_at);
-    rig.hold_lock_until_busy_mark_fails(reads_before).await;
+    rig.hold_lock_until_busy_mark_fails(1).await;
     rig.settle(job_id).await;
     let after_second = rig.job(job_id).unwrap();
     assert_eq!(
@@ -1010,9 +1024,11 @@ async fn r9_wake_path_contention_stops_at_the_attempt_limit() {
     let due = rig.t0 + INTERVAL;
     let job_id = rig.jobs()[0].id;
 
-    // A write that starts more than 1s after the helper lock is taken outlives
-    // the fixed 6s sleep (the real connection gives up after 5s).
+    // A write that starts more than 1s after a helper lock is taken would
+    // outlive a fixed 6s sleep (the real connection gives up after 5s), so each
+    // lock is held until its claim's busy mark has failed (`drive_to_terminal`).
     rig.time.stall_after_lock_ms.store(1_500, SeqCst);
+    rig.time.lock_gate.hold.store(true, SeqCst);
     rig.time.lock_reads_left.store(50, SeqCst);
     rig.time.set(due);
     assert!(
@@ -1027,11 +1043,10 @@ async fn r9_wake_path_contention_stops_at_the_attempt_limit() {
     );
     assert!(
         wait_for(|| rig.has_alert("bump_reminder_retry_exhausted"), 5).await,
-        "exhaustion alert not delivered DIAG jobs={:?} alerts={:?} locks={} reads={} runner={}",
+        "exhaustion alert not delivered; jobs={:?} alerts={:?} locks={} runner={}",
         rig.jobs(),
         rig.alerts(),
         rig.time.locks_taken.load(SeqCst),
-        rig.time.clock_reads.load(SeqCst),
         rig.time.runner_secs()
     );
 
@@ -1247,13 +1262,19 @@ async fn early_wake_keeps_the_retry_armed() {
         "precondition: retry armed"
     );
 
-    rig.time.skew_once.store(1, SeqCst);
+    // Early wake: the bump clock stays at t0, before the job is due and before
+    // the armed retry's own deadline. A one-shot skew would be consumed by
+    // whichever reader comes first, including the retry worker, which then
+    // runs the retry and (correctly) clears it; a frozen reading is the same
+    // for every reader, so only the claim can act on it.
+    *rig.time.bump_freeze.lock().unwrap() = Some(rig.t0);
     rig.time.set(due);
-    assert!(
-        wait_for(|| rig.time.skew_once.load(SeqCst) == 0, 10).await,
-        "handler did not run"
-    );
     rig.settle(job_id).await;
+    assert_eq!(
+        rig.job(job_id).unwrap().last_error_code.as_deref(),
+        Some("not_yet_due"),
+        "the wake ran early"
+    );
     assert!(
         runtime.home.lock().await.retry.is_some(),
         "early wake must not clear retry"
