@@ -10,11 +10,56 @@ use std::path::Path;
 use super::keys::KNOWN_KEYS;
 use super::loader::{ConfigError, ConfigFile, ErrorCode, Layered, KEY_CONFIG_PATH, MAX_TEXT_BYTES};
 
+/// File validity only: callers still validate required settings and their values.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConfigValidity {
+    Valid,
+    FileCorrupt,
+    UnknownKeyPresent,
+}
+
+impl ConfigValidity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Valid => "valid",
+            Self::FileCorrupt => "file_corrupt",
+            Self::UnknownKeyPresent => "unknown_key_present",
+        }
+    }
+}
+
+impl fmt::Display for ConfigValidity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for ConfigValidity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
 pub struct Loaded {
     file: Option<ConfigFile>,
+    validity: ConfigValidity,
 }
 
 impl Loaded {
+    #[allow(dead_code, reason = "consumed by the follow-up shadow selector")]
+    pub fn validity(&self) -> ConfigValidity {
+        self.validity
+    }
+
+    /// Like `lookup`, but never reads a value when the config file is invalid.
+    #[allow(dead_code, reason = "consumed by the follow-up shadow selector")]
+    pub fn checked_lookup(&self, key: &str) -> Result<Option<String>, ConfigValidity> {
+        match self.validity() {
+            ConfigValidity::Valid => Ok(self.lookup()(key)),
+            invalid => Err(invalid),
+        }
+    }
+
     pub fn lookup(&self) -> impl Fn(&str) -> Option<String> + '_ {
         let env: &dyn Fn(&str) -> Option<String> = &|key| match std::env::var(key) {
             Ok(value) => Some(value),
@@ -37,6 +82,15 @@ impl Loaded {
 pub struct StartupError {
     code: &'static str,
     key: Option<String>,
+}
+
+impl StartupError {
+    /// A refused file never creates a `Loaded`; selectors can report this verdict
+    /// instead of formatting the ordinary startup diagnostic.
+    #[allow(dead_code, reason = "consumed by the follow-up shadow selector")]
+    pub fn validity(&self) -> ConfigValidity {
+        ConfigValidity::FileCorrupt
+    }
 }
 
 impl fmt::Display for StartupError {
@@ -141,7 +195,12 @@ pub fn load() -> Result<Loaded, StartupError> {
         "Config env keys to move",
         &report.env_keys_to_move(&names, KNOWN_KEYS),
     );
-    Ok(Loaded { file })
+    let validity = if unknown.is_empty() {
+        ConfigValidity::Valid
+    } else {
+        ConfigValidity::UnknownKeyPresent
+    };
+    Ok(Loaded { file, validity })
 }
 
 fn report_names(label: &str, names: &[String]) {
@@ -402,6 +461,117 @@ mod tests {
             .unwrap(),
         );
         assert!(stdout.contains("Config file: none"));
+    }
+
+    #[test]
+    fn unknown_safety_key_refuses_checked_lookup_without_disclosing_the_key() {
+        const TYPO: &str = "SHADOW_ALL_SENTINEL_TYPO";
+        if child() {
+            let loaded = load().unwrap();
+            let verdict = loaded.validity();
+            assert_eq!(verdict, ConfigValidity::UnknownKeyPresent);
+            assert_eq!(verdict.as_str(), "unknown_key_present");
+            let debug = format!("{verdict:?}");
+            assert!(!debug.contains(TYPO));
+            assert_eq!(debug, "unknown_key_present");
+            assert_eq!(verdict.to_string(), "unknown_key_present");
+
+            // Ordinary callers still see the environment fallback, but checked
+            // callers must not get a value (even a valid one) from either layer.
+            assert_eq!(loaded.lookup()("SHADOW_ALL").as_deref(), Some("true"));
+            assert_eq!(loaded.lookup()("GUILD_ID").as_deref(), Some("501"));
+            for key in ["SHADOW_ALL", "GUILD_ID", "VC_MODE"] {
+                assert_eq!(loaded.checked_lookup(key), Err(verdict));
+            }
+            return;
+        }
+
+        let scratch = Scratch::new("unknown-safety-key");
+        let name = "shadow-verdict.toml";
+        fs::write(
+            scratch.0.join(name),
+            format!("{TYPO} = true\nGUILD_ID = 501\n"),
+        )
+        .unwrap();
+        let stdout = assert_passed(
+            command(
+                "app_config::startup::tests::unknown_safety_key_refuses_checked_lookup_without_disclosing_the_key",
+                &scratch.0,
+            )
+            .env("CONFIG_PATH", name)
+            .env("SHADOW_ALL", "true")
+            .output()
+            .unwrap(),
+        );
+        assert!(stdout
+            .lines()
+            .any(|line| line == format!("Config unknown keys: {TYPO}")));
+    }
+
+    #[test]
+    fn omitted_safety_key_is_valid_and_checked_lookup_preserves_layering() {
+        if child() {
+            let loaded = load().unwrap();
+            let verdict = loaded.validity();
+            assert_eq!(verdict, ConfigValidity::Valid);
+            assert_eq!(verdict.as_str(), "valid");
+            assert_eq!(format!("{verdict:?}"), "valid");
+            assert_eq!(verdict.to_string(), "valid");
+            assert_eq!(loaded.checked_lookup("SHADOW_ALL"), Ok(None));
+            assert_eq!(loaded.checked_lookup("GUILD_ID"), Ok(Some("501".into())));
+            assert_eq!(loaded.checked_lookup("FLASH_MODE"), Ok(Some("".into())));
+            assert_eq!(loaded.checked_lookup("VC_MODE"), Ok(Some("off".into())));
+            return;
+        }
+
+        let scratch = Scratch::new("omitted-safety-key");
+        let name = "shadow-verdict.toml";
+        fs::write(scratch.0.join(name), "GUILD_ID = 501\nFLASH_MODE = ''\n").unwrap();
+        assert_passed(
+            command(
+                "app_config::startup::tests::omitted_safety_key_is_valid_and_checked_lookup_preserves_layering",
+                &scratch.0,
+            )
+            .env("CONFIG_PATH", name)
+            .env("GUILD_ID", "601")
+            .env("FLASH_MODE", "shadow")
+            .env("VC_MODE", "off")
+            .output()
+            .unwrap(),
+        );
+    }
+
+    #[test]
+    fn corrupt_file_refuses_loading_with_a_redacted_validity_verdict() {
+        if child() {
+            let error = load()
+                .err()
+                .expect("corrupt config must not yield a lookup");
+            let verdict = error.validity();
+            assert_eq!(verdict, ConfigValidity::FileCorrupt);
+            assert_eq!(verdict.as_str(), "file_corrupt");
+            assert_eq!(format!("{verdict:?}"), "file_corrupt");
+            assert_eq!(verdict.to_string(), "file_corrupt");
+            return;
+        }
+
+        let scratch = Scratch::new("corrupt-shadow-config");
+        let name = "sentinel-corrupt-shadow.toml";
+        fs::write(
+            scratch.0.join(name),
+            "SHADOW_ALL = [ # sentinel-corrupt-value",
+        )
+        .unwrap();
+        assert_passed(
+            command(
+                "app_config::startup::tests::corrupt_file_refuses_loading_with_a_redacted_validity_verdict",
+                &scratch.0,
+            )
+            .env("CONFIG_PATH", name)
+            .env("SHADOW_ALL", "true")
+            .output()
+            .unwrap(),
+        );
     }
 
     #[test]
