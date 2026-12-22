@@ -233,7 +233,7 @@ mod tests {
             ),
             (
                 RequestKind::Erasure,
-                MEMBER_SELF,
+                MEMBER_OTHER,
                 false,
                 Refusal::NotAuthorized,
                 "not_authorized",
@@ -252,9 +252,20 @@ mod tests {
     }
 
     #[test]
-    fn erasure_still_requires_owner_verification() {
+    fn member_may_self_confirm_an_erasure_but_cannot_start_it() {
+        let live = settings(Mode::Live);
+        for (requester, verifier) in [(MEMBER_SELF, MEMBER_SELF), (OWNER, MEMBER_SELF)] {
+            let request = PreviewRequest {
+                kind: RequestKind::Erasure,
+                requester,
+                verifier,
+                ..subject_export()
+            };
+            let got = preview(request, &[], &live);
+            assert!(matches!(got, Ok(Preview::Retention(_))));
+        }
         for (verifier, reason) in [
-            (MEMBER_SELF, Refusal::OwnerConfirmationRequired),
+            (MEMBER_OTHER, Refusal::NotAuthorized),
             (UNKNOWN_OTHER, Refusal::AuthUnknown),
         ] {
             let request = PreviewRequest {
@@ -265,6 +276,21 @@ mod tests {
             };
             assert_eq!(preview(request, &[], &settings(Mode::Live)), Err(reason));
         }
+        let member = Actor {
+            id: FIXTURE_SUBJECT,
+            is_owner: Tri::No,
+        };
+        let owner = Actor {
+            id: 2,
+            is_owner: Tri::Yes,
+        };
+        let opened =
+            policy::open(0, FIXTURE_SUBJECT, false, member, RequestKind::Erasure, 0).unwrap();
+        let verified = policy::advance(&opened, Event::Verify(member), 0).unwrap();
+        let deny = Err(Refusal::NotAuthorized);
+        assert_eq!(policy::advance(&verified, Event::Start(member), 0), deny);
+        let started = policy::advance(&verified, Event::Start(owner), 0).unwrap();
+        assert_eq!(policy::advance(&started, Event::Complete(member), 0), deny);
     }
 
     #[test]
