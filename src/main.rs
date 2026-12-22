@@ -29,6 +29,7 @@ mod role_menus;
 mod roles;
 mod safeword;
 mod settings;
+mod shadow_entry;
 mod shadow_report;
 mod starboard;
 mod statdocks;
@@ -4904,8 +4905,18 @@ fn with_embed_command(
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    // Return refusals before Discord setup; Result termination prints StartupError's safe line.
-    let loaded = app_config::startup::load()?;
+    let pilot = std::env::args_os().skip(1).any(|a| a == "--shadow-pilot");
+    let Some(loaded) = shadow_entry::before_setup(
+        if pilot {
+            shadow_entry::Entry::Dedicated
+        } else {
+            shadow_entry::Entry::Ordinary
+        },
+        app_config::startup::load(),
+    )?
+    else {
+        return Ok(());
+    };
     let config = Arc::new(Config::from_lookup(&loaded.lookup())?);
     let token = config.discord_token.clone();
     // The optional features that are on, read once from the layered settings. With every
