@@ -4180,9 +4180,67 @@ impl Observation {
 const OBSERVED_ID: u64 = 1;
 const OBSERVED_AT: i64 = 1_000;
 const OBSERVED_ACCOUNT_CREATED_AT: i64 = OBSERVED_AT - 3_650 * SECONDS_PER_DAY;
-/// RED scaffold: the observation is not implemented yet.
-pub fn observe_window(_settings: &RaidSettings, _facts: WindowFacts) -> Observation {
-    Observation::RefuseFactsUnknown
+
+/// Observes one join burst or mention window and returns exactly one [`Observation`].
+///
+/// Reuses [`Detector::on_join`] and [`Detector::on_message`] on a fresh detector, so the
+/// thresholds, the bot guard and the one-finding rule stay the existing policy's. An
+/// unknown account, a switched-off configuration and an uncounted window are refusals; a
+/// window that reports nothing is exempt when its accounts are exempt, below the threshold
+/// otherwise. At most [`MAX_RECENT_JOINS_PER_GUILD`] synthetic joins are fed, which cannot
+/// change a decision because every accepted threshold is below that cap.
+pub fn observe_window(settings: &RaidSettings, facts: WindowFacts) -> Observation {
+    let (actor, count) = match facts {
+        WindowFacts::JoinBurst { joins, actor } => (actor, joins),
+        WindowFacts::Mention { mentions, actor } => (actor, mentions),
+    };
+    if actor == ActorFacts::Unknown || settings.is_off() {
+        return Observation::RefuseFactsUnknown;
+    }
+    let Some(count) = count else {
+        return Observation::RefuseFactsUnknown;
+    };
+    // An exempt window is decided by the bot guard the live detectors already apply.
+    let is_bot = actor == ActorFacts::Exempt;
+    let mut detector = Detector::new(*settings);
+    let finding = match facts {
+        WindowFacts::JoinBurst { .. } => {
+            let mut found = None;
+            for _ in 0..count.min(MAX_RECENT_JOINS_PER_GUILD as u32) {
+                let event = JoinEvent {
+                    guild_id: OBSERVED_ID,
+                    user_id: OBSERVED_ID,
+                    channel_id: OBSERVED_ID,
+                    is_bot,
+                    at: OBSERVED_AT,
+                    account_created_at: OBSERVED_ACCOUNT_CREATED_AT,
+                };
+                // The one-finding rule reports a burst once, so the first finding ends it.
+                if let Some(finding) = detector.on_join(event).first() {
+                    found = Some(*finding);
+                    break;
+                }
+            }
+            found
+        }
+        WindowFacts::Mention { .. } => {
+            let event = MessageEvent {
+                guild_id: OBSERVED_ID,
+                user_id: OBSERVED_ID,
+                channel_id: OBSERVED_ID,
+                is_bot,
+                at: OBSERVED_AT,
+                mention_count: count,
+                content_hash: OBSERVED_ID,
+            };
+            detector.on_message(event).first().copied()
+        }
+    };
+    match finding {
+        Some(finding) => Observation::Finding(finding),
+        None if is_bot => Observation::SkipExempt,
+        None => Observation::SkipBelowThreshold,
+    }
 }
 
 #[cfg(test)]
