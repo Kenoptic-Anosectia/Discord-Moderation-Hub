@@ -5,10 +5,10 @@
 
 use crate::app_config::startup::{self, ConfigValidity, Loaded, StartupError};
 use crate::features::StatdockObserver;
-use crate::privacy_scope::{ObserveDecision, observe_guard};
-use crate::settings::{Mode, parse_duration_secs, parse_id_list};
+use crate::privacy_scope::{observe_guard, ObserveDecision};
+use crate::settings::{parse_duration_secs, parse_id_list, Mode};
 use crate::shadow_report::{self, Feature, FeatureState, RefuseCause, ShadowReport};
-use crate::statdocks::policy::{KEY_DOCKS, KEY_MODE, StatdockSettings};
+use crate::statdocks::policy::{StatdockSettings, KEY_DOCKS, KEY_MODE};
 use crate::statdocks::runtime::{CacheSnapshot, SerenitySnapshotSource, SnapshotSource};
 use serenity::all::{Context, EventHandler, GatewayIntents, GuildId, Ready, ResumedEvent};
 use std::future::Future;
@@ -16,9 +16,9 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{oneshot, Notify};
 
-const FOREIGN_GUILD_LINE: &str = "shadow_health code=unexpected_guild_mutation";
+const FOREIGN_GUILD_LINE: &str = "shadow_health code=unexpected_guild";
 
 #[derive(Clone, Copy)]
 pub enum Entry {
@@ -292,12 +292,9 @@ fn gateway_builder(token: &str, lifecycle: Lifecycle) -> serenity::client::Clien
     cache.max_messages = 0;
     // GUILDS updates the guild's own channel map and boost count. No independent
     // channel/user/message caches, privileged intents, framework or REST writes.
-    serenity::Client::builder(
-        token,
-        GatewayIntents::GUILDS | GatewayIntents::GUILD_MEMBERS,
-    )
-    .cache_settings(cache)
-    .event_handler(lifecycle)
+    serenity::Client::builder(token, GatewayIntents::GUILDS)
+        .cache_settings(cache)
+        .event_handler(lifecycle)
 }
 
 async fn gateway(
@@ -475,7 +472,7 @@ pub async fn before_setup(entry: Entry, loaded: Result<Loaded, StartupError>) ->
 }
 
 fn make_timer(period: Duration) -> impl AsyncFnMut() {
-    use tokio::time::{Instant, MissedTickBehavior, interval_at};
+    use tokio::time::{interval_at, Instant, MissedTickBehavior};
     let mut timer = interval_at(Instant::now() + period, period);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     async move || {
@@ -626,8 +623,8 @@ mod tests {
     #[tokio::test]
     async fn dock_intervals_feed_the_entry_report_without_writes() {
         use crate::statdocks::runtime::{CacheSnapshot, CachedGuild};
-        use std::sync::Mutex;
         use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
         use std::task::{Context, Poll, Waker};
 
         #[derive(Default)]
