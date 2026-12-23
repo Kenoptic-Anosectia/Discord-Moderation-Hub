@@ -359,13 +359,43 @@ impl Observation {
     }
 }
 
-/// RED scaffold: the observation is not implemented yet.
+/// Observes one message and returns exactly one [`Observation`].
+///
+/// Pure: it reads no clock, opens no database and calls no port, so it cannot post a
+/// notice, delete a message or schedule a job. It mirrors the shadow path of
+/// [`Inner::process`]: an inactive feature answers [`Observation::Off`] before anything
+/// else, [`super::policy::decide`] decides, and the thread parent is consulted only when
+/// it could change that answer. `thread_parent` is the caller's cached answer, never a
+/// Discord call made here; an unresolved parent is then a refusal, not a guess.
 pub fn observe_message(
-    _settings: &FlashSettings,
-    _facts: &MessageFacts,
-    _thread_parent: ParentLookup,
+    settings: &FlashSettings,
+    facts: &MessageFacts,
+    thread_parent: ParentLookup,
 ) -> Observation {
-    Observation::RefuseFactsUnknown
+    if !settings.is_active() {
+        return Observation::Off;
+    }
+    let cfg = settings.policy();
+    let mut facts = *facts;
+    let mut decision = super::policy::decide(&facts, cfg);
+    if matches!(
+        decision,
+        Decision::Ignore(IgnoreReason::ChannelNotConfigured)
+    ) && facts.parent_channel_id.is_none()
+    {
+        match thread_parent {
+            ParentLookup::NotThread => {}
+            ParentLookup::Parent(parent) => {
+                facts.parent_channel_id = Some(parent);
+                decision = super::policy::decide(&facts, cfg);
+            }
+            ParentLookup::Unavailable => return Observation::RefuseFactsUnknown,
+        }
+    }
+    match decision {
+        Decision::Expire(_) => Observation::WouldExpire,
+        Decision::Ignore(reason) => Observation::Skip(reason),
+    }
 }
 
 /// What happened to the notice of an expiring message.
