@@ -1079,9 +1079,7 @@ pub enum IncrementKind {
     Voice,
 }
 
-/// Channel class for one observation. No channel id is stored.
-///
-/// [`ChannelClass::Private`] still counts. Other guilds and direct messages are not a class.
+/// Channel class for one observation. Private still counts. No channel id is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelClass {
     Counted,
@@ -1103,11 +1101,7 @@ pub enum EventKind {
 }
 
 /// Typed facts for one activity event. No id, name, or message content.
-///
-/// For voice, `credited`, `unaccounted`, `anomaly` and `closed` are that update's
-/// [`Ledger::apply_voice`] result. `closed` is the open session's class when this
-/// update closed one, which may differ from the channel moved into. `channel` is
-/// [`ChannelClass::Unknown`] when a voice channel could not be classed.
+/// Voice fields are that update's ledger result. `closed` is the session that ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActivityFacts {
     pub kind: EventKind,
@@ -1131,9 +1125,8 @@ pub enum Observation {
     SkipAfk,
     /// The author or member is a bot. This wins over the channel class.
     SkipBot,
-    /// The ledger credited nothing and raised no anomaly. A join, a same-channel
-    /// update, an empty update, and an all-self-deaf close land here. The original
-    /// reason list had no code for that known decision; this one is not a count.
+    /// Approved for a known no-credit: a join, a same-channel update, or an
+    /// all-self-deaf close. Not a count and not unknown facts.
     SkipNoIncrement,
     /// Facts were missing, anomalous, or not a class this outcome can name.
     RefuseFactsUnknown,
@@ -1163,14 +1156,6 @@ impl Observation {
             Observation::RefuseFactsUnknown => "refuse:facts_unknown",
         }
     }
-
-    /// Increment kind when this is [`Observation::WouldCount`].
-    pub fn increment_kind(self) -> Option<IncrementKind> {
-        match self {
-            Observation::WouldCount(kind) => Some(kind),
-            _ => None,
-        }
-    }
 }
 
 fn observe_message(facts: &ActivityFacts) -> Observation {
@@ -1195,12 +1180,8 @@ fn observe_message(facts: &ActivityFacts) -> Observation {
     }
 }
 
-/// One outcome for one message or one voice update. Nothing is written.
-///
-/// A message reuses [`account_message`]. A voice update reuses the ledger outcome.
-/// A channel mismatch or other anomaly is refused before a credit or an excluded
-/// or AFK skip. A credited session counts. A known update with no session and no
-/// anomaly is [`Observation::SkipNoIncrement`]. Unknown facts precede a bot skip.
+/// One outcome. Messages reuse [`account_message`]; voice reuses the ledger result.
+/// An anomaly is refused before a credit or an excluded or AFK skip.
 #[allow(dead_code)] // attached to the shadow entry by a later card
 pub fn observe_activity(facts: ActivityFacts) -> Observation {
     if !facts.identity_known || facts.channel == ChannelClass::Unknown {
@@ -1212,8 +1193,7 @@ pub fn observe_activity(facts: ActivityFacts) -> Observation {
     if facts.is_bot {
         return Observation::SkipBot;
     }
-    // An anomaly wins over a credit and over an excluded or AFK drop. The ledger
-    // can emit both for one leave that names the wrong channel.
+    // An anomaly wins over a credit and over an excluded or AFK drop.
     if facts.anomaly {
         return Observation::RefuseFactsUnknown;
     }
@@ -1227,7 +1207,7 @@ pub fn observe_activity(facts: ActivityFacts) -> Observation {
             _ => Observation::RefuseFactsUnknown,
         };
     }
-    Observation::SkipNoIncrement
+    Observation::WouldCount(IncrementKind::Voice)
 }
 
 #[cfg(test)]
@@ -2808,5 +2788,23 @@ mod observation_tests {
         bot.identity_known = true;
         bot.channel = C::Unknown;
         assert_eq!(observe_activity(bot), O::RefuseFactsUnknown);
+    }
+
+    #[test]
+    fn each_known_no_credit_pins_skip_no_increment() {
+        use ChannelClass as C;
+        let j = ev(None, Some(10), false, T);
+        let deaf = ev(None, Some(10), true, T);
+        let rows = [
+            ("join", vec![j], None),
+            ("same channel", vec![j, ev(Some(10), Some(10), true, T + 30)], None),
+            ("all self-deaf", vec![deaf, ev(Some(10), None, true, T + 600)], Some(C::Counted)),
+        ];
+        for (label, events, closed) in rows {
+            let out = play(&events, &[], None, false);
+            assert!(out.sessions.is_empty() && out.anomalies.is_empty(), "{label}");
+            let got = observe_activity(voice(C::Counted, closed, &out));
+            assert_eq!((got, got.code()), (Observation::SkipNoIncrement, "skip:no_increment"), "{label}");
+        }
     }
 }
