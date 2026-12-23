@@ -283,13 +283,8 @@ impl EventHandler for Lifecycle {
     }
 }
 
-async fn gateway(
-    lifecycle: Lifecycle,
-    mut cancel: oneshot::Receiver<()>,
-) -> Result<(), &'static str> {
-    let token = startup::process_env("DISCORD_TOKEN")
-        .filter(|token| !token.trim().is_empty())
-        .ok_or("shadow_token_missing")?;
+// Keep builder configuration inspectable without starting Serenity's transport.
+fn gateway_builder(token: &str, lifecycle: Lifecycle) -> serenity::client::ClientBuilder {
     let mut cache = serenity::cache::Settings::default();
     cache.cache_guilds = lifecycle.cache_enabled;
     cache.cache_channels = false;
@@ -297,9 +292,19 @@ async fn gateway(
     cache.max_messages = 0;
     // GUILDS updates the guild's own channel map and boost count. No independent
     // channel/user/message caches, privileged intents, framework or REST writes.
-    let builder = serenity::Client::builder(token, GatewayIntents::GUILDS)
+    serenity::Client::builder(token, GatewayIntents::GUILDS)
         .cache_settings(cache)
-        .event_handler(lifecycle.clone());
+        .event_handler(lifecycle)
+}
+
+async fn gateway(
+    lifecycle: Lifecycle,
+    mut cancel: oneshot::Receiver<()>,
+) -> Result<(), &'static str> {
+    let token = startup::process_env("DISCORD_TOKEN")
+        .filter(|token| !token.trim().is_empty())
+        .ok_or("shadow_token_missing")?;
+    let builder = gateway_builder(&token, lifecycle.clone());
     let mut client = tokio::select! {
         biased;
         _ = &mut cancel => return Ok(()),
@@ -426,6 +431,20 @@ async fn enter<T: AsyncFnMut(), Ticks: AsyncFnMut()>(
 }
 
 type Startup = Result<Option<Loaded>, crate::Error>;
+
+// Share the real handoff with the offline harness: only the ordinary result
+// may release the config to the writer-capable setup in main.
+async fn finish_entry<T, E: From<&'static str>>(
+    entry: impl Future<Output = Result<bool, &'static str>>,
+    ordinary: impl FnOnce() -> Result<T, E>,
+) -> Result<Option<T>, E> {
+    if entry.await? {
+        ordinary().map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 pub async fn before_setup(entry: Entry, loaded: Result<Loaded, StartupError>) -> Startup {
     let validity = loaded
         .as_ref()
@@ -436,7 +455,7 @@ pub async fn before_setup(entry: Entry, loaded: Result<Loaded, StartupError>) ->
         // is malformed, not absent; retain that distinction without its contents.
         resolved.or_else(|| startup::raw_env(key).map(|_| String::new()))
     });
-    if !enter(
+    let entry = enter(
         facts,
         shadow_report::system_clock,
         shadow_report::stdout_sink,
@@ -448,12 +467,8 @@ pub async fn before_setup(entry: Entry, loaded: Result<Loaded, StartupError>) ->
         },
         make_timer,
         make_timer,
-    )
-    .await?
-    {
-        return Ok(None);
-    }
-    Ok(Some(loaded?))
+    );
+    finish_entry(entry, || Ok(loaded?)).await
 }
 
 fn make_timer(period: Duration) -> impl AsyncFnMut() {
@@ -716,6 +731,199 @@ mod tests {
         for sentinel in ["777111", "888222", "999333", "4242424", "Sentinel"] {
             assert!(!lines.iter().any(|line| line.contains(sentinel)));
         }
+    }
+
+    #[tokio::test]
+    async fn pilot_entry_keeps_the_write_ledger_empty_across_two_runs() {
+        use crate::statdocks::runtime::CachedGuild;
+        use std::cell::RefCell;
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Context, Poll, Waker};
+        use tokio::sync::mpsc;
+
+        #[derive(Default)]
+        struct FakeCache(AtomicUsize);
+        impl SnapshotSource for FakeCache {
+            fn snapshot(&self) -> CacheSnapshot {
+                self.0.fetch_add(1, Relaxed);
+                CacheSnapshot::from_guilds(vec![CachedGuild {
+                    id: 777111,
+                    available: true,
+                    channel_count: Some(4242424),
+                    ..CachedGuild::default()
+                }])
+            }
+        }
+
+        // The ordinary callback represents the writer boundary, not a live bot.
+        let writes = RefCell::new(Vec::new());
+        let ordinary_setup = || -> Result<(), &'static str> {
+            writes.borrow_mut().extend([
+                "register/overwrite commands",
+                "reply/defer/followup",
+                "mutate roles",
+                "post messages",
+                "edit channels",
+                "start jobs/open stores",
+            ]);
+            Ok(())
+        };
+        fn no_timer(_: Duration) -> fn() -> std::future::Pending<()> {
+            panic!("non-pilot route created a timer");
+        }
+        for (entry, master, expected) in [
+            (Ordinary, None, Ok(Some(()))),
+            (Dedicated, Some("true"), Err("home_invalid")),
+        ] {
+            let attempt = enter(
+                read_facts(entry, Valid, |key| match key {
+                    "SHADOW_ALL" => master.map(str::to_owned),
+                    _ => None,
+                }),
+                || unreachable!("non-pilot route started the clock"),
+                |_, _| unreachable!("non-pilot route started reporting"),
+                async |_, _, _| unreachable!("non-pilot route connected"),
+                std::future::pending(),
+                no_timer,
+                no_timer,
+            );
+            assert_eq!(finish_entry(attempt, ordinary_setup).await, expected);
+            if matches!(entry, Ordinary) {
+                assert_eq!(writes.borrow().len(), 6, "positive control missed writes");
+                writes.borrow_mut().clear();
+            } else {
+                assert!(writes.borrow().is_empty());
+            }
+        }
+
+        // Context-free boundary only: no Serenity EventHandler dispatch (including
+        // ignored interaction, reaction, message, ticket and DM events) or transport.
+        for start in [10_000, 20_000] {
+            let time = Arc::new(Mutex::new((start, 0)));
+            let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+            let cache = Arc::new(FakeCache::default());
+            let (clock, output, source) = (time.clone(), lines.clone(), cache.clone());
+            let (started, mut started_rx) = oneshot::channel();
+            let (stop, stopped) = oneshot::channel();
+            let (closed, mut closed_rx) = oneshot::channel();
+            let (beat, mut beats) = mpsc::unbounded_channel();
+            let entry = Entry::from_args(["bot", "--shadow-pilot"].into_iter().map(Into::into));
+            let pilot = enter(
+                read_facts(entry, Valid, |key| match key {
+                    "SHADOW_ALL" => Some("true".into()),
+                    "GUILD_ID" => Some("777111".into()),
+                    "STATDOCK_INTERVAL_SECS" => Some("600".into()),
+                    "STATDOCK_DOCKS" => Some("999333=channels:Sentinel {n}".into()),
+                    _ => None,
+                }),
+                move || *clock.lock().unwrap(),
+                move |err, line| {
+                    assert!(!err);
+                    output.lock().unwrap().push(line.into());
+                    Ok(())
+                },
+                async move |_, lifecycle: Lifecycle, cancel: oneshot::Receiver<()>| {
+                    assert!(lifecycle.cache_enabled);
+                    assert!(lifecycle.source.set(source).is_ok());
+                    assert!(started.send(lifecycle).is_ok());
+                    cancel.await.unwrap();
+                    closed.send(()).unwrap();
+                    Ok(())
+                },
+                async { stopped.await.map_err(|_| "fake_stop_closed") },
+                |_| async || std::future::pending::<()>().await,
+                |period| {
+                    assert_eq!(period, Duration::from_secs(600));
+                    async move || beats.recv().await.unwrap()
+                },
+            );
+            let mut run = std::pin::pin!(finish_entry(pilot, ordinary_setup));
+            let mut cx = Context::from_waker(Waker::noop());
+            let startup = run.as_mut().poll(&mut cx);
+            assert!(writes.borrow().is_empty(), "pilot reached ordinary writers");
+            assert!(startup.is_pending());
+            let lifecycle = started_rx.try_recv().unwrap();
+            assert_eq!(lines.lock().unwrap()[0], "shadow_start state=shadow");
+
+            let first_event_line = lines.lock().unwrap().len();
+            lifecycle.ready_guilds([GuildId::new(888222), GuildId::new(888333)]);
+            assert!(run.as_mut().poll(&mut cx).is_pending());
+            lifecycle.ready_guilds([GuildId::new(888222)]);
+            assert!(run.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                &lines.lock().unwrap()[first_event_line..],
+                ["shadow_health code=unexpected_guild"]
+            );
+            assert!(!lifecycle.ready.load(Relaxed));
+            assert!(writes.borrow().is_empty());
+
+            *time.lock().unwrap() = (start + 600, 600_000);
+            beat.send(()).unwrap();
+            assert!(run.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                cache.0.load(Relaxed),
+                0,
+                "foreign READY admitted cache reads"
+            );
+
+            lifecycle.ready_guilds([GuildId::new(777111), GuildId::new(888222)]);
+            assert!(run.as_mut().poll(&mut cx).is_pending());
+            assert!(writes.borrow().is_empty());
+            *time.lock().unwrap() = (start + 1200, 1_200_000);
+            beat.send(()).unwrap();
+            assert!(run.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(cache.0.load(Relaxed), 1);
+            assert!(writes.borrow().is_empty());
+
+            lifecycle.reconnect();
+            drop(lifecycle);
+            assert!(run.as_mut().poll(&mut cx).is_pending());
+            assert!(writes.borrow().is_empty());
+            *time.lock().unwrap() = (start + 1210, 1_210_000);
+            beat.send(()).unwrap(); // A queued tick must lose to stop.
+            stop.send(()).unwrap();
+            assert_eq!(run.as_mut().poll(&mut cx), Poll::Ready(Ok(None)));
+            closed_rx.try_recv().unwrap();
+            assert!(beat.is_closed());
+            assert_eq!(cache.0.load(Relaxed), 1);
+            assert!(writes.borrow().is_empty());
+
+            let lines = lines.lock().unwrap();
+            let dock_day = lines
+                .iter()
+                .find(|line| {
+                    line.starts_with("shadow_daily ") && line.contains(" feature=statdocks ")
+                })
+                .unwrap();
+            assert!(
+                dock_day.contains("seen=2 would=1 skip=0 refuse=1 error=0"),
+                "{dock_day}"
+            );
+            assert!(
+                dock_day.contains("would_rename:1 coverage=gap"),
+                "{dock_day}"
+            );
+            for sentinel in [
+                "777111", "888222", "888333", "999333", "4242424", "Sentinel",
+            ] {
+                assert!(!lines.iter().any(|line| line.contains(sentinel)));
+            }
+        }
+    }
+
+    #[test]
+    fn pilot_gateway_builder_requests_guilds_only() {
+        let lifecycle = Lifecycle {
+            home: GuildId::new(7),
+            ready: Arc::default(),
+            report: Arc::new(ShadowReport::new(|| (0, 0), |_, _| Ok(()), 900).unwrap()),
+            source: Arc::default(),
+            cache_enabled: true,
+            foreign: Arc::default(),
+        };
+        // Inspect the real builder without awaiting it (no HTTP or gateway).
+        let builder = gateway_builder("synthetic-fixture", lifecycle);
+        assert_eq!(builder.get_intents(), GatewayIntents::GUILDS);
     }
 
     type Trace = (Result<bool, &'static str>, Vec<String>);
