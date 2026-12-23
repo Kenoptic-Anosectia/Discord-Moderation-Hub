@@ -1197,10 +1197,10 @@ fn observe_message(facts: &ActivityFacts) -> Observation {
 
 /// One outcome for one message or one voice update. Nothing is written.
 ///
-/// A message reuses [`account_message`]. A voice update reuses the ledger outcome in
-/// the facts: a credited session counts, an excluded or AFK drop is that skip, and a
-/// known update with no session and no anomaly is [`Observation::SkipNoIncrement`].
-/// Unknown facts are refused before a bot skip, and a bot is skipped before the channel.
+/// A message reuses [`account_message`]. A voice update reuses the ledger outcome.
+/// A channel mismatch or other anomaly is refused before a credit or an excluded
+/// or AFK skip. A credited session counts. A known update with no session and no
+/// anomaly is [`Observation::SkipNoIncrement`]. Unknown facts precede a bot skip.
 #[allow(dead_code)] // attached to the shadow entry by a later card
 pub fn observe_activity(facts: ActivityFacts) -> Observation {
     if !facts.identity_known || facts.channel == ChannelClass::Unknown {
@@ -1212,6 +1212,11 @@ pub fn observe_activity(facts: ActivityFacts) -> Observation {
     if facts.is_bot {
         return Observation::SkipBot;
     }
+    // An anomaly wins over a credit and over an excluded or AFK drop. The ledger
+    // can emit both for one leave that names the wrong channel.
+    if facts.anomaly {
+        return Observation::RefuseFactsUnknown;
+    }
     if facts.credited {
         return Observation::WouldCount(IncrementKind::Voice);
     }
@@ -1222,11 +1227,7 @@ pub fn observe_activity(facts: ActivityFacts) -> Observation {
             _ => Observation::RefuseFactsUnknown,
         };
     }
-    if facts.anomaly {
-        Observation::RefuseFactsUnknown
-    } else {
-        Observation::SkipNoIncrement
-    }
+    Observation::SkipNoIncrement
 }
 
 #[cfg(test)]
@@ -2721,14 +2722,8 @@ mod observation_tests {
             None => assert!(out.anomalies.is_empty(), "{label} anomaly"),
             Some(kind) => {
                 assert_eq!(out.anomalies[0].kind, kind, "{label} anomaly");
-                // A leave that names the wrong channel still drops an excluded or
-                // AFK session, so both anomalies are on the same ledger outcome.
                 if sessions == 0 && kind == AnomalyKind::ChannelMismatch {
-                    assert_eq!(
-                        out.anomalies[1].kind,
-                        AnomalyKind::UnaccountedChannel,
-                        "{label}"
-                    );
+                    assert_eq!(out.anomalies[1].kind, AnomalyKind::UnaccountedChannel, "{label}");
                 }
             }
         }
