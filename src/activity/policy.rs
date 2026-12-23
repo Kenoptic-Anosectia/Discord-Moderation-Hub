@@ -2719,7 +2719,18 @@ mod observation_tests {
         assert_eq!(out.sessions.len(), sessions, "{label} sessions");
         match anomaly {
             None => assert!(out.anomalies.is_empty(), "{label} anomaly"),
-            Some(kind) => assert_eq!(out.anomalies[0].kind, kind, "{label} anomaly"),
+            Some(kind) => {
+                assert_eq!(out.anomalies[0].kind, kind, "{label} anomaly");
+                // A leave that names the wrong channel still drops an excluded or
+                // AFK session, so both anomalies are on the same ledger outcome.
+                if sessions == 0 && kind == AnomalyKind::ChannelMismatch {
+                    assert_eq!(
+                        out.anomalies[1].kind,
+                        AnomalyKind::UnaccountedChannel,
+                        "{label}"
+                    );
+                }
+            }
         }
         if let Some((id, secs)) = cred {
             assert_eq!((out.sessions[0].channel_id, out.sessions[0].seconds), (id, secs), "{label}");
@@ -2786,7 +2797,9 @@ mod observation_tests {
         check("missing move", &[ev(Some(10), Some(11), false, T)], &[], None, false, C::Counted, None, 0, Some(AnomalyKind::MissingOldState), None, O::RefuseFactsUnknown);
         check("duplicate", &[j, ev(None, Some(10), false, T + 5)], &[], None, false, C::Counted, None, 0, Some(AnomalyKind::DuplicateUpdate), None, O::RefuseFactsUnknown);
         check("out of order", &[ev(None, Some(19), false, T + 50), leave(T, false)], &[], None, false, C::Counted, None, 0, Some(AnomalyKind::OutOfOrderUpdate), None, O::RefuseFactsUnknown);
-        check("mismatch credits open", &[j, ev(Some(11), None, false, T + 100)], &[], None, false, C::Counted, Some(C::Counted), 1, Some(AnomalyKind::ChannelMismatch), Some((10, 100)), O::WouldCount(I::Voice));
+        check("mismatch credits open", &[j, ev(Some(11), None, false, T + 100)], &[], None, false, C::Counted, Some(C::Counted), 1, Some(AnomalyKind::ChannelMismatch), Some((10, 100)), O::RefuseFactsUnknown);
+        check("mismatch excluded", &[j, ev(Some(11), None, false, T + 100)], &[10], None, false, C::Excluded, Some(C::Excluded), 0, Some(AnomalyKind::ChannelMismatch), None, O::RefuseFactsUnknown);
+        check("mismatch afk", &[j, ev(Some(11), None, false, T + 100)], &[], Some(10), false, C::Afk, Some(C::Afk), 0, Some(AnomalyKind::ChannelMismatch), None, O::RefuseFactsUnknown);
         let split = play(&[j, ev(Some(10), Some(10), true, T + 100), leave(T + 150, true)], &[], None, false);
         assert_eq!(split.sessions.len(), 1, "split sessions");
         assert_eq!(split.sessions[0].seconds, 100, "split seconds");
