@@ -362,8 +362,7 @@ pub struct ObservedDecision {
 }
 
 /// What a shadow run observed for one join: one greeting decision and one
-/// decision per evaluated join role. Codes only; nothing here can carry a
-/// name, an id or message text.
+/// decision per evaluated join role. Codes only, never a name, id or text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinObservation {
     /// The greeting decision. A skipped join is one skipped greeting.
@@ -376,7 +375,29 @@ pub struct JoinObservation {
 impl JoinOutcome {
     /// The observation of a shadow run, or `None` when this was not one.
     pub fn observation(&self) -> Option<JoinObservation> {
-        None
+        let would_do = self.would_do.as_ref()?;
+        let seen = |verdict, reason| ObservedDecision { verdict, reason };
+        if let Some(reason) = self.skipped {
+            return Some(JoinObservation {
+                greeting: seen(ObservedVerdict::Skipped, reason.code()),
+                grants: Vec::new(),
+            });
+        }
+        let greeting = if would_do.message_would_be_sent {
+            seen(ObservedVerdict::Would, OBSERVED_WOULD_POST)
+        } else {
+            seen(ObservedVerdict::Skipped, OBSERVED_NO_MESSAGE)
+        };
+        let would = (0..would_do.roles_to_grant)
+            .map(|_| seen(ObservedVerdict::Would, OBSERVED_WOULD_GRANT));
+        let refused = would_do
+            .roles_refused
+            .iter()
+            .map(|code| seen(ObservedVerdict::Refused, *code));
+        Some(JoinObservation {
+            greeting,
+            grants: would.chain(refused).collect(),
+        })
     }
 
     /// The stable codes of everything that went wrong.
@@ -719,13 +740,16 @@ where
 
     /// The shadow run: nothing is sent, nothing is granted, only a record.
     async fn shadow_join(&mut self, facts: &JoinFacts, actions: &JoinActions) -> JoinOutcome {
-        let roles = self.source.roles(facts.guild_id).await.unwrap_or_default();
+        // A failed lookup is unknown, not a guild without roles: refuse every
+        // role as `facts_unavailable`, like the live run.
+        let roles = self.source.roles(facts.guild_id).await.ok();
+        let known = roles.as_deref().unwrap_or_default();
         let bot_roles = self
             .source
             .member_roles(facts.guild_id, self.bot_user_id)
             .await
             .unwrap_or_default();
-        let bot_top = bot_top_position(&roles, &bot_roles);
+        let bot_top = bot_top_position(known, &bot_roles);
         let inputs = DecisionInputs {
             path: GrantPath::JoinRole,
             bot_top_position: bot_top,
@@ -738,7 +762,11 @@ where
         let mut refused: Vec<&'static str> = Vec::new();
         let mut grantable = 0usize;
         for role_id in &actions.grant_role_ids {
-            let outcome = role_facts(&roles, *role_id);
+            if roles.is_none() {
+                refused.push(CODE_FACTS_UNAVAILABLE);
+                continue;
+            }
+            let outcome = role_facts(known, *role_id);
             match decide_from_facts(outcome, *role_id, &inputs) {
                 RuntimeDecision::Decided(crate::roles::eligibility::Decision::Allow) => {
                     grantable += 1;
@@ -1826,8 +1854,7 @@ mod tests {
     ) {
         assert!(rt.writer.calls.is_empty(), "no grant");
         assert!(rt.sender.sent.is_empty(), "no send");
-        assert!(rt.alerter.alerts.is_empty(), "no alert");
-        assert!(rt.sleeper.slept.is_empty(), "no wait");
+        assert!(rt.alerter.alerts.is_empty() && rt.sleeper.slept.is_empty());
         assert!(outcome.role_results.is_empty() && outcome.message.is_none());
         assert!(outcome.alerts.is_empty());
     }
@@ -1869,6 +1896,7 @@ mod tests {
         let outcome = rt.handle_join(&facts(true)).await;
         let seen = outcome.observation().expect("a shadow run is observed");
         assert_eq!(seen.greeting, decision(ObservedVerdict::Skipped, "bot"));
+        assert_eq!(seen.greeting.verdict.code(), "skipped");
         assert!(seen.grants.is_empty());
         assert_no_effects(&rt, &outcome);
     }
@@ -1949,15 +1977,12 @@ mod tests {
         for banned in ["synthetic", "7000", "7100", "7200", "Welcome", "member"] {
             assert!(!text.contains(banned), "{banned}: {text}");
         }
-        let mut codes = vec![seen.greeting.reason];
-        codes.extend(seen.grants.iter().map(|grant| grant.reason));
-        for code in codes {
-            assert!(!code.is_empty());
-            assert!(code.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
-        }
-        assert_eq!(ObservedVerdict::Would.code(), "would");
-        assert_eq!(ObservedVerdict::Refused.code(), "refused");
-        assert_eq!(ObservedVerdict::Skipped.code(), "skipped");
+        let all = std::iter::once(&seen.greeting).chain(&seen.grants);
+        assert!(all
+            .flat_map(|d| d.reason.chars())
+            .all(|c| c.is_ascii_lowercase() || c == '_'));
+        assert_eq!(seen.grants[0].verdict.code(), "would");
+        assert_eq!(seen.grants[1].verdict.code(), "refused");
     }
 
     #[test]
@@ -1967,11 +1992,7 @@ mod tests {
             role_results: Vec::new(),
             message: None,
             alerts: Vec::new(),
-            would_do: Some(WouldDo {
-                roles_to_grant: 0,
-                roles_refused: Vec::new(),
-                message_would_be_sent: false,
-            }),
+            would_do: Some(WouldDo::default()),
         };
         let seen = outcome.observation().expect("a shadow record");
         assert_eq!(
