@@ -1212,39 +1212,20 @@ pub fn observe_activity(facts: ActivityFacts) -> Observation {
     if facts.is_bot {
         return Observation::SkipBot;
     }
-    // Voice still ignores the ledger outcome and invents one non-deaf join and leave.
-    let _ = (
-        facts.credited,
-        facts.unaccounted,
-        facts.anomaly,
-        facts.closed,
-    );
-    let (excluded, afk) = match facts.channel {
-        ChannelClass::Excluded => (vec![3], None),
-        ChannelClass::Afk => (Vec::new(), Some(3)),
-        ChannelClass::ExcludedAfk => (vec![3], Some(3)),
-        ChannelClass::Counted | ChannelClass::Private | ChannelClass::Unknown => (Vec::new(), None),
-    };
-    let cfg = ActivityConfig::new(excluded, afk, false).expect("stand-in channel id is not zero");
-    let step = |old, new, at| VoiceEvent {
-        guild_id: 1,
-        user_id: 2,
-        old_channel: old,
-        new_channel: new,
-        self_deaf: false,
-        at,
-    };
-    let mut ledger = Ledger::new();
-    ledger.apply_voice(&step(None, Some(3), 10), &cfg);
-    let closed = ledger.apply_voice(&step(Some(3), None, 20), &cfg);
-    if !closed.sessions.is_empty() {
-        Observation::WouldCount(IncrementKind::Voice)
-    } else if cfg.is_excluded(3) {
-        Observation::SkipExcluded
-    } else if cfg.is_afk(3) {
-        Observation::SkipAfk
-    } else {
+    if facts.credited {
+        return Observation::WouldCount(IncrementKind::Voice);
+    }
+    if facts.unaccounted {
+        return match facts.closed {
+            Some(ChannelClass::Excluded | ChannelClass::ExcludedAfk) => Observation::SkipExcluded,
+            Some(ChannelClass::Afk) => Observation::SkipAfk,
+            _ => Observation::RefuseFactsUnknown,
+        };
+    }
+    if facts.anomaly {
         Observation::RefuseFactsUnknown
+    } else {
+        Observation::SkipNoIncrement
     }
 }
 
