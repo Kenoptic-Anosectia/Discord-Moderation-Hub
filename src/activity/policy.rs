@@ -1070,6 +1070,146 @@ impl Ledger {
     }
 }
 
+/// Which increment a counted event would add. No amount, id, or text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncrementKind {
+    /// One message, the case [`account_message`] counts.
+    Message,
+    /// Voice seconds [`Ledger`] credited for this update.
+    Voice,
+}
+
+/// Channel class for one observation. Private still counts. No channel id is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelClass {
+    Counted,
+    Private,
+    Excluded,
+    Afk,
+    /// Both excluded and the AFK channel. Exclusion wins.
+    ExcludedAfk,
+    Unknown,
+}
+
+/// Message or one voice update. No ids, names, or message content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    /// A message, decided by [`account_message`].
+    Message,
+    /// One voice update, decided by the [`Ledger`] outcome in the facts.
+    Voice,
+}
+
+/// Typed facts for one activity event. No id, name, or message content.
+/// Voice fields are that update's ledger result. `closed` is the session that ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivityFacts {
+    pub kind: EventKind,
+    pub is_bot: bool,
+    pub channel: ChannelClass,
+    pub identity_known: bool,
+    pub credited: bool,
+    pub unaccounted: bool,
+    pub anomaly: bool,
+    pub closed: Option<ChannelClass>,
+}
+
+/// The one outcome of observing an activity event. Never carries an id or content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Observation {
+    /// The live policy would count the event.
+    WouldCount(IncrementKind),
+    /// The closed channel is excluded. This wins over AFK.
+    SkipExcluded,
+    /// The closed channel is the AFK channel. A message there still counts.
+    SkipAfk,
+    /// The author or member is a bot. This wins over the channel class.
+    SkipBot,
+    /// Approved for a known no-credit: a join, a same-channel update, or an
+    /// all-self-deaf close. Not a count and not unknown facts.
+    SkipNoIncrement,
+    /// Facts were missing, anomalous, or not a class this outcome can name.
+    RefuseFactsUnknown,
+}
+
+impl Observation {
+    /// Every outcome, in report order.
+    pub const ALL: [Observation; 7] = [
+        Observation::WouldCount(IncrementKind::Message),
+        Observation::WouldCount(IncrementKind::Voice),
+        Observation::SkipExcluded,
+        Observation::SkipAfk,
+        Observation::SkipBot,
+        Observation::SkipNoIncrement,
+        Observation::RefuseFactsUnknown,
+    ];
+
+    /// Stable reason code. A count names its increment kind.
+    pub fn code(self) -> &'static str {
+        match self {
+            Observation::WouldCount(IncrementKind::Message) => "would_count:message",
+            Observation::WouldCount(IncrementKind::Voice) => "would_count:voice",
+            Observation::SkipExcluded => "skip:excluded",
+            Observation::SkipAfk => "skip:afk",
+            Observation::SkipBot => "skip:bot",
+            Observation::SkipNoIncrement => "skip:no_increment",
+            Observation::RefuseFactsUnknown => "refuse:facts_unknown",
+        }
+    }
+}
+
+fn observe_message(facts: &ActivityFacts) -> Observation {
+    let excluded = matches!(
+        facts.channel,
+        ChannelClass::Excluded | ChannelClass::ExcludedAfk
+    );
+    let cfg = ActivityConfig::new(if excluded { vec![3] } else { Vec::new() }, None, false)
+        .expect("stand-in channel id is not zero");
+    let event = MessageEvent {
+        guild_id: 1,
+        user_id: 2,
+        channel_id: 3,
+        is_bot: facts.is_bot,
+        at: 1_700_000_000,
+    };
+    match account_message(&event, &cfg) {
+        MessageOutcome::Counted(_) => Observation::WouldCount(IncrementKind::Message),
+        MessageOutcome::Ignored(IgnoreReason::BotAuthor) => Observation::SkipBot,
+        MessageOutcome::Ignored(IgnoreReason::ExcludedChannel) => Observation::SkipExcluded,
+        MessageOutcome::Ignored(_) => Observation::RefuseFactsUnknown,
+    }
+}
+
+/// One outcome. Messages reuse [`account_message`]; voice reuses the ledger result.
+/// An anomaly is refused before a credit or an excluded or AFK skip.
+#[allow(dead_code)] // attached to the shadow entry by a later card
+pub fn observe_activity(facts: ActivityFacts) -> Observation {
+    if !facts.identity_known || facts.channel == ChannelClass::Unknown {
+        return Observation::RefuseFactsUnknown;
+    }
+    if facts.kind == EventKind::Message {
+        return observe_message(&facts);
+    }
+    if facts.is_bot {
+        return Observation::SkipBot;
+    }
+    // An anomaly wins over a credit and over an excluded or AFK drop.
+    if facts.anomaly {
+        return Observation::RefuseFactsUnknown;
+    }
+    if facts.credited {
+        return Observation::WouldCount(IncrementKind::Voice);
+    }
+    if facts.unaccounted {
+        return match facts.closed {
+            Some(ChannelClass::Excluded | ChannelClass::ExcludedAfk) => Observation::SkipExcluded,
+            Some(ChannelClass::Afk) => Observation::SkipAfk,
+            _ => Observation::RefuseFactsUnknown,
+        };
+    }
+    Observation::SkipNoIncrement
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2509,5 +2649,162 @@ mod tests {
         ledger.apply_voice(&join(T, 0), &cfg());
         assert_eq!(ledger.open_session_count(), 0);
         assert!(ledger.is_idle(GUILD, USER));
+    }
+}
+
+#[cfg(test)]
+#[rustfmt::skip]
+mod observation_tests {
+    use super::*;
+
+    const T: i64 = 1_700_000_000;
+
+    fn ev(old: Option<u64>, new: Option<u64>, deaf: bool, at: i64) -> VoiceEvent {
+        VoiceEvent { guild_id: 1, user_id: 2, old_channel: old, new_channel: new, self_deaf: deaf, at }
+    }
+
+    fn play(events: &[VoiceEvent], excluded: &[u64], afk: Option<u64>, count_deaf: bool) -> VoiceOutcome {
+        let cfg = ActivityConfig::new(excluded.to_vec(), afk, count_deaf).unwrap();
+        let mut ledger = Ledger::new();
+        let mut out = VoiceOutcome::default();
+        for event in events {
+            out = ledger.apply_voice(event, &cfg);
+        }
+        out
+    }
+
+    fn voice(channel: ChannelClass, closed: Option<ChannelClass>, out: &VoiceOutcome) -> ActivityFacts {
+        ActivityFacts {
+            kind: EventKind::Voice, is_bot: false, channel, identity_known: true,
+            credited: !out.sessions.is_empty(),
+            unaccounted: out.anomalies.iter().any(|a| a.kind == AnomalyKind::UnaccountedChannel),
+            anomaly: out.anomalies.iter().any(|a| a.kind != AnomalyKind::UnaccountedChannel),
+            closed,
+        }
+    }
+
+    fn message(bot: bool, channel: ChannelClass, known: bool) -> ActivityFacts {
+        ActivityFacts {
+            kind: EventKind::Message, is_bot: bot, channel, identity_known: known,
+            credited: false, unaccounted: false, anomaly: false, closed: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check(
+        label: &str, events: &[VoiceEvent], excluded: &[u64], afk: Option<u64>, count_deaf: bool,
+        channel: ChannelClass, closed: Option<ChannelClass>, sessions: usize,
+        anomaly: Option<AnomalyKind>, cred: Option<(u64, u64)>, want: Observation,
+    ) {
+        let out = play(events, excluded, afk, count_deaf);
+        assert_eq!(out.sessions.len(), sessions, "{label} sessions");
+        match anomaly {
+            None => assert!(out.anomalies.is_empty(), "{label} anomaly"),
+            Some(kind) => {
+                assert_eq!(out.anomalies[0].kind, kind, "{label} anomaly");
+                if sessions == 0 && kind == AnomalyKind::ChannelMismatch {
+                    assert_eq!(out.anomalies[1].kind, AnomalyKind::UnaccountedChannel, "{label}");
+                }
+            }
+        }
+        if let Some((id, secs)) = cred {
+            assert_eq!((out.sessions[0].channel_id, out.sessions[0].seconds), (id, secs), "{label}");
+        }
+        let got = observe_activity(voice(channel, closed, &out));
+        assert_eq!((got, got.code()), (want, want.code()), "{label}");
+    }
+
+    #[test]
+    fn observation_outcomes_and_codes() {
+        use ChannelClass as C;
+        use IncrementKind as I;
+        use Observation as O;
+        assert_eq!(O::ALL.map(O::code), [
+            "would_count:message", "would_count:voice", "skip:excluded", "skip:afk",
+            "skip:bot", "skip:no_increment", "refuse:facts_unknown",
+        ]);
+        for outcome in O::ALL {
+            assert!(!outcome.code().chars().any(|c| c.is_ascii_digit()));
+            assert!(!format!("{outcome:?}").chars().any(|c| c.is_ascii_digit()));
+        }
+        let messages = [
+            (false, C::Counted, true, O::WouldCount(I::Message)),
+            (false, C::Private, true, O::WouldCount(I::Message)),
+            (false, C::Excluded, true, O::SkipExcluded),
+            (false, C::ExcludedAfk, true, O::SkipExcluded),
+            (false, C::Afk, true, O::WouldCount(I::Message)),
+            (true, C::Excluded, true, O::SkipBot),
+            (true, C::Counted, true, O::SkipBot),
+            (true, C::Counted, false, O::RefuseFactsUnknown),
+            (false, C::Unknown, true, O::RefuseFactsUnknown),
+        ];
+        for (bot, channel, known, want) in messages {
+            let got = observe_activity(message(bot, channel, known));
+            assert_eq!(got, want, "message bot={bot} {channel:?}");
+            if known && channel != C::Unknown {
+                let excluded = matches!(channel, C::Excluded | C::ExcludedAfk);
+                let cfg = ActivityConfig::new(if excluded { vec![3] } else { Vec::new() }, None, false).unwrap();
+                let event = MessageEvent { guild_id: 1, user_id: 2, channel_id: 3, is_bot: bot, at: T };
+                let decided = match account_message(&event, &cfg) {
+                    MessageOutcome::Counted(_) => O::WouldCount(I::Message),
+                    MessageOutcome::Ignored(IgnoreReason::BotAuthor) => O::SkipBot,
+                    MessageOutcome::Ignored(IgnoreReason::ExcludedChannel) => O::SkipExcluded,
+                    MessageOutcome::Ignored(_) => O::RefuseFactsUnknown,
+                };
+                assert_eq!(got, decided, "message reuses account_message");
+            }
+        }
+        let j = ev(None, Some(10), false, T);
+        let deaf = ev(None, Some(10), true, T);
+        let leave = |at, d| ev(Some(10), None, d, at);
+        check("join", &[j], &[], None, false, C::Counted, None, 0, None, None, O::SkipNoIncrement);
+        check("join excluded", &[j], &[10], None, false, C::Excluded, None, 0, None, None, O::SkipNoIncrement);
+        check("leave", &[j, leave(T + 600, false)], &[], None, false, C::Counted, Some(C::Counted), 1, None, Some((10, 600)), O::WouldCount(I::Voice));
+        check("self-deaf", &[deaf, leave(T + 600, true)], &[], None, false, C::Counted, Some(C::Counted), 0, None, None, O::SkipNoIncrement);
+        check("self-deaf counted", &[deaf, leave(T + 600, true)], &[], None, true, C::Counted, Some(C::Counted), 1, None, Some((10, 600)), O::WouldCount(I::Voice));
+        check("excluded", &[j, leave(T + 600, false)], &[10], None, false, C::Excluded, Some(C::Excluded), 0, Some(AnomalyKind::UnaccountedChannel), None, O::SkipExcluded);
+        check("afk", &[j, leave(T + 600, false)], &[], Some(10), false, C::Afk, Some(C::Afk), 0, Some(AnomalyKind::UnaccountedChannel), None, O::SkipAfk);
+        check("excluded afk", &[j, leave(T + 600, false)], &[10], Some(10), false, C::ExcludedAfk, Some(C::ExcludedAfk), 0, Some(AnomalyKind::UnaccountedChannel), None, O::SkipExcluded);
+        check("move credits old", &[j, ev(Some(10), Some(11), false, T + 300)], &[11], None, false, C::Excluded, Some(C::Counted), 1, None, Some((10, 300)), O::WouldCount(I::Voice));
+        check("move from excluded", &[j, ev(Some(10), Some(11), false, T + 300)], &[10], None, false, C::Counted, Some(C::Excluded), 0, Some(AnomalyKind::UnaccountedChannel), None, O::SkipExcluded);
+        check("same channel", &[j, ev(Some(10), Some(10), true, T + 30)], &[], None, false, C::Counted, None, 0, None, None, O::SkipNoIncrement);
+        check("missing leave", &[leave(T, false)], &[], None, false, C::Counted, None, 0, Some(AnomalyKind::MissingOldState), None, O::RefuseFactsUnknown);
+        check("missing move", &[ev(Some(10), Some(11), false, T)], &[], None, false, C::Counted, None, 0, Some(AnomalyKind::MissingOldState), None, O::RefuseFactsUnknown);
+        check("duplicate", &[j, ev(None, Some(10), false, T + 5)], &[], None, false, C::Counted, None, 0, Some(AnomalyKind::DuplicateUpdate), None, O::RefuseFactsUnknown);
+        check("out of order", &[ev(None, Some(19), false, T + 50), leave(T, false)], &[], None, false, C::Counted, None, 0, Some(AnomalyKind::OutOfOrderUpdate), None, O::RefuseFactsUnknown);
+        check("mismatch credits open", &[j, ev(Some(11), None, false, T + 100)], &[], None, false, C::Counted, Some(C::Counted), 1, Some(AnomalyKind::ChannelMismatch), Some((10, 100)), O::RefuseFactsUnknown);
+        check("mismatch excluded", &[j, ev(Some(11), None, false, T + 100)], &[10], None, false, C::Excluded, Some(C::Excluded), 0, Some(AnomalyKind::ChannelMismatch), None, O::RefuseFactsUnknown);
+        check("mismatch afk", &[j, ev(Some(11), None, false, T + 100)], &[], Some(10), false, C::Afk, Some(C::Afk), 0, Some(AnomalyKind::ChannelMismatch), None, O::RefuseFactsUnknown);
+        let split = play(&[j, ev(Some(10), Some(10), true, T + 100), leave(T + 150, true)], &[], None, false);
+        assert_eq!(split.sessions.len(), 1, "split sessions");
+        assert_eq!(split.sessions[0].seconds, 100, "split seconds");
+        assert_eq!(observe_activity(voice(C::Counted, Some(C::Counted), &split)), O::WouldCount(I::Voice));
+        let mut bot = voice(C::Afk, Some(C::Counted), &play(&[j, leave(T + 10, false)], &[], None, false));
+        assert!(bot.credited);
+        bot.is_bot = true;
+        assert_eq!(observe_activity(bot), O::SkipBot);
+        bot.identity_known = false;
+        assert_eq!(observe_activity(bot), O::RefuseFactsUnknown);
+        bot.identity_known = true;
+        bot.channel = C::Unknown;
+        assert_eq!(observe_activity(bot), O::RefuseFactsUnknown);
+    }
+
+    #[test]
+    fn each_known_no_credit_pins_skip_no_increment() {
+        use ChannelClass as C;
+        let j = ev(None, Some(10), false, T);
+        let deaf = ev(None, Some(10), true, T);
+        let rows = [
+            ("join", vec![j], None),
+            ("same channel", vec![j, ev(Some(10), Some(10), true, T + 30)], None),
+            ("all self-deaf", vec![deaf, ev(Some(10), None, true, T + 600)], Some(C::Counted)),
+        ];
+        for (label, events, closed) in rows {
+            let out = play(&events, &[], None, false);
+            assert!(out.sessions.is_empty() && out.anomalies.is_empty(), "{label}");
+            let got = observe_activity(voice(C::Counted, closed, &out));
+            assert_eq!((got, got.code()), (Observation::SkipNoIncrement, "skip:no_increment"), "{label}");
+        }
     }
 }
