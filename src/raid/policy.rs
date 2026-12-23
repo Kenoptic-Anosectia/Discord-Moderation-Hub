@@ -4119,3 +4119,299 @@ mod tests {
     //       a_cap_drop_of_another_hash_keeps_the_report_of_a_live_run and
     //       a_cap_active_stream_gives_the_same_findings_with_and_without_a_prune
 }
+
+// Shadow observation outcome.
+
+/// What the caller knows about the accounts of one window; an exempt window is mapped onto
+/// the bot guard the live detectors already apply, so the exemption is not restated here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActorFacts {
+    /// Human members the raid rules apply to.
+    Member,
+    /// Exempt accounts, which the live detectors ignore.
+    Exempt,
+    /// The caller could not resolve the accounts (fail closed).
+    Unknown,
+}
+
+/// The typed facts of one observed window. Plain values only: no id and no content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFacts {
+    /// Joins inside the join-burst window; `None` when the caller could not count them.
+    JoinBurst {
+        joins: Option<u32>,
+        actor: ActorFacts,
+    },
+    /// One message that mentioned distinct users and roles.
+    Mention {
+        mentions: Option<u32>,
+        actor: ActorFacts,
+    },
+}
+
+/// The one outcome of observing a window; never carries an id, a hash or content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Observation {
+    /// The live policy would report this finding.
+    Finding(Finding),
+    /// The accounts are exempt, so the live policy reports nothing.
+    SkipExempt,
+    /// The window is below the configured threshold.
+    SkipBelowThreshold,
+    /// Facts were unknown or unusable, so nothing was decided (fail closed).
+    RefuseFactsUnknown,
+}
+
+impl Observation {
+    /// Stable machine-readable reason code for the shadow report.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Finding(_) => "finding",
+            Self::SkipExempt => "skip:exempt",
+            Self::SkipBelowThreshold => "skip:below_threshold",
+            Self::RefuseFactsUnknown => "refuse:facts_unknown",
+        }
+    }
+}
+
+// Stand-in ids and stamps fed to the existing detector; none of them leaves this module.
+// The account stamp is ten years before `OBSERVED_AT`, older than `MAX_NEW_ACCOUNT_DAYS`,
+// so the new-account rule cannot fire on a synthetic join.
+const OBSERVED_ID: u64 = 1;
+const OBSERVED_AT: i64 = 1_000;
+const OBSERVED_ACCOUNT_CREATED_AT: i64 = OBSERVED_AT - 3_650 * SECONDS_PER_DAY;
+
+/// Observes one join burst or mention window and returns exactly one [`Observation`].
+///
+/// Reuses [`Detector::on_join`] and [`Detector::on_message`] on a fresh detector, so the
+/// thresholds, the bot guard and the one-finding rule stay the existing policy's. An
+/// unknown account, a switched-off configuration and an uncounted window are refusals; a
+/// window that reports nothing is exempt when its accounts are exempt, below the threshold
+/// otherwise. At most [`MAX_RECENT_JOINS_PER_GUILD`] synthetic joins are fed, which cannot
+/// change a decision because every accepted threshold is below that cap.
+pub fn observe_window(settings: &RaidSettings, facts: WindowFacts) -> Observation {
+    let (actor, count) = match facts {
+        WindowFacts::JoinBurst { joins, actor } => (actor, joins),
+        WindowFacts::Mention { mentions, actor } => (actor, mentions),
+    };
+    if actor == ActorFacts::Unknown || settings.is_off() {
+        return Observation::RefuseFactsUnknown;
+    }
+    let Some(count) = count else {
+        return Observation::RefuseFactsUnknown;
+    };
+    // An exempt window is decided by the bot guard the live detectors already apply.
+    let is_bot = actor == ActorFacts::Exempt;
+    let mut detector = Detector::new(*settings);
+    let finding = match facts {
+        WindowFacts::JoinBurst { .. } => {
+            let mut found = None;
+            for _ in 0..count.min(MAX_RECENT_JOINS_PER_GUILD as u32) {
+                let event = JoinEvent {
+                    guild_id: OBSERVED_ID,
+                    user_id: OBSERVED_ID,
+                    channel_id: OBSERVED_ID,
+                    is_bot,
+                    at: OBSERVED_AT,
+                    account_created_at: OBSERVED_ACCOUNT_CREATED_AT,
+                };
+                // The one-finding rule reports a burst once, so the first finding ends it.
+                if let Some(finding) = detector.on_join(event).first() {
+                    found = Some(*finding);
+                    break;
+                }
+            }
+            found
+        }
+        WindowFacts::Mention { .. } => {
+            let event = MessageEvent {
+                guild_id: OBSERVED_ID,
+                user_id: OBSERVED_ID,
+                channel_id: OBSERVED_ID,
+                is_bot,
+                at: OBSERVED_AT,
+                mention_count: count,
+                content_hash: OBSERVED_ID,
+            };
+            detector.on_message(event).first().copied()
+        }
+    };
+    match finding {
+        Some(finding) => Observation::Finding(finding),
+        None if is_bot => Observation::SkipExempt,
+        None => Observation::SkipBelowThreshold,
+    }
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    use ActorFacts as A;
+    use Observation as O;
+    use WindowFacts as W;
+
+    /// `shadow` settings with the given overrides; the unreachable rules stay sensitive.
+    fn settings(overrides: &[(&str, &str)]) -> RaidSettings {
+        let mut rows: Vec<(&str, &str)> = vec![
+            (KEY_MODE, "shadow"),
+            (KEY_NEW_ACCOUNT_DAYS, "365"),
+            (KEY_REPEAT_COUNT, "2"),
+        ];
+        rows.extend_from_slice(overrides);
+        let lookup = |key: &str| {
+            rows.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_string())
+        };
+        RaidSettings::parse(lookup).expect("valid settings")
+    }
+
+    fn joins(count: Option<u32>, actor: A) -> W {
+        W::JoinBurst {
+            joins: count,
+            actor,
+        }
+    }
+
+    fn mentions(count: Option<u32>, actor: A) -> W {
+        W::Mention {
+            mentions: count,
+            actor,
+        }
+    }
+
+    fn assert_all(settings: &RaidSettings, windows: &[W], want: O) {
+        for window in windows {
+            assert_eq!(observe_window(settings, *window), want, "{window:?}");
+        }
+    }
+
+    fn reference_join(settings: RaidSettings, count: u32) -> Option<Finding> {
+        let event = JoinEvent {
+            guild_id: OBSERVED_ID,
+            user_id: OBSERVED_ID,
+            channel_id: OBSERVED_ID,
+            is_bot: false,
+            at: OBSERVED_AT,
+            account_created_at: OBSERVED_ACCOUNT_CREATED_AT,
+        };
+        let mut detector = Detector::new(settings);
+        let mut findings = Vec::new();
+        for _ in 0..count {
+            findings.extend(detector.on_join(event));
+        }
+        findings.first().copied()
+    }
+
+    #[test]
+    fn observation_reports_only_at_the_threshold() {
+        let settings = settings(&[(KEY_JOIN_BURST_COUNT, "4"), (KEY_MASS_MENTION_COUNT, "3")]);
+        let below = [
+            joins(Some(0), A::Member),
+            joins(Some(3), A::Member),
+            mentions(Some(0), A::Member),
+            mentions(Some(2), A::Member),
+        ];
+        assert_all(&settings, &below, O::SkipBelowThreshold);
+        let burst = |count: u32| observe_window(&settings, joins(Some(count), A::Member));
+        let mention = |count: u32| observe_window(&settings, mentions(Some(count), A::Member));
+        let burst_finding = O::Finding(Finding::JoinBurst { count: 4 });
+        assert_eq!(burst(4), burst_finding);
+        assert_eq!(burst(9), burst_finding);
+        assert_eq!(mention(3), O::Finding(Finding::MassMention { count: 3 }));
+        assert_eq!(mention(9), O::Finding(Finding::MassMention { count: 9 }));
+    }
+
+    #[test]
+    fn observation_work_is_bounded_for_an_unbounded_join_count() {
+        let settings = settings(&[(KEY_JOIN_BURST_COUNT, "2")]);
+        let got = observe_window(&settings, joins(Some(u32::MAX), A::Member));
+        assert_eq!(got, O::Finding(Finding::JoinBurst { count: 2 }));
+    }
+
+    #[test]
+    fn observation_exempt_accounts_are_skipped_below_and_above_the_threshold() {
+        let settings = settings(&[(KEY_JOIN_BURST_COUNT, "2"), (KEY_MASS_MENTION_COUNT, "2")]);
+        for count in [0, 1, 2, 3, u32::MAX] {
+            let both = [
+                joins(Some(count), A::Exempt),
+                mentions(Some(count), A::Exempt),
+            ];
+            assert_all(&settings, &both, O::SkipExempt);
+        }
+    }
+
+    #[test]
+    fn observation_unknown_facts_and_unusable_settings_are_refused() {
+        let on = settings(&[(KEY_JOIN_BURST_COUNT, "2"), (KEY_MASS_MENTION_COUNT, "2")]);
+        let off = RaidSettings::parse(|_key: &str| None::<String>).expect("valid settings");
+        assert!(off.is_off());
+        for count in [None, Some(0), Some(2), Some(u32::MAX)] {
+            let unknown = [joins(count, A::Unknown), mentions(count, A::Unknown)];
+            let known = [joins(count, A::Member), mentions(count, A::Exempt)];
+            assert_all(&on, &unknown, O::RefuseFactsUnknown);
+            assert_all(&off, &unknown, O::RefuseFactsUnknown);
+            assert_all(&off, &known, O::RefuseFactsUnknown);
+            if count.is_none() {
+                assert_all(&on, &known, O::RefuseFactsUnknown);
+            }
+        }
+    }
+
+    #[test]
+    fn observation_agrees_with_the_detector_for_every_threshold() {
+        let cap = MAX_RECENT_JOINS_PER_GUILD as u32;
+        for threshold in MIN_JOIN_BURST_COUNT..=MAX_JOIN_BURST_COUNT {
+            let text = threshold.to_string();
+            let settings = settings(&[(KEY_JOIN_BURST_COUNT, text.as_str())]);
+            for count in [0, threshold - 1, threshold, threshold + 1, cap] {
+                let reference = reference_join(settings, count);
+                let want = reference.map_or(O::SkipBelowThreshold, O::Finding);
+                let got = observe_window(&settings, joins(Some(count), A::Member));
+                assert_eq!(got, want, "join threshold {threshold} joins {count}");
+                let code = reference.map(|finding| finding.code());
+                assert!(matches!(code, None | Some("join_burst")), "{code:?}");
+            }
+        }
+        for threshold in MIN_MASS_MENTION_COUNT..=MAX_MASS_MENTION_COUNT {
+            let text = threshold.to_string();
+            let settings = settings(&[(KEY_MASS_MENTION_COUNT, text.as_str())]);
+            for count in [0, threshold - 1, threshold, threshold + 1, u32::MAX] {
+                let event = MessageEvent {
+                    guild_id: OBSERVED_ID,
+                    user_id: OBSERVED_ID,
+                    channel_id: OBSERVED_ID,
+                    is_bot: false,
+                    at: OBSERVED_AT,
+                    mention_count: count,
+                    content_hash: OBSERVED_ID,
+                };
+                let reference = Detector::new(settings).on_message(event).first().copied();
+                let want = reference.map_or(O::SkipBelowThreshold, O::Finding);
+                let got = observe_window(&settings, mentions(Some(count), A::Member));
+                assert_eq!(got, want, "mention threshold {threshold} mentions {count}");
+                let code = reference.map(|finding| finding.code());
+                assert!(matches!(code, None | Some("mass_mention")), "{code:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn observation_codes_are_stable_and_carry_no_values() {
+        let codes = [
+            O::Finding(Finding::JoinBurst { count: 7 }).code(),
+            O::SkipExempt.code(),
+            O::SkipBelowThreshold.code(),
+            O::RefuseFactsUnknown.code(),
+        ];
+        let want = [
+            "finding",
+            "skip:exempt",
+            "skip:below_threshold",
+            "refuse:facts_unknown",
+        ];
+        assert_eq!(codes, want);
+        let digits = |code: &&str| code.bytes().any(|byte| byte.is_ascii_digit());
+        assert!(!codes.iter().any(digits));
+    }
+}
