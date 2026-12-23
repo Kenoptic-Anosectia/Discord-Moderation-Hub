@@ -14,6 +14,16 @@ pub enum Entry {
     Dedicated,
 }
 
+impl Entry {
+    pub fn from_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Self {
+        if args.into_iter().skip(1).any(|arg| arg == "--shadow-pilot") {
+            Self::Dedicated
+        } else {
+            Self::Ordinary
+        }
+    }
+}
+
 // Explicit settings only. Subfeatures without a separate mode inherit their parent.
 fn mode_key(feature: Feature) -> Option<&'static str> {
     use Feature::*;
@@ -189,8 +199,158 @@ pub fn before_setup(entry: Entry, loaded: Result<Loaded, StartupError>) -> Start
 mod tests {
     use super::*;
     use crate::app_config::loader::{ConfigFile, Layered};
+    use std::{future::Future, time::Duration};
+    use tokio::sync::oneshot;
     use ConfigValidity::*;
     use Entry::*;
+
+    // RED: the selector can print status but does not run the lifecycle ports.
+    async fn enter<T: AsyncFnMut()>(
+        facts: Facts,
+        _: impl Fn() -> (u64, u64) + Send + 'static,
+        mut sink: impl FnMut(bool, &str) -> io::Result<()> + Send + 'static,
+        _: impl AsyncFnOnce(Duration, Lifecycle, oneshot::Receiver<()>) -> Result<(), &'static str>,
+        _: impl Future<Output = Result<(), &'static str>>,
+        _: impl FnOnce(Duration) -> T,
+    ) -> Result<bool, &'static str> {
+        gate(facts, |line| sink(false, line))
+    }
+
+    struct Lifecycle;
+    impl Lifecycle {
+        fn ready(&self) {}
+        fn reconnect(&self) {}
+    }
+
+    #[test]
+    fn pilot_flag_matches_only_an_exact_argument_after_argv_zero() {
+        for (argv, pilot) in [
+            (vec!["bot", "--unused", "--shadow-pilot"], true),
+            (
+                vec!["--shadow-pilot", "--shadow-pilot=true", "shadow-pilot"],
+                false,
+            ),
+            (vec!["bot"], false),
+        ] {
+            assert_eq!(
+                matches!(
+                    Entry::from_args(argv.into_iter().map(Into::into)),
+                    Dedicated
+                ),
+                pilot
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_invalid_config_never_runs_setup_even_with_master_absent() {
+        for validity in [FileCorrupt, UnknownKeyPresent] {
+            assert_eq!(
+                route(Ordinary, validity, "", forbidden_setup).0,
+                Err("config_invalid")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shadow_ticks_and_flushes_on_two_clean_starts_without_writes() {
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll, Waker};
+        let writes = Mutex::new(Vec::new());
+        let normal_setup = || {
+            writes
+                .lock()
+                .unwrap()
+                .extend(["register commands", "open store"]);
+            forbidden_setup();
+        };
+        for start in [0, 120] {
+            let time = Arc::new(Mutex::new((start, start * 1000)));
+            let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+            let (clock, output) = (time.clone(), lines.clone());
+            let (stop, stopped) = oneshot::channel();
+            let (reconnect, reconnected) = oneshot::channel();
+            let (beat, mut beats) = tokio::sync::mpsc::unbounded_channel();
+            let (started, mut ready) = oneshot::channel();
+            let (closed, mut closed_rx) = oneshot::channel();
+            let facts = read_facts(Dedicated, Valid, |key| match key {
+                "SHADOW_ALL" => Some("true".into()),
+                "GUILD_ID" => Some("7".into()),
+                "SHADOW_REPORT_INTERVAL_SECS" => Some("61".into()),
+                _ => None,
+            });
+            let mut entry = std::pin::pin!(enter(
+                facts,
+                move || *clock.lock().unwrap(),
+                move |err, line| {
+                    assert!(!err);
+                    output.lock().unwrap().push(line.into());
+                    Ok(())
+                },
+                async move |period: Duration,
+                            lifecycle: Lifecycle,
+                            cancel: oneshot::Receiver<()>| {
+                    assert_eq!(period, Duration::from_secs(61));
+                    lifecycle.ready();
+                    started.send(()).unwrap();
+                    reconnected.await.unwrap();
+                    lifecycle.reconnect();
+                    cancel.await.unwrap();
+                    closed.send(()).unwrap();
+                    Ok(())
+                },
+                async { stopped.await.map_err(|_| "fake_stop_closed") },
+                |period| {
+                    assert_eq!(period, Duration::from_secs(61));
+                    async move || beats.recv().await.unwrap()
+                },
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            if let Poll::Ready(result) = entry.as_mut().poll(&mut cx) {
+                if result == Ok(true) {
+                    normal_setup();
+                }
+                panic!("shadow returned before starting the gateway/ticker: {result:?}");
+            }
+            ready.try_recv().unwrap();
+            assert!(writes.lock().unwrap().is_empty());
+            reconnect.send(()).unwrap();
+            assert!(entry.as_mut().poll(&mut cx).is_pending());
+            assert!(writes.lock().unwrap().is_empty());
+            *time.lock().unwrap() = (start + 61, (start + 61) * 1000);
+            beat.send(()).unwrap();
+            assert!(entry.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                lines
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|line| line.starts_with("shadow_interval ")
+                        && line.contains("state=unsupported seen=0")
+                        && line.ends_with("coverage=gap"))
+                    .count(),
+                Feature::COUNT
+            );
+            *time.lock().unwrap() = (start + 70, (start + 70) * 1000);
+            stop.send(()).unwrap();
+            assert_eq!(entry.as_mut().poll(&mut cx), Poll::Ready(Ok(false)));
+            closed_rx.try_recv().unwrap();
+            assert!(beat.is_closed());
+            assert!(writes.lock().unwrap().is_empty());
+            let lines = lines.lock().unwrap();
+            for prefix in ["shadow_interval ", "shadow_daily "] {
+                assert_eq!(
+                    lines
+                        .iter()
+                        .filter(|line| line.starts_with(prefix)
+                            && line.contains("coverage=partial")
+                            && line.contains("seen=0"))
+                        .count(),
+                    Feature::COUNT
+                );
+            }
+        }
+    }
 
     type Trace = (Result<bool, &'static str>, Vec<String>);
     fn route(entry: Entry, valid: ConfigValidity, text: &str, setup: impl FnOnce()) -> Trace {
