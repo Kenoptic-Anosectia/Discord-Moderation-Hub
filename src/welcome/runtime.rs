@@ -323,7 +323,62 @@ pub struct WouldDo {
     pub message_would_be_sent: bool,
 }
 
+/// The stable reason of a greeting that a shadow run would post.
+pub const OBSERVED_WOULD_POST: &str = "would_post";
+/// The stable reason of a join role that a shadow run would grant.
+pub const OBSERVED_WOULD_GRANT: &str = "would_grant";
+/// The stable reason of a greeting that no decision planned to post.
+pub const OBSERVED_NO_MESSAGE: &str = "no_message";
+
+/// The verdict of one observed decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservedVerdict {
+    /// The runtime would have done it.
+    Would,
+    /// A policy refused it.
+    Refused,
+    /// The join was not acted on.
+    Skipped,
+}
+
+impl ObservedVerdict {
+    /// The stable machine code.
+    pub fn code(self) -> &'static str {
+        match self {
+            ObservedVerdict::Would => "would",
+            ObservedVerdict::Refused => "refused",
+            ObservedVerdict::Skipped => "skipped",
+        }
+    }
+}
+
+/// One evaluated decision: a verdict and one stable reason code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObservedDecision {
+    /// What the runtime would have done.
+    pub verdict: ObservedVerdict,
+    /// The stable reason code. Never a name, an id or message text.
+    pub reason: &'static str,
+}
+
+/// What a shadow run observed for one join: one greeting decision and one
+/// decision per evaluated join role. Codes only; nothing here can carry a
+/// name, an id or message text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinObservation {
+    /// The greeting decision. A skipped join is one skipped greeting.
+    pub greeting: ObservedDecision,
+    /// One decision per evaluated join role: the grantable ones first, then
+    /// the refused ones. Empty when the join was skipped.
+    pub grants: Vec<ObservedDecision>,
+}
+
 impl JoinOutcome {
+    /// The observation of a shadow run, or `None` when this was not one.
+    pub fn observation(&self) -> Option<JoinObservation> {
+        None
+    }
+
     /// The stable codes of everything that went wrong.
     pub fn failure_codes(&self) -> Vec<&'static str> {
         let mut codes: Vec<&'static str> = Vec::new();
@@ -1756,6 +1811,174 @@ mod tests {
         assert_eq!(outcome.skipped, Some(SkipReason::Bot));
         assert!(rt.writer.calls.is_empty());
         assert!(rt.sender.sent.is_empty());
+    }
+
+    // ---- the shadow observation --------------------------------------------
+
+    fn decision(verdict: ObservedVerdict, reason: &'static str) -> ObservedDecision {
+        ObservedDecision { verdict, reason }
+    }
+
+    /// Nothing was sent, granted, alerted or queued by a shadow run.
+    fn assert_no_effects(
+        rt: &WelcomeRuntime<FakeSource, FakeWriter, FakeSleeper, FakeSender, FakeAlerter>,
+        outcome: &JoinOutcome,
+    ) {
+        assert!(rt.writer.calls.is_empty(), "no grant");
+        assert!(rt.sender.sent.is_empty(), "no send");
+        assert!(rt.alerter.alerts.is_empty(), "no alert");
+        assert!(rt.sleeper.slept.is_empty(), "no wait");
+        assert!(outcome.role_results.is_empty() && outcome.message.is_none());
+        assert!(outcome.alerts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_eligible_human_join_with_a_template_is_observed_as_would_post() {
+        let mut rt = runtime(
+            Mode::Shadow,
+            &[ROLE_LOW, ROLE_PRIVILEGED],
+            FakeSource::with_roles(guild_roles()),
+            FakeWriter::default(),
+            FakeSender::ok(),
+        );
+        let outcome = rt.handle_join(&facts(false)).await;
+        let seen = outcome.observation().expect("a shadow run is observed");
+        assert_eq!(
+            seen.greeting,
+            decision(ObservedVerdict::Would, OBSERVED_WOULD_POST)
+        );
+        assert_eq!(
+            seen.grants,
+            vec![
+                decision(ObservedVerdict::Would, OBSERVED_WOULD_GRANT),
+                decision(ObservedVerdict::Refused, "privileged_permission"),
+            ]
+        );
+        assert_no_effects(&rt, &outcome);
+    }
+
+    #[tokio::test]
+    async fn a_bot_join_is_observed_as_skipped_with_no_greeting_and_no_grants() {
+        let mut rt = runtime(
+            Mode::Shadow,
+            &[ROLE_LOW],
+            FakeSource::with_roles(guild_roles()),
+            FakeWriter::default(),
+            FakeSender::ok(),
+        );
+        let outcome = rt.handle_join(&facts(true)).await;
+        let seen = outcome.observation().expect("a shadow run is observed");
+        assert_eq!(seen.greeting, decision(ObservedVerdict::Skipped, "bot"));
+        assert!(seen.grants.is_empty());
+        assert_no_effects(&rt, &outcome);
+    }
+
+    #[tokio::test]
+    async fn a_missing_template_or_channel_is_observed_as_skipped_and_nothing_is_queued() {
+        for (reason, strip) in [("no_template", true), ("no_channel", false)] {
+            let mut rt = runtime(
+                Mode::Shadow,
+                &[ROLE_LOW],
+                FakeSource::with_roles(guild_roles()),
+                FakeWriter::default(),
+                FakeSender::ok(),
+            );
+            if strip {
+                rt.config.template_path = None;
+            } else {
+                rt.config.channel_id = None;
+            }
+            let outcome = rt.handle_join(&facts(false)).await;
+            let seen = outcome.observation().expect("a shadow run is observed");
+            assert_eq!(seen.greeting, decision(ObservedVerdict::Skipped, reason));
+            assert!(seen.grants.is_empty(), "{reason}");
+            assert_no_effects(&rt, &outcome);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_role_lookup_is_observed_as_facts_unavailable_not_role_deleted() {
+        let mut rt = runtime(
+            Mode::Shadow,
+            &[ROLE_LOW, ROLE_MID],
+            FakeSource::unavailable(),
+            FakeWriter::default(),
+            FakeSender::ok(),
+        );
+        let outcome = rt.handle_join(&facts(false)).await;
+        let seen = outcome.observation().expect("a shadow run is observed");
+        assert_eq!(
+            seen.greeting,
+            decision(ObservedVerdict::Would, OBSERVED_WOULD_POST)
+        );
+        let unknown = decision(ObservedVerdict::Refused, CODE_FACTS_UNAVAILABLE);
+        assert_eq!(seen.grants, vec![unknown, unknown]);
+        assert_no_effects(&rt, &outcome);
+    }
+
+    #[tokio::test]
+    async fn a_live_or_off_run_is_not_a_shadow_observation() {
+        for mode in [Mode::Live, Mode::Off] {
+            let mut rt = runtime(
+                mode,
+                &[ROLE_LOW],
+                FakeSource::with_roles(guild_roles()),
+                FakeWriter::default(),
+                FakeSender::ok(),
+            );
+            let outcome = rt.handle_join(&facts(false)).await;
+            assert_eq!(outcome.observation(), None, "{mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_observation_text_is_codes_only_with_no_name_no_id_and_no_content() {
+        let mut rt = runtime(
+            Mode::Shadow,
+            &[ROLE_LOW, ROLE_PRIVILEGED, ROLE_DELETED],
+            FakeSource::with_roles(guild_roles()),
+            FakeWriter::default(),
+            FakeSender::ok(),
+        );
+        let seen = rt
+            .handle_join(&facts(false))
+            .await
+            .observation()
+            .expect("a shadow run is observed");
+        let text = format!("{seen:?}");
+        for banned in ["synthetic", "7000", "7100", "7200", "Welcome", "member"] {
+            assert!(!text.contains(banned), "{banned}: {text}");
+        }
+        let mut codes = vec![seen.greeting.reason];
+        codes.extend(seen.grants.iter().map(|grant| grant.reason));
+        for code in codes {
+            assert!(!code.is_empty());
+            assert!(code.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+        }
+        assert_eq!(ObservedVerdict::Would.code(), "would");
+        assert_eq!(ObservedVerdict::Refused.code(), "refused");
+        assert_eq!(ObservedVerdict::Skipped.code(), "skipped");
+    }
+
+    #[test]
+    fn a_shadow_record_that_planned_no_message_is_a_skipped_greeting() {
+        let outcome = JoinOutcome {
+            skipped: None,
+            role_results: Vec::new(),
+            message: None,
+            alerts: Vec::new(),
+            would_do: Some(WouldDo {
+                roles_to_grant: 0,
+                roles_refused: Vec::new(),
+                message_would_be_sent: false,
+            }),
+        };
+        let seen = outcome.observation().expect("a shadow record");
+        assert_eq!(
+            seen.greeting,
+            decision(ObservedVerdict::Skipped, OBSERVED_NO_MESSAGE)
+        );
+        assert!(seen.grants.is_empty());
     }
 
     #[tokio::test]
