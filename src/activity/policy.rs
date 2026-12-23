@@ -1170,10 +1170,59 @@ impl Observation {
     }
 }
 
-/// Observes one activity event. The stub refuses every fact so the tests fail.
+/// One outcome for a message or voice event. Reuses [`account_message`] and a [`Ledger`]
+/// close. Nothing is written. Unknown facts are refused before a bot skip, a bot is skipped
+/// before the channel class, and exclusion wins over AFK. An AFK message still counts.
 #[allow(dead_code)] // attached to the shadow entry by a later card
-pub fn observe_activity(_facts: ActivityFacts) -> Observation {
-    Observation::RefuseFactsUnknown
+pub fn observe_activity(facts: ActivityFacts) -> Observation {
+    if !facts.identity_known || facts.channel == ChannelClass::Unknown {
+        return Observation::RefuseFactsUnknown;
+    }
+    let (excluded, afk) = match facts.channel {
+        ChannelClass::Excluded => (vec![3], None),
+        ChannelClass::Afk => (Vec::new(), Some(3)),
+        ChannelClass::ExcludedAfk => (vec![3], Some(3)),
+        ChannelClass::Counted | ChannelClass::Private | ChannelClass::Unknown => (Vec::new(), None),
+    };
+    let cfg = ActivityConfig::new(excluded, afk, false).expect("stand-in channel id is not zero");
+    if facts.kind == EventKind::Message {
+        let event = MessageEvent {
+            guild_id: 1,
+            user_id: 2,
+            channel_id: 3,
+            is_bot: facts.is_bot,
+            at: 0,
+        };
+        return match account_message(&event, &cfg) {
+            MessageOutcome::Counted(_) => Observation::WouldCount(IncrementKind::Message),
+            MessageOutcome::Ignored(IgnoreReason::BotAuthor) => Observation::SkipBot,
+            MessageOutcome::Ignored(IgnoreReason::ExcludedChannel) => Observation::SkipExcluded,
+            MessageOutcome::Ignored(_) => Observation::RefuseFactsUnknown,
+        };
+    }
+    if facts.is_bot {
+        return Observation::SkipBot;
+    }
+    let mut ledger = Ledger::new();
+    let step = |old, new, at| VoiceEvent {
+        guild_id: 1,
+        user_id: 2,
+        old_channel: old,
+        new_channel: new,
+        self_deaf: false,
+        at,
+    };
+    ledger.apply_voice(&step(None, Some(3), 10), &cfg);
+    let closed = ledger.apply_voice(&step(Some(3), None, 20), &cfg);
+    if !closed.sessions.is_empty() {
+        Observation::WouldCount(IncrementKind::Voice)
+    } else if cfg.is_excluded(3) {
+        Observation::SkipExcluded
+    } else if cfg.is_afk(3) {
+        Observation::SkipAfk
+    } else {
+        Observation::RefuseFactsUnknown
+    }
 }
 
 #[cfg(test)]
