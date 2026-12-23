@@ -4905,15 +4905,11 @@ fn with_embed_command(
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    let pilot = std::env::args_os().skip(1).any(|a| a == "--shadow-pilot");
     let Some(loaded) = shadow_entry::before_setup(
-        if pilot {
-            shadow_entry::Entry::Dedicated
-        } else {
-            shadow_entry::Entry::Ordinary
-        },
+        shadow_entry::Entry::from_args(std::env::args_os()),
         app_config::startup::load(),
-    )?
+    )
+    .await?
     else {
         return Ok(());
     };
