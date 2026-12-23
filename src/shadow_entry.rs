@@ -6,11 +6,12 @@
 use crate::app_config::startup::{self, ConfigValidity, Loaded, StartupError};
 use crate::settings::{parse_duration_secs, parse_id_list, Mode};
 use crate::shadow_report::{self, Feature, FeatureState, RefuseCause, ShadowReport};
+use crate::statdocks::runtime::SnapshotSource;
 use serenity::all::{Context, EventHandler, GatewayIntents, GuildId, Ready, ResumedEvent};
 use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
@@ -211,6 +212,8 @@ struct Lifecycle {
     home: GuildId,
     ready: Arc<AtomicBool>,
     report: Arc<ShadowReport>,
+    #[allow(dead_code)] // injection seam for the stat docks entry test
+    source: Arc<OnceLock<Arc<dyn SnapshotSource>>>,
 }
 
 impl Lifecycle {
@@ -271,13 +274,14 @@ async fn gateway(
     outcome
 }
 
-async fn enter<T: AsyncFnMut()>(
+async fn enter<T: AsyncFnMut(), Ticks: AsyncFnMut()>(
     facts: Facts,
     clock: impl Fn() -> (u64, u64) + Send + 'static,
     mut sink: impl FnMut(bool, &str) -> io::Result<()> + Send + 'static,
     connect: impl AsyncFnOnce(Duration, Lifecycle, oneshot::Receiver<()>) -> Result<(), &'static str>,
     stop: impl Future<Output = Result<(), &'static str>>,
     make_ticks: impl FnOnce(Duration) -> T,
+    _make_dock_ticks: impl FnOnce(Duration) -> Ticks,
 ) -> Result<bool, &'static str> {
     let (home, secs) = match gate(&facts, &mut sink)? {
         Selection::Normal => return Ok(true),
@@ -306,6 +310,7 @@ async fn enter<T: AsyncFnMut()>(
         home,
         ready: Arc::default(),
         report: report.clone(),
+        source: Arc::default(),
     };
     let period = Duration::from_secs(secs);
     let (cancel, cancelled) = oneshot::channel();
@@ -356,20 +361,23 @@ pub async fn before_setup(entry: Entry, loaded: Result<Loaded, StartupError>) ->
                 .await
                 .map_err(|_| "shadow_signal_failed")
         },
-        |period| {
-            use tokio::time::{interval_at, Instant, MissedTickBehavior};
-            let mut timer = interval_at(Instant::now() + period, period);
-            timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            async move || {
-                timer.tick().await;
-            }
-        },
+        make_timer,
+        make_timer,
     )
     .await?
     {
         return Ok(None);
     }
     Ok(Some(loaded?))
+}
+
+fn make_timer(period: Duration) -> impl AsyncFnMut() {
+    use tokio::time::{interval_at, Instant, MissedTickBehavior};
+    let mut timer = interval_at(Instant::now() + period, period);
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    async move || {
+        timer.tick().await;
+    }
 }
 
 #[cfg(test)]
@@ -463,6 +471,7 @@ mod tests {
                     assert_eq!(period, Duration::from_secs(61));
                     async move || beats.recv().await.unwrap()
                 },
+                |_| async || std::future::pending::<()>().await,
             ));
             let mut cx = Context::from_waker(Waker::noop());
             if let Poll::Ready(result) = entry.as_mut().poll(&mut cx) {
@@ -508,6 +517,107 @@ mod tests {
                     Feature::COUNT
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn dock_intervals_feed_the_entry_report_without_writes() {
+        use crate::statdocks::runtime::{CacheSnapshot, CachedGuild};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+        use std::task::{Context, Poll, Waker};
+
+        #[derive(Default)]
+        struct FakeCache(AtomicUsize);
+        impl SnapshotSource for FakeCache {
+            fn snapshot(&self) -> CacheSnapshot {
+                let n = self.0.fetch_add(1, Relaxed);
+                let guild = |id| CachedGuild {
+                    id,
+                    available: true,
+                    channel_count: Some(4242424),
+                    member_count: Some(19),
+                    ..CachedGuild::default()
+                };
+                let mut guilds = vec![guild(888222)];
+                if n < 2 {
+                    guilds.push(guild(777111));
+                }
+                CacheSnapshot::from_guilds(guilds)
+            }
+        }
+
+        let facts = read_facts(Dedicated, Valid, |key| match key {
+            "SHADOW_ALL" => Some("true".into()),
+            "GUILD_ID" => Some("777111".into()),
+            "STATDOCK_INTERVAL_SECS" => Some("600".into()),
+            "STATDOCK_DOCKS" => Some("999333=channels:Sentinel {n}|999444=members:M {n}".into()),
+            _ => None,
+        });
+        let writes = Mutex::new(Vec::new());
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let time = Arc::new(Mutex::new((10_000, 0)));
+        let cache = Arc::new(FakeCache::default());
+        let (output, clock, source) = (lines.clone(), time.clone(), cache.clone());
+        let (stop, stopped) = oneshot::channel();
+        let (closed, mut closed_rx) = oneshot::channel();
+        let (beat, mut beats) = tokio::sync::mpsc::unbounded_channel();
+        let mut entry = std::pin::pin!(enter(
+            facts,
+            move || *clock.lock().unwrap(),
+            move |_, line| {
+                output.lock().unwrap().push(line.into());
+                Ok(())
+            },
+            async move |_, lifecycle: Lifecycle, cancel: oneshot::Receiver<()>| {
+                assert!(lifecycle.source.set(source).is_ok());
+                lifecycle.ready();
+                cancel.await.unwrap();
+                closed.send(()).unwrap();
+                Ok(())
+            },
+            async { stopped.await.map_err(|_| "fake_stop_closed") },
+            |_| async || std::future::pending::<()>().await,
+            |period| {
+                assert_eq!(period, Duration::from_secs(600));
+                async move || beats.recv().await.unwrap()
+            },
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(entry.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(cache.0.load(Relaxed), 0);
+        for n in 1..=3 {
+            *time.lock().unwrap() = (10_000 + n * 600, n * 600_000);
+            beat.send(()).unwrap();
+            assert!(entry.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                cache.0.load(Relaxed) as u64,
+                n,
+                "one cache read per dock interval"
+            );
+        }
+        beat.send(()).unwrap();
+        stop.send(()).unwrap();
+        let result = entry.as_mut().poll(&mut cx);
+        if result == Poll::Ready(Ok(true)) {
+            writes
+                .lock()
+                .unwrap()
+                .extend(["register commands", "open store"]);
+        }
+        assert!(writes.lock().unwrap().is_empty());
+        assert_eq!(result, Poll::Ready(Ok(false)));
+        closed_rx.try_recv().unwrap();
+        assert!(beat.is_closed());
+        assert_eq!(cache.0.load(Relaxed), 3);
+        let lines = lines.lock().unwrap();
+        assert!(lines.iter().any(|line| line.starts_with("shadow_daily ")
+            && line.contains(
+                "feature=statdocks state=observing seen=6 would=1 skip=1 refuse=4 error=0"
+            )
+            && line.ends_with("coverage=gap")));
+        for sentinel in ["777111", "888222", "999333", "4242424", "Sentinel"] {
+            assert!(!lines.iter().any(|line| line.contains(sentinel)));
         }
     }
 
