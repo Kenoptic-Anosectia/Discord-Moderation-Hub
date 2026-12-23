@@ -1207,7 +1207,7 @@ pub fn observe_activity(facts: ActivityFacts) -> Observation {
             _ => Observation::RefuseFactsUnknown,
         };
     }
-    Observation::WouldCount(IncrementKind::Voice)
+    Observation::SkipNoIncrement
 }
 
 #[cfg(test)]
