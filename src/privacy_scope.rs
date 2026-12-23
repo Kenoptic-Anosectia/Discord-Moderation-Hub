@@ -220,6 +220,72 @@ pub enum SkipReason {
 }
 
 // ---------------------------------------------------------------------------
+// Home-guild guard for observers
+// ---------------------------------------------------------------------------
+
+/// Outcome of [`observe_guard`]. Carries no ids or content.
+#[allow(dead_code, reason = "consumed by the shadow observers in a later card")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObserveDecision {
+    /// The event belongs to the configured home guild and may be observed.
+    Observe,
+    /// The event must be ignored; the reason is a stable code.
+    Ignore(IgnoreReason),
+}
+
+/// Why an event was ignored. Fieldless, so `Debug` and `code` cannot leak ids.
+#[allow(dead_code, reason = "consumed by the shadow observers in a later card")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IgnoreReason {
+    /// Direct message (no guild id).
+    Dm,
+    /// A guild other than the configured home guild.
+    ForeignGuild,
+    /// No usable home guild is configured, so nothing is observed.
+    HomeUnconfigured,
+    /// The guild could not be resolved; fail closed.
+    Unknown,
+}
+
+#[allow(dead_code, reason = "consumed by the shadow observers in a later card")]
+impl IgnoreReason {
+    /// Stable machine-readable code.
+    pub fn code(self) -> &'static str {
+        match self {
+            IgnoreReason::Dm => "dm",
+            IgnoreReason::ForeignGuild => "foreign_guild",
+            IgnoreReason::HomeUnconfigured => "home_unconfigured",
+            IgnoreReason::Unknown => "unknown",
+        }
+    }
+}
+
+/// Decides whether an observer may look at an event, from the event's guild
+/// id and the configured home guild.
+///
+/// Only the configured home guild is observed (every channel in it, tickets
+/// and private channels included). Order of checks: no usable home guild ->
+/// `HomeUnconfigured`; no guild id -> `Dm`; guild id `0` (never a real
+/// Discord id, i.e. an unresolved lookup) -> `Unknown`; any other guild ->
+/// `ForeignGuild`. A home guild of `0` counts as unconfigured.
+#[allow(dead_code, reason = "consumed by the shadow observers in a later card")]
+pub fn observe_guard(guild_id: Option<u64>, home_guild: Option<u64>) -> ObserveDecision {
+    // Config fault first: with no usable home guild nothing is observed,
+    // whatever the event looks like.
+    let Some(home) = home_guild.filter(|id| *id != 0) else {
+        return ObserveDecision::Ignore(IgnoreReason::HomeUnconfigured);
+    };
+    match guild_id {
+        None => ObserveDecision::Ignore(IgnoreReason::Dm),
+        // Discord ids are never zero: a zero id means the guild could not be
+        // resolved, so fail closed.
+        Some(0) => ObserveDecision::Ignore(IgnoreReason::Unknown),
+        Some(id) if id == home => ObserveDecision::Observe,
+        Some(_) => ObserveDecision::Ignore(IgnoreReason::ForeignGuild),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests — RED phase: these fail against the stub implementation
 // ---------------------------------------------------------------------------
 
@@ -920,5 +986,89 @@ mod tests {
             may_log(&scope, &facts),
             LogDecision::Skip(SkipReason::ExcludedChannel)
         );
+    }
+}
+
+#[cfg(test)]
+mod home_guard_tests {
+    use super::*;
+
+    const HOME: u64 = 500_001;
+    const OTHER: u64 = 500_002;
+
+    fn ignore(reason: IgnoreReason) -> ObserveDecision {
+        ObserveDecision::Ignore(reason)
+    }
+
+    #[test]
+    fn other_guild_is_foreign() {
+        assert_eq!(
+            observe_guard(Some(OTHER), Some(HOME)),
+            ignore(IgnoreReason::ForeignGuild)
+        );
+    }
+
+    #[test]
+    fn no_guild_id_is_dm_and_zero_id_is_unknown() {
+        assert_eq!(observe_guard(None, Some(HOME)), ignore(IgnoreReason::Dm));
+        assert_eq!(
+            observe_guard(Some(0), Some(HOME)),
+            ignore(IgnoreReason::Unknown)
+        );
+    }
+
+    #[test]
+    fn unconfigured_home_ignores_everything() {
+        for guild in [None, Some(HOME), Some(OTHER), Some(0)] {
+            assert_eq!(
+                observe_guard(guild, None),
+                ignore(IgnoreReason::HomeUnconfigured),
+                "guild {guild:?}"
+            );
+        }
+        // A zero home id is not a real guild: also unconfigured.
+        assert_eq!(
+            observe_guard(Some(0), Some(0)),
+            ignore(IgnoreReason::HomeUnconfigured)
+        );
+        assert_eq!(
+            observe_guard(Some(HOME), Some(0)),
+            ignore(IgnoreReason::HomeUnconfigured)
+        );
+    }
+
+    #[test]
+    fn only_the_exact_home_id_is_observed() {
+        assert_eq!(
+            observe_guard(Some(HOME), Some(HOME)),
+            ObserveDecision::Observe
+        );
+        // Adjacent ids and the extremes must not match.
+        for guild in [HOME - 1, HOME + 1, 1, u64::MAX] {
+            assert_eq!(
+                observe_guard(Some(guild), Some(HOME)),
+                ignore(IgnoreReason::ForeignGuild),
+                "guild {guild}"
+            );
+        }
+        assert_eq!(
+            observe_guard(Some(u64::MAX), Some(u64::MAX)),
+            ObserveDecision::Observe
+        );
+    }
+
+    #[test]
+    fn reason_codes_are_stable_and_debug_carries_no_ids() {
+        assert_eq!(IgnoreReason::Dm.code(), "dm");
+        assert_eq!(IgnoreReason::ForeignGuild.code(), "foreign_guild");
+        assert_eq!(IgnoreReason::HomeUnconfigured.code(), "home_unconfigured");
+        assert_eq!(IgnoreReason::Unknown.code(), "unknown");
+        let observed = observe_guard(Some(HOME), Some(HOME));
+        let foreign = observe_guard(Some(OTHER), Some(HOME));
+        assert_eq!(format!("{observed:?}"), "Observe");
+        assert_eq!(format!("{foreign:?}"), "Ignore(ForeignGuild)");
+        for text in [format!("{observed:?}"), format!("{foreign:?}")] {
+            assert!(!text.contains("500"), "id leaked into Debug: {text}");
+        }
     }
 }
