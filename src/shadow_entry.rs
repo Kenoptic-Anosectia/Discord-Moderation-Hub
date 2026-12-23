@@ -4,15 +4,21 @@
 //! neither reads tokens nor determines their provenance.
 
 use crate::app_config::startup::{self, ConfigValidity, Loaded, StartupError};
+use crate::features::StatdockObserver;
+use crate::privacy_scope::{observe_guard, ObserveDecision};
 use crate::settings::{parse_duration_secs, parse_id_list, Mode};
 use crate::shadow_report::{self, Feature, FeatureState, RefuseCause, ShadowReport};
+use crate::statdocks::policy::{StatdockSettings, KEY_DOCKS, KEY_MODE};
+use crate::statdocks::runtime::{CacheSnapshot, SerenitySnapshotSource, SnapshotSource};
 use serenity::all::{Context, EventHandler, GatewayIntents, GuildId, Ready, ResumedEvent};
 use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
+
+const FOREIGN_GUILD_LINE: &str = "shadow_health code=unexpected_guild";
 
 #[derive(Clone, Copy)]
 pub enum Entry {
@@ -75,6 +81,7 @@ struct Facts {
     modes: [Result<Mode, RefuseCause>; Feature::COUNT],
     home: Option<GuildId>,
     interval_secs: Option<u64>,
+    statdocks: Option<StatdockSettings>,
 }
 
 fn read_facts(
@@ -88,7 +95,7 @@ fn read_facts(
     let pilot = matches!(entry, Entry::Dedicated)
         && validity == ConfigValidity::Valid
         && master == Some(Ok(true));
-    let modes = std::array::from_fn(|i| {
+    let mut modes = std::array::from_fn(|i| {
         if !pilot {
             return Ok(Off);
         }
@@ -128,6 +135,22 @@ fn read_facts(
             Some(s) => parse_duration_secs("SHADOW_REPORT_INTERVAL_SECS", Some(&s), 60, 3600).ok(),
         })
         .flatten();
+    let dock_mode = &mut modes[Feature::StatDocks as usize];
+    let statdocks = if *dock_mode == Ok(Shadow) && get(KEY_DOCKS).is_some() {
+        // The entry already resolved explicit off/live/invalid and master inheritance.
+        match StatdockSettings::from_lookup(|key| match key {
+            KEY_MODE => Some("shadow".into()),
+            _ => get(key),
+        }) {
+            Ok(settings) if !settings.docks.is_empty() => Some(settings),
+            _ => {
+                *dock_mode = Err(ConfigInvalid);
+                None
+            }
+        }
+    } else {
+        None
+    };
     Facts {
         entry,
         validity,
@@ -135,6 +158,7 @@ fn read_facts(
         modes,
         home,
         interval_secs,
+        statdocks,
     }
 }
 
@@ -165,9 +189,12 @@ fn select(facts: &Facts) -> Result<Selection, &'static str> {
     }
 }
 
-fn feature_state(mode: Result<Mode, RefuseCause>) -> FeatureState {
-    match mode {
+fn feature_state(facts: &Facts, feature: Feature) -> FeatureState {
+    match facts.modes[feature as usize] {
         Ok(Mode::Off) => FeatureState::Off,
+        Ok(Mode::Shadow) if feature == Feature::StatDocks && facts.statdocks.is_some() => {
+            FeatureState::Observing
+        }
         Ok(_) => FeatureState::Unsupported,
         Err(cause) => FeatureState::Refused(cause),
     }
@@ -193,8 +220,8 @@ fn gate(
         Selection::Shadow(..) => stdout("shadow_start state=shadow")?,
     }
     use FeatureState::*;
-    for (feature, mode) in Feature::ALL.iter().zip(facts.modes) {
-        let code = match feature_state(mode) {
+    for &feature in Feature::ALL {
+        let code = match feature_state(facts, feature) {
             Off => "off",
             Observing => "observing",
             Unsupported => "unsupported",
@@ -211,9 +238,29 @@ struct Lifecycle {
     home: GuildId,
     ready: Arc<AtomicBool>,
     report: Arc<ShadowReport>,
+    source: Arc<OnceLock<Arc<dyn SnapshotSource>>>,
+    cache_enabled: bool,
+    foreign: Arc<Notify>,
 }
 
 impl Lifecycle {
+    fn ready_guilds(&self, guilds: impl IntoIterator<Item = GuildId>) {
+        let mut home_seen = false;
+        for guild in guilds {
+            if observe_guard(Some(guild.get()), Some(self.home.get())) == ObserveDecision::Observe {
+                home_seen = true;
+            } else {
+                // The entry consumes only one warning per run, with no guild payload.
+                self.foreign.notify_one();
+            }
+        }
+        if home_seen {
+            self.ready();
+        } else if self.ready.swap(false, Relaxed) {
+            self.reconnect();
+        }
+    }
+
     fn ready(&self) {
         if self.ready.swap(true, Relaxed) {
             self.reconnect(); // Fresh READY after a re-identify.
@@ -228,9 +275,7 @@ impl Lifecycle {
 #[serenity::async_trait]
 impl EventHandler for Lifecycle {
     async fn ready(&self, _: Context, ready: Ready) {
-        if ready.guilds.iter().any(|guild| guild.id == self.home) {
-            self.ready();
-        }
+        self.ready_guilds(ready.guilds.into_iter().map(|guild| guild.id));
     }
 
     async fn resume(&self, _: Context, _: ResumedEvent) {
@@ -246,20 +291,27 @@ async fn gateway(
         .filter(|token| !token.trim().is_empty())
         .ok_or("shadow_token_missing")?;
     let mut cache = serenity::cache::Settings::default();
-    cache.cache_guilds = false;
+    cache.cache_guilds = lifecycle.cache_enabled;
     cache.cache_channels = false;
     cache.cache_users = false;
     cache.max_messages = 0;
-    // GUILDS only: home-guild lifecycle for the cache-only pilot. No observers,
-    // privileged intents, messages, reactions, DMs, framework or REST writes.
+    // GUILDS updates the guild's own channel map and boost count. No independent
+    // channel/user/message caches, privileged intents, framework or REST writes.
     let builder = serenity::Client::builder(token, GatewayIntents::GUILDS)
         .cache_settings(cache)
-        .event_handler(lifecycle);
+        .event_handler(lifecycle.clone());
     let mut client = tokio::select! {
         biased;
         _ = &mut cancel => return Ok(()),
         result = builder => result.map_err(|_| "shadow_gateway_failed")?,
     };
+    if lifecycle.cache_enabled {
+        let source = SerenitySnapshotSource::new(client.cache.clone(), lifecycle.home.get());
+        lifecycle
+            .source
+            .set(Arc::new(source))
+            .map_err(|_| "shadow_gateway_failed")?;
+    }
     let outcome = tokio::select! {
         biased;
         _ = cancel => Ok(()),
@@ -271,13 +323,14 @@ async fn gateway(
     outcome
 }
 
-async fn enter<T: AsyncFnMut()>(
+async fn enter<T: AsyncFnMut(), Ticks: AsyncFnMut()>(
     facts: Facts,
-    clock: impl Fn() -> (u64, u64) + Send + 'static,
+    clock: impl Fn() -> (u64, u64) + Clone + Send + 'static,
     mut sink: impl FnMut(bool, &str) -> io::Result<()> + Send + 'static,
     connect: impl AsyncFnOnce(Duration, Lifecycle, oneshot::Receiver<()>) -> Result<(), &'static str>,
     stop: impl Future<Output = Result<(), &'static str>>,
     make_ticks: impl FnOnce(Duration) -> T,
+    make_dock_ticks: impl FnOnce(Duration) -> Ticks,
 ) -> Result<bool, &'static str> {
     let (home, secs) = match gate(&facts, &mut sink)? {
         Selection::Normal => return Ok(true),
@@ -286,18 +339,22 @@ async fn enter<T: AsyncFnMut()>(
     };
     let failed = Arc::new(AtomicBool::new(false));
     let health = failed.clone();
+    let sink = Arc::new(Mutex::new(sink));
+    let output = sink.clone();
     let report = Arc::new(ShadowReport::new(
-        clock,
+        clock.clone(),
         move |err, line| {
             if err {
                 health.store(true, Relaxed);
             }
-            sink(err, line)
+            output
+                .lock()
+                .map_err(|_| io::Error::other("report_sink_failed"))?(err, line)
         },
         secs,
     )?);
-    for (&feature, mode) in Feature::ALL.iter().zip(facts.modes) {
-        report.set_state(feature, feature_state(mode));
+    for &feature in Feature::ALL {
+        report.set_state(feature, feature_state(&facts, feature));
     }
     if !report.tick() {
         return Err("report_sink_failed");
@@ -306,19 +363,52 @@ async fn enter<T: AsyncFnMut()>(
         home,
         ready: Arc::default(),
         report: report.clone(),
+        source: Arc::default(),
+        cache_enabled: facts.statdocks.is_some(),
+        foreign: Arc::default(),
     };
     let period = Duration::from_secs(secs);
     let (cancel, cancelled) = oneshot::channel();
     let mut gateway = std::pin::pin!(connect(period, lifecycle.clone(), cancelled));
     let mut stop = std::pin::pin!(stop);
     let mut tick = make_ticks(period);
+    let mut observer = facts.statdocks.map(StatdockObserver::new);
+    let mut dock_tick = observer
+        .as_ref()
+        .map(|observer| make_dock_ticks(observer.period()));
+    let mut foreign_reported = false;
     let (outcome, gateway_done) = loop {
         tokio::select! {
+            biased;
             result = &mut stop => break (result, false),
             result = &mut gateway => break (result, true),
+            () = lifecycle.foreign.notified(), if !foreign_reported => {
+                foreign_reported = true;
+                let Ok(mut emit) = sink.lock() else { break (Err("report_sink_failed"), false); };
+                if emit(false, FOREIGN_GUILD_LINE).is_err() {
+                    let _ = emit(true, shadow_report::SINK_FAILURE_HEALTH_LINE);
+                    break (Err("report_sink_failed"), false);
+                }
+            }
             () = tick() => {
                 if !lifecycle.ready.load(Relaxed) { report.mark_gap(); }
                 if !report.tick() { break (Err("report_sink_failed"), false); }
+            }
+            () = async {
+                match dock_tick.as_mut() {
+                    Some(tick) => tick().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if !report.tick() { break (Err("report_sink_failed"), false); }
+                let snapshot = lifecycle.source.get()
+                    .filter(|_| lifecycle.ready.load(Relaxed))
+                    .map_or_else(CacheSnapshot::default, |source| source.snapshot());
+                if let Some(observer) = &mut observer {
+                    let now = i64::try_from(clock().0).unwrap_or(i64::MAX);
+                    observer.observe(&snapshot, home.get(), now, &report);
+                }
+                if failed.load(Relaxed) { break (Err("report_sink_failed"), false); }
             }
         }
     };
@@ -356,20 +446,23 @@ pub async fn before_setup(entry: Entry, loaded: Result<Loaded, StartupError>) ->
                 .await
                 .map_err(|_| "shadow_signal_failed")
         },
-        |period| {
-            use tokio::time::{interval_at, Instant, MissedTickBehavior};
-            let mut timer = interval_at(Instant::now() + period, period);
-            timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            async move || {
-                timer.tick().await;
-            }
-        },
+        make_timer,
+        make_timer,
     )
     .await?
     {
         return Ok(None);
     }
     Ok(Some(loaded?))
+}
+
+fn make_timer(period: Duration) -> impl AsyncFnMut() {
+    use tokio::time::{interval_at, Instant, MissedTickBehavior};
+    let mut timer = interval_at(Instant::now() + period, period);
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    async move || {
+        timer.tick().await;
+    }
 }
 
 #[cfg(test)]
@@ -463,6 +556,7 @@ mod tests {
                     assert_eq!(period, Duration::from_secs(61));
                     async move || beats.recv().await.unwrap()
                 },
+                |_| async || std::future::pending::<()>().await,
             ));
             let mut cx = Context::from_waker(Waker::noop());
             if let Poll::Ready(result) = entry.as_mut().poll(&mut cx) {
@@ -508,6 +602,119 @@ mod tests {
                     Feature::COUNT
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn dock_intervals_feed_the_entry_report_without_writes() {
+        use crate::statdocks::runtime::{CacheSnapshot, CachedGuild};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+        use std::task::{Context, Poll, Waker};
+
+        #[derive(Default)]
+        struct FakeCache(AtomicUsize);
+        impl SnapshotSource for FakeCache {
+            fn snapshot(&self) -> CacheSnapshot {
+                let n = self.0.fetch_add(1, Relaxed);
+                let guild = |id| CachedGuild {
+                    id,
+                    available: true,
+                    channel_count: Some(4242424),
+                    member_count: Some(19),
+                    ..CachedGuild::default()
+                };
+                let mut guilds = vec![guild(888222)];
+                if n < 2 {
+                    guilds.push(guild(777111));
+                }
+                CacheSnapshot::from_guilds(guilds)
+            }
+        }
+
+        let facts = read_facts(Dedicated, Valid, |key| match key {
+            "SHADOW_ALL" => Some("true".into()),
+            "GUILD_ID" => Some("777111".into()),
+            "STATDOCK_INTERVAL_SECS" => Some("600".into()),
+            "STATDOCK_DOCKS" => Some("999333=channels:Sentinel {n}|999444=members:M {n}".into()),
+            _ => None,
+        });
+        let writes = Mutex::new(Vec::new());
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let time = Arc::new(Mutex::new((10_000, 0)));
+        let cache = Arc::new(FakeCache::default());
+        let (output, clock, source) = (lines.clone(), time.clone(), cache.clone());
+        let (stop, stopped) = oneshot::channel();
+        let (closed, mut closed_rx) = oneshot::channel();
+        let (beat, mut beats) = tokio::sync::mpsc::unbounded_channel();
+        let mut entry = std::pin::pin!(enter(
+            facts,
+            move || *clock.lock().unwrap(),
+            move |_, line| {
+                output.lock().unwrap().push(line.into());
+                Ok(())
+            },
+            async move |_, lifecycle: Lifecycle, cancel: oneshot::Receiver<()>| {
+                assert!(lifecycle.cache_enabled);
+                assert!(lifecycle.source.set(source).is_ok());
+                lifecycle.ready_guilds([GuildId::new(888222)]);
+                assert!(!lifecycle.ready.load(Relaxed));
+                lifecycle.ready_guilds([GuildId::new(777111), GuildId::new(888222)]);
+                cancel.await.unwrap();
+                closed.send(()).unwrap();
+                Ok(())
+            },
+            async { stopped.await.map_err(|_| "fake_stop_closed") },
+            |_| async || std::future::pending::<()>().await,
+            |period| {
+                assert_eq!(period, Duration::from_secs(600));
+                async move || beats.recv().await.unwrap()
+            },
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(entry.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(cache.0.load(Relaxed), 0);
+        for n in 1..=3 {
+            *time.lock().unwrap() = (10_000 + n * 600, n * 600_000);
+            beat.send(()).unwrap();
+            assert!(entry.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                cache.0.load(Relaxed) as u64,
+                n,
+                "one cache read per dock interval"
+            );
+        }
+        beat.send(()).unwrap();
+        stop.send(()).unwrap();
+        let result = entry.as_mut().poll(&mut cx);
+        if result == Poll::Ready(Ok(true)) {
+            writes
+                .lock()
+                .unwrap()
+                .extend(["register commands", "open store"]);
+        }
+        assert!(writes.lock().unwrap().is_empty());
+        assert_eq!(result, Poll::Ready(Ok(false)));
+        closed_rx.try_recv().unwrap();
+        assert!(beat.is_closed());
+        assert_eq!(cache.0.load(Relaxed), 3);
+        let lines = lines.lock().unwrap();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| *line == FOREIGN_GUILD_LINE)
+                .count(),
+            1
+        );
+        assert!(lines.iter().any(|line| line.starts_with("shadow_daily ")
+            && line.contains(
+                "feature=statdocks state=observing seen=6 would=1 skip=1 refuse=4 error=0"
+            )
+            && line.contains(
+                "reasons=cache_incomplete:4,policy_skip:1,would_rename:1 coverage=gap "
+            )));
+        for sentinel in ["777111", "888222", "999333", "4242424", "Sentinel"] {
+            assert!(!lines.iter().any(|line| line.contains(sentinel)));
         }
     }
 
@@ -575,6 +782,7 @@ mod tests {
         for (setting, code) in [
             (interval, "shadow_interval_invalid"),
             ("BUMP_MODE = 'live'", "live_conflict"),
+            ("STATDOCK_MODE = 'live'", "live_conflict"),
             ("TICKETS_ENABLED = true", "live_conflict"),
         ] {
             let settings = format!("{ON}\nGUILD_ID = 7\n{setting}");

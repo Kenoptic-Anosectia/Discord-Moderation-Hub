@@ -1651,6 +1651,84 @@ pub fn build_features<X: Sync + 'static, D: Sync + 'static>(
 // The statdocks shadow composition (W8-SD-B)
 // ---------------------------------------------------------------------------
 
+/// The dedicated entry has its own timer and owns this memory until shutdown.
+/// It needs neither the ordinary scheduler task nor a live rename port.
+pub(crate) struct StatdockObserver {
+    settings: crate::statdocks::policy::StatdockSettings,
+    state: crate::statdocks::shadow::ShadowState,
+}
+
+impl StatdockObserver {
+    pub(crate) fn new(settings: crate::statdocks::policy::StatdockSettings) -> Self {
+        Self {
+            settings,
+            state: crate::statdocks::shadow::ShadowState::new(),
+        }
+    }
+
+    pub(crate) fn period(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.settings.effective_interval_secs())
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        snapshot: &crate::statdocks::runtime::CacheSnapshot,
+        home: u64,
+        now: i64,
+        report: &crate::shadow_report::ShadowReport,
+    ) {
+        use crate::shadow_report::{Feature::StatDocks, Outcome, Reason};
+        use crate::statdocks::policy::DockKind;
+        use crate::statdocks::runtime::{self, HomeStatus};
+
+        let read = runtime::home_facts(snapshot, home, now);
+        let available = matches!(read.status, HomeStatus::Complete | HomeStatus::Partial);
+        let mut settings = self.settings.clone();
+        // Even an initially complete member snapshot can go stale: GUILDS does
+        // not deliver the privileged GUILD_MEMBERS membership stream.
+        settings.docks.retain(|dock| {
+            available
+                && match dock.kind {
+                    DockKind::Boosts => read.facts.boost_count.is_some(),
+                    DockKind::Channels => read.facts.channel_count.is_some(),
+                    DockKind::Countdown(_) => true,
+                    DockKind::Members | DockKind::Humans | DockKind::Bots | DockKind::Role(_) => {
+                        false
+                    }
+                }
+        });
+        let missing = self.settings.docks.len() - settings.docks.len();
+        let result = runtime::tick(&self.state, snapshot, home, now, &settings);
+        self.state = result.shadow.state;
+        let counts = result.shadow.report;
+        for (count, outcome, reason) in [
+            (missing, Outcome::Refuse, Reason::CacheIncomplete),
+            (
+                counts.renames_simulated,
+                Outcome::Would,
+                Reason::WouldRename,
+            ),
+            (
+                counts.renames_not_shadow,
+                Outcome::Error,
+                Reason::ObserverFailed,
+            ),
+            (
+                counts.docks_not_simulated - counts.renames_not_shadow,
+                Outcome::Skip,
+                Reason::PolicySkip,
+            ),
+        ] {
+            for _ in 0..count {
+                report.record(StatDocks, outcome, reason);
+            }
+        }
+        if missing != 0 {
+            report.mark_gap();
+        }
+    }
+}
+
 /// The composed statdocks shadow: the one scheduler the plan asked for.
 ///
 /// The composition owns no rename port. It holds the shadow task and the handle
