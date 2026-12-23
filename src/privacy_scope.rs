@@ -223,7 +223,7 @@ pub enum SkipReason {
 // Home-guild guard for observers
 // ---------------------------------------------------------------------------
 
-/// Outcome of [`observe_guard`]. Carries no ids, names or message content.
+/// Outcome of [`observe_guard`]. Carries no ids or content.
 #[allow(dead_code, reason = "consumed by the shadow observers in a later card")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObserveDecision {
@@ -233,9 +233,7 @@ pub enum ObserveDecision {
     Ignore(IgnoreReason),
 }
 
-/// Why an observer ignored an event. Fieldless on purpose: the type cannot
-/// hold an id or any content, so neither `Debug` nor [`IgnoreReason::code`]
-/// can leak one.
+/// Why an event was ignored. Fieldless, so `Debug` and `code` cannot leak ids.
 #[allow(dead_code, reason = "consumed by the shadow observers in a later card")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IgnoreReason {
@@ -251,7 +249,7 @@ pub enum IgnoreReason {
 
 #[allow(dead_code, reason = "consumed by the shadow observers in a later card")]
 impl IgnoreReason {
-    /// Stable machine-readable code (never changes between releases).
+    /// Stable machine-readable code.
     pub fn code(self) -> &'static str {
         match self {
             IgnoreReason::Dm => "dm",
@@ -272,8 +270,19 @@ impl IgnoreReason {
 /// `ForeignGuild`. A home guild of `0` counts as unconfigured.
 #[allow(dead_code, reason = "consumed by the shadow observers in a later card")]
 pub fn observe_guard(guild_id: Option<u64>, home_guild: Option<u64>) -> ObserveDecision {
-    let _ = (guild_id, home_guild);
-    ObserveDecision::Observe
+    // Config fault first: with no usable home guild nothing is observed,
+    // whatever the event looks like.
+    let Some(home) = home_guild.filter(|id| *id != 0) else {
+        return ObserveDecision::Ignore(IgnoreReason::HomeUnconfigured);
+    };
+    match guild_id {
+        None => ObserveDecision::Ignore(IgnoreReason::Dm),
+        // Discord ids are never zero: a zero id means the guild could not be
+        // resolved, so fail closed.
+        Some(0) => ObserveDecision::Ignore(IgnoreReason::Unknown),
+        Some(id) if id == home => ObserveDecision::Observe,
+        Some(_) => ObserveDecision::Ignore(IgnoreReason::ForeignGuild),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -992,14 +1001,6 @@ mod home_guard_tests {
     }
 
     #[test]
-    fn home_guild_is_observed() {
-        assert_eq!(
-            observe_guard(Some(HOME), Some(HOME)),
-            ObserveDecision::Observe
-        );
-    }
-
-    #[test]
     fn other_guild_is_foreign() {
         assert_eq!(
             observe_guard(Some(OTHER), Some(HOME)),
@@ -1008,8 +1009,12 @@ mod home_guard_tests {
     }
 
     #[test]
-    fn no_guild_id_is_dm() {
+    fn no_guild_id_is_dm_and_zero_id_is_unknown() {
         assert_eq!(observe_guard(None, Some(HOME)), ignore(IgnoreReason::Dm));
+        assert_eq!(
+            observe_guard(Some(0), Some(HOME)),
+            ignore(IgnoreReason::Unknown)
+        );
     }
 
     #[test]
@@ -1033,15 +1038,11 @@ mod home_guard_tests {
     }
 
     #[test]
-    fn zero_guild_id_fails_closed_as_unknown() {
-        assert_eq!(
-            observe_guard(Some(0), Some(HOME)),
-            ignore(IgnoreReason::Unknown)
-        );
-    }
-
-    #[test]
     fn only_the_exact_home_id_is_observed() {
+        assert_eq!(
+            observe_guard(Some(HOME), Some(HOME)),
+            ObserveDecision::Observe
+        );
         // Adjacent ids and the extremes must not match.
         for guild in [HOME - 1, HOME + 1, 1, u64::MAX] {
             assert_eq!(
@@ -1057,15 +1058,11 @@ mod home_guard_tests {
     }
 
     #[test]
-    fn reason_codes_are_stable() {
+    fn reason_codes_are_stable_and_debug_carries_no_ids() {
         assert_eq!(IgnoreReason::Dm.code(), "dm");
         assert_eq!(IgnoreReason::ForeignGuild.code(), "foreign_guild");
         assert_eq!(IgnoreReason::HomeUnconfigured.code(), "home_unconfigured");
         assert_eq!(IgnoreReason::Unknown.code(), "unknown");
-    }
-
-    #[test]
-    fn debug_output_carries_no_ids() {
         let observed = observe_guard(Some(HOME), Some(HOME));
         let foreign = observe_guard(Some(OTHER), Some(HOME));
         assert_eq!(format!("{observed:?}"), "Observe");
