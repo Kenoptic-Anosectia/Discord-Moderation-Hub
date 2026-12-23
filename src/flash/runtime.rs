@@ -330,6 +330,44 @@ fn shadow_record(plan: &ExpirePlan) -> ShadowRecord {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Shadow observation outcome.
+// ---------------------------------------------------------------------------
+
+/// The one outcome of observing one message; it never carries an id, a name or content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Observation {
+    /// The live runtime would expire this message: a notice, then both deletes.
+    WouldExpire,
+    /// The policy ignores the message; the reason is the policy's own stable code.
+    Skip(IgnoreReason),
+    /// A fact the decision needs is unknown, so nothing was decided (fail closed).
+    RefuseFactsUnknown,
+    /// The feature is not active (mode `off`, or no flash channel configured).
+    Off,
+}
+
+impl Observation {
+    /// Stable machine-readable reason code for the shadow report.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::WouldExpire => "would_expire",
+            Self::Skip(reason) => ignore_code(reason),
+            Self::RefuseFactsUnknown => "refuse:facts_unknown",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// RED scaffold: the observation is not implemented yet.
+pub fn observe_message(
+    _settings: &FlashSettings,
+    _facts: &MessageFacts,
+    _thread_parent: ParentLookup,
+) -> Observation {
+    Observation::RefuseFactsUnknown
+}
+
 /// What happened to the notice of an expiring message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeStatus {
@@ -3199,6 +3237,163 @@ mod tests {
                 scripted.len() - interrupted_recoveries.len(),
                 "seed {seed}: one DeleteFailed alert per transient chain"
             );
+        }
+    }
+
+    // ------------------------------------------------ shadow observation
+
+    #[test]
+    fn observation_expires_an_eligible_attachment_and_refuses_an_unknown_thread() {
+        let on = settings("shadow", &[]);
+        let in_thread = MessageFacts {
+            channel_id: THREAD_CH,
+            ..facts()
+        };
+        assert_eq!(
+            observe_message(&on, &facts(), ParentLookup::NotThread),
+            Observation::WouldExpire
+        );
+        assert_eq!(
+            observe_message(&on, &in_thread, ParentLookup::Parent(FLASH_CH)),
+            Observation::WouldExpire
+        );
+        assert_eq!(
+            observe_message(&on, &in_thread, ParentLookup::Unavailable),
+            Observation::RefuseFactsUnknown
+        );
+    }
+
+    #[test]
+    fn an_unknown_thread_is_refused_only_when_the_parent_could_matter() {
+        // The off/inactive gate sits in front of the thread fact, as in the shadow path.
+        for inactive in [
+            settings("off", &[]),
+            settings("shadow", &[("FLASH_CHANNEL_IDS", "")]),
+        ] {
+            for thread in [
+                ParentLookup::NotThread,
+                ParentLookup::Parent(FLASH_CH),
+                ParentLookup::Unavailable,
+            ] {
+                assert_eq!(
+                    observe_message(&inactive, &facts(), thread),
+                    Observation::Off
+                );
+            }
+        }
+        // A configured channel, a message without attachments and an already-known parent
+        // never need the lookup, so an unknown parent cannot turn them into a refusal.
+        let on = settings("shadow", &[]);
+        let cases = [
+            (facts(), Observation::WouldExpire),
+            (
+                MessageFacts {
+                    attachment_count: 0,
+                    channel_id: OTHER_CH,
+                    ..facts()
+                },
+                Observation::Skip(IgnoreReason::NoAttachments),
+            ),
+            (
+                MessageFacts {
+                    channel_id: THREAD_CH,
+                    parent_channel_id: Some(FLASH_CH),
+                    ..facts()
+                },
+                Observation::WouldExpire,
+            ),
+        ];
+        for (f, want) in cases {
+            assert_eq!(observe_message(&on, &f, ParentLookup::Unavailable), want);
+        }
+    }
+
+    #[test]
+    fn observation_codes_are_stable_and_carry_no_ids_or_content() {
+        let reasons = [
+            (IgnoreReason::GuildMismatch, "guild_mismatch"),
+            (IgnoreReason::FeatureDisabled, "feature_disabled"),
+            (IgnoreReason::BotAuthor, "bot_author"),
+            (IgnoreReason::WebhookAuthor, "webhook_author"),
+            (IgnoreReason::InvalidAuthor, "invalid_author"),
+            (IgnoreReason::InvalidMessage, "invalid_message"),
+            (IgnoreReason::NoAttachments, "no_attachments"),
+            (IgnoreReason::ChannelNotConfigured, "channel_not_configured"),
+            (IgnoreReason::ThreadNotIncluded, "thread_not_included"),
+        ];
+        let fixed = [
+            (Observation::WouldExpire, "would_expire"),
+            (Observation::RefuseFactsUnknown, "refuse:facts_unknown"),
+            (Observation::Off, "off"),
+        ];
+        let all = fixed
+            .into_iter()
+            .chain(reasons.iter().map(|(r, c)| (Observation::Skip(*r), *c)));
+        let mut seen = HashSet::new();
+        for (observation, code) in all {
+            assert_eq!(observation.code(), code);
+            assert!(seen.insert(code));
+            // No id, count or timestamp can hide in the printed form.
+            let printed = format!("{observation:?} {code}");
+            assert!(!printed.bytes().any(|byte| byte.is_ascii_digit()));
+        }
+    }
+
+    #[tokio::test]
+    async fn observation_agrees_with_the_shadow_path_and_writes_nothing() {
+        let in_thread = MessageFacts {
+            channel_id: THREAD_CH,
+            ..facts()
+        };
+        let cases = [
+            (settings("shadow", &[]), facts(), ParentLookup::NotThread),
+            (
+                settings("shadow", &[]),
+                in_thread,
+                ParentLookup::Parent(FLASH_CH),
+            ),
+            (
+                settings("shadow", &[]),
+                in_thread,
+                ParentLookup::Unavailable,
+            ),
+            (
+                settings("shadow", &[("FLASH_INCLUDE_THREADS", "false")]),
+                in_thread,
+                ParentLookup::Parent(FLASH_CH),
+            ),
+            (
+                settings("shadow", &[]),
+                MessageFacts {
+                    attachment_count: 0,
+                    channel_id: OTHER_CH,
+                    ..facts()
+                },
+                ParentLookup::Unavailable,
+            ),
+            (
+                settings("shadow", &[("FLASH_CHANNEL_IDS", "")]),
+                facts(),
+                ParentLookup::Unavailable,
+            ),
+        ];
+        for (s, f, thread) in cases {
+            let db = mem_db();
+            let net = Net::probing(&db);
+            net.parents.lock().unwrap().insert(f.channel_id, thread);
+            let feat = feature(&net, &FakeClock::new(), s.clone());
+            let want = match feat.process(f, Some(&db)).await {
+                Outcome::Off => Observation::Off,
+                Outcome::Ignored(reason) => Observation::Skip(reason),
+                Outcome::ParentLookupFailed => Observation::RefuseFactsUnknown,
+                Outcome::Shadow(_) => Observation::WouldExpire,
+                other => panic!("shadow must not act: {other:?}"),
+            };
+            assert_eq!(observe_message(&s, &f, thread), want);
+            assert!(net.notices().is_empty());
+            assert!(net.deletes().is_empty());
+            assert!(net.alerts().is_empty());
+            assert!(jobs(&db).await.is_empty());
         }
     }
 }
