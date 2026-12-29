@@ -10,7 +10,9 @@ use crate::settings::{parse_duration_secs, parse_id_list, Mode};
 use crate::shadow_report::{self, Feature, FeatureState, RefuseCause, ShadowReport};
 use crate::statdocks::policy::{StatdockSettings, KEY_DOCKS, KEY_MODE};
 use crate::statdocks::runtime::{CacheSnapshot, SerenitySnapshotSource, SnapshotSource};
-use serenity::all::{Context, EventHandler, GatewayIntents, GuildId, Ready, ResumedEvent};
+use crate::welcome::config::{self as welcome_config, WelcomeConfig};
+use crate::welcome::runtime::{self as welcome_runtime, ObservedVerdict};
+use serenity::all::{Context, EventHandler, GatewayIntents, GuildId, Member, Ready, ResumedEvent};
 use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -45,7 +47,7 @@ fn mode_key(feature: Feature) -> Option<&'static str> {
         RetryOutbox => "LOG_OUTBOX_MODE",
         Flash => "FLASH_MODE",
         Safeword => "SAFEWORD_MODE",
-        Welcome | JoinRoles => "WELCOME_MODE",
+        Welcome | JoinRoles => welcome_config::KEY_MODE,
         ManagedRules => "EMBED_MODE",
         Bump => "BUMP_MODE",
         ReactionRoles => "REACTION_ROLES_MODE",
@@ -82,6 +84,35 @@ struct Facts {
     home: Option<GuildId>,
     interval_secs: Option<u64>,
     statdocks: Option<StatdockSettings>,
+    welcome: WelcomeObserver,
+}
+
+#[derive(Clone)]
+enum WelcomeObserver {
+    Disabled,
+    Refused,
+    Observing(Arc<WelcomeConfig>),
+}
+
+impl WelcomeObserver {
+    fn from_lookup(mode: Result<Mode, RefuseCause>, get: impl Fn(&str) -> Option<String>) -> Self {
+        if mode != Ok(Mode::Shadow) {
+            return Self::Disabled;
+        }
+        let config = welcome_config::parse(|key| match key {
+            welcome_config::KEY_MODE => Some("shadow".into()),
+            _ => get(key).map(Into::into),
+        });
+        // Validate settings, not the contents of the referenced template. The
+        // existing shadow policy never opens, renders or sends that template.
+        if config.is_enabled()
+            && welcome_config::parse_id_map(|key| get(key).map(Into::into)).is_ok()
+        {
+            Self::Observing(Arc::new(config))
+        } else {
+            Self::Refused
+        }
+    }
 }
 
 fn read_facts(
@@ -151,6 +182,7 @@ fn read_facts(
     } else {
         None
     };
+    let welcome = WelcomeObserver::from_lookup(modes[Feature::Welcome as usize], &get);
     Facts {
         entry,
         validity,
@@ -159,6 +191,7 @@ fn read_facts(
         home,
         interval_secs,
         statdocks,
+        welcome,
     }
 }
 
@@ -193,6 +226,17 @@ fn feature_state(facts: &Facts, feature: Feature) -> FeatureState {
     match facts.modes[feature as usize] {
         Ok(Mode::Off) => FeatureState::Off,
         Ok(Mode::Shadow) if feature == Feature::StatDocks && facts.statdocks.is_some() => {
+            FeatureState::Observing
+        }
+        Ok(Mode::Shadow) if feature == Feature::Welcome => match facts.welcome {
+            WelcomeObserver::Observing(_) => FeatureState::Observing,
+            WelcomeObserver::Refused => FeatureState::Refused(RefuseCause::ConfigInvalid),
+            WelcomeObserver::Disabled => FeatureState::Unsupported,
+        },
+        Ok(Mode::Shadow)
+            if feature == Feature::JoinRoles
+                && matches!(&facts.welcome, WelcomeObserver::Observing(c) if !c.join_role_ids.is_empty()) =>
+        {
             FeatureState::Observing
         }
         Ok(_) => FeatureState::Unsupported,
@@ -241,6 +285,7 @@ struct Lifecycle {
     source: Arc<OnceLock<Arc<dyn SnapshotSource>>>,
     cache_enabled: bool,
     foreign: Arc<Notify>,
+    welcome: WelcomeObserver,
 }
 
 impl Lifecycle {
@@ -270,6 +315,46 @@ impl Lifecycle {
     fn reconnect(&self) {
         self.report.mark_gap();
     }
+
+    fn member_join(&self, guild: Option<u64>, is_bot: impl FnOnce() -> bool) {
+        use shadow_report::{Outcome, Reason};
+        if observe_guard(guild, Some(self.home.get())) != ObserveDecision::Observe {
+            return;
+        }
+        let WelcomeObserver::Observing(config) = &self.welcome else {
+            return;
+        };
+        let Some(seen) = welcome_runtime::observe_shadow_join(config, is_bot()) else {
+            return;
+        };
+        let record = |feature, decision: welcome_runtime::ObservedDecision| {
+            let (outcome, reason) = match (decision.verdict, decision.reason) {
+                (ObservedVerdict::Would, welcome_runtime::OBSERVED_WOULD_POST) => {
+                    (Outcome::Would, Reason::WouldPost)
+                }
+                (ObservedVerdict::Would, welcome_runtime::OBSERVED_WOULD_GRANT) => {
+                    (Outcome::Would, Reason::WouldGrant)
+                }
+                (ObservedVerdict::Skipped, _) => (Outcome::Skip, Reason::PolicySkip),
+                (ObservedVerdict::Refused, welcome_runtime::CODE_FACTS_UNAVAILABLE) => {
+                    (Outcome::Refuse, Reason::FactsUnknown)
+                }
+                (ObservedVerdict::Refused, _) => (Outcome::Refuse, Reason::PolicySkip),
+                _ => (Outcome::Error, Reason::ObserverFailed),
+            };
+            self.report.record(feature, outcome, reason);
+        };
+        record(Feature::Welcome, seen.greeting);
+        for decision in seen.grants {
+            record(Feature::JoinRoles, decision);
+        }
+    }
+
+    fn mark_welcome_gap(&self) {
+        if matches!(self.welcome, WelcomeObserver::Refused) {
+            self.report.mark_gap();
+        }
+    }
 }
 
 #[serenity::async_trait]
@@ -281,6 +366,10 @@ impl EventHandler for Lifecycle {
     async fn resume(&self, _: Context, _: ResumedEvent) {
         self.reconnect();
     }
+
+    async fn guild_member_addition(&self, _: Context, member: Member) {
+        self.member_join(Some(member.guild_id.get()), || member.user.bot);
+    }
 }
 
 // Keep builder configuration inspectable without starting Serenity's transport.
@@ -290,9 +379,12 @@ fn gateway_builder(token: &str, lifecycle: Lifecycle) -> serenity::client::Clien
     cache.cache_channels = false;
     cache.cache_users = false;
     cache.max_messages = 0;
-    // GUILDS updates the guild's own channel map and boost count. No independent
-    // channel/user/message caches, privileged intents, framework or REST writes.
-    serenity::Client::builder(token, GatewayIntents::GUILDS)
+    let mut intents = GatewayIntents::GUILDS;
+    if !matches!(lifecycle.welcome, WelcomeObserver::Disabled) {
+        intents |= GatewayIntents::GUILD_MEMBERS;
+    }
+    // No independent channel/user/message caches, framework or REST writes.
+    serenity::Client::builder(token, intents)
         .cache_settings(cache)
         .event_handler(lifecycle)
 }
@@ -361,9 +453,6 @@ async fn enter<T: AsyncFnMut(), Ticks: AsyncFnMut()>(
     for &feature in Feature::ALL {
         report.set_state(feature, feature_state(&facts, feature));
     }
-    if !report.tick() {
-        return Err("report_sink_failed");
-    }
     let lifecycle = Lifecycle {
         home,
         ready: Arc::default(),
@@ -371,7 +460,13 @@ async fn enter<T: AsyncFnMut(), Ticks: AsyncFnMut()>(
         source: Arc::default(),
         cache_enabled: facts.statdocks.is_some(),
         foreign: Arc::default(),
+        welcome: facts.welcome,
     };
+    lifecycle.mark_welcome_gap();
+    if !report.tick() {
+        return Err("report_sink_failed");
+    }
+    lifecycle.mark_welcome_gap();
     let period = Duration::from_secs(secs);
     let (cancel, cancelled) = oneshot::channel();
     let mut gateway = std::pin::pin!(connect(period, lifecycle.clone(), cancelled));
@@ -398,6 +493,7 @@ async fn enter<T: AsyncFnMut(), Ticks: AsyncFnMut()>(
             () = tick() => {
                 if !lifecycle.ready.load(Relaxed) { report.mark_gap(); }
                 if !report.tick() { break (Err("report_sink_failed"), false); }
+                lifecycle.mark_welcome_gap();
             }
             () = async {
                 match dock_tick.as_mut() {
@@ -413,6 +509,7 @@ async fn enter<T: AsyncFnMut(), Ticks: AsyncFnMut()>(
                     let now = i64::try_from(clock().0).unwrap_or(i64::MAX);
                     observer.observe(&snapshot, home.get(), now, &report);
                 }
+                lifecycle.mark_welcome_gap();
                 if failed.load(Relaxed) { break (Err("report_sink_failed"), false); }
             }
         }
@@ -453,7 +550,16 @@ pub async fn before_setup(entry: Entry, loaded: Result<Loaded, StartupError>) ->
         let resolved = loaded.as_ref().ok()?.checked_lookup(key).ok()?;
         // The inherited UTF-8 lookup drops non-Unicode env values. A present value
         // is malformed, not absent; retain that distinction without its contents.
-        resolved.or_else(|| startup::raw_env(key).map(|_| String::new()))
+        resolved.or_else(|| {
+            startup::raw_env(key).map(|_| match key {
+                // Blank optional lists are valid. Do not make a malformed
+                // environment value look like an intentionally empty list.
+                welcome_config::KEY_JOIN_ROLE_IDS
+                | welcome_config::KEY_CHANNEL_LINKS
+                | welcome_config::KEY_ROLE_LINKS => "\0".into(),
+                _ => String::new(),
+            })
+        })
     });
     let entry = enter(
         facts,
@@ -544,6 +650,8 @@ mod tests {
                 "SHADOW_ALL" => Some("true".into()),
                 "GUILD_ID" => Some("7".into()),
                 "SHADOW_REPORT_INTERVAL_SECS" => Some("61".into()),
+                "WELCOME_CHANNEL_ID" => Some("123".into()),
+                "WELCOME_TEMPLATE_PATH" => Some("synthetic-template".into()),
                 _ => None,
             });
             let mut entry = std::pin::pin!(enter(
@@ -597,8 +705,15 @@ mod tests {
                         && line.contains("state=unsupported seen=0")
                         && line.ends_with("coverage=gap"))
                     .count(),
-                Feature::COUNT
+                Feature::COUNT - 1
             );
+            assert!(lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("shadow_interval ")
+                    && line.contains("feature=welcome state=observing seen=0 ")
+                    && line.ends_with("coverage=gap")));
             *time.lock().unwrap() = (start + 71, (start + 71) * 1000);
             stop.send(()).unwrap();
             assert_eq!(entry.as_mut().poll(&mut cx), Poll::Ready(Ok(false)));
@@ -814,6 +929,9 @@ mod tests {
                     "GUILD_ID" => Some("777111".into()),
                     "STATDOCK_INTERVAL_SECS" => Some("600".into()),
                     "STATDOCK_DOCKS" => Some("999333=channels:Sentinel {n}".into()),
+                    "WELCOME_CHANNEL_ID" => Some("994433".into()),
+                    "WELCOME_TEMPLATE_PATH" => Some("synthetic-welcome-sentinel".into()),
+                    "JOIN_ROLE_IDS" => Some("995544".into()),
                     _ => None,
                 }),
                 move || *clock.lock().unwrap(),
@@ -869,6 +987,15 @@ mod tests {
             lifecycle.ready_guilds([GuildId::new(777111), GuildId::new(888222)]);
             assert!(run.as_mut().poll(&mut cx).is_pending());
             assert!(writes.borrow().is_empty());
+            for guild in [None, Some(0), Some(888222)] {
+                lifecycle.member_join(guild, || panic!("ignored join inspected its member"));
+            }
+            let mut member = serenity::all::Member::default();
+            member.guild_id = GuildId::new(777111);
+            member.user.id = serenity::all::UserId::new(87654321);
+            member.user.name = "unlogged-member-sentinel".into();
+            lifecycle.member_join(Some(member.guild_id.get()), || member.user.bot);
+            assert!(writes.borrow().is_empty());
             *time.lock().unwrap() = (start + 1200, 1_200_000);
             beat.send(()).unwrap();
             assert!(run.as_mut().poll(&mut cx).is_pending());
@@ -876,6 +1003,9 @@ mod tests {
             assert!(writes.borrow().is_empty());
 
             lifecycle.reconnect();
+            member.user.bot = true;
+            lifecycle.member_join(Some(member.guild_id.get()), || member.user.bot);
+            assert!(writes.borrow().is_empty());
             drop(lifecycle);
             assert!(run.as_mut().poll(&mut cx).is_pending());
             assert!(writes.borrow().is_empty());
@@ -903,27 +1033,103 @@ mod tests {
                 dock_day.contains("would_rename:1 coverage=gap"),
                 "{dock_day}"
             );
+            assert!(lines.iter().any(|line| line.starts_with("shadow_daily ")
+                && line.contains(concat!(
+                    "feature=welcome state=observing seen=2 would=1 skip=1 refuse=0 error=0 ",
+                    "reasons=policy_skip:1,would_post:1 coverage=gap"
+                ))));
+            assert!(lines.iter().any(|line| line.starts_with("shadow_daily ")
+                && line.contains(concat!(
+                    "feature=join_roles state=observing seen=1 would=0 skip=0 refuse=1 error=0 ",
+                    "reasons=facts_unknown:1 coverage=gap"
+                ))));
             for sentinel in [
-                "777111", "888222", "888333", "999333", "4242424", "Sentinel",
+                "777111",
+                "888222",
+                "888333",
+                "999333",
+                "4242424",
+                "Sentinel",
+                "87654321",
+                "unlogged-member-sentinel",
+                "994433",
+                "synthetic-welcome-sentinel",
+                "995544",
             ] {
                 assert!(!lines.iter().any(|line| line.contains(sentinel)));
             }
         }
     }
 
-    #[test]
-    fn pilot_gateway_builder_requests_guilds_only() {
-        let lifecycle = Lifecycle {
-            home: GuildId::new(7),
-            ready: Arc::default(),
-            report: Arc::new(ShadowReport::new(|| (0, 0), |_, _| Ok(()), 900).unwrap()),
-            source: Arc::default(),
-            cache_enabled: true,
-            foreign: Arc::default(),
-        };
-        // Inspect the real builder without awaiting it (no HTTP or gateway).
-        let builder = gateway_builder("synthetic-fixture", lifecycle);
-        assert_eq!(builder.get_intents(), GatewayIntents::GUILDS);
+    #[tokio::test]
+    async fn pilot_gateway_builder_requests_members_only_for_resolved_welcome_shadow() {
+        for (mode, channel, members, refused) in [
+            (Some("off"), Some("123"), false, false),
+            (Some("invalid"), Some("123"), false, true),
+            (Some("shadow"), Some("123"), true, false),
+            (None, Some("123"), true, false),
+            (Some("shadow"), None, true, true),
+            (None, Some("unusable-channel-sentinel"), true, true),
+        ] {
+            let facts = read_facts(Dedicated, Valid, |key| match key {
+                "SHADOW_ALL" => Some("true".into()),
+                "GUILD_ID" => Some("7".into()),
+                "WELCOME_MODE" => mode.map(str::to_owned),
+                "WELCOME_CHANNEL_ID" => channel.map(str::to_owned),
+                "WELCOME_TEMPLATE_PATH" => Some("synthetic-template".into()),
+                _ => None,
+            });
+            let expected = if members {
+                GatewayIntents::GUILDS | GatewayIntents::GUILD_MEMBERS
+            } else {
+                GatewayIntents::GUILDS
+            };
+            let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+            let output = lines.clone();
+            let connected = std::cell::Cell::new(false);
+            assert_eq!(
+                enter(
+                    facts,
+                    || (0, 0),
+                    move |err, line| {
+                        assert!(!err);
+                        output.lock().unwrap().push(line.into());
+                        Ok(())
+                    },
+                    async |_, lifecycle: Lifecycle, _| {
+                        if refused || !members {
+                            lifecycle.member_join(Some(7), || {
+                                panic!("unavailable observer read member")
+                            });
+                        }
+                        // Inspect the real builder without awaiting it (no HTTP or gateway).
+                        let builder = gateway_builder("synthetic-fixture", lifecycle);
+                        assert_eq!(builder.get_intents(), expected, "mode={mode:?}");
+                        connected.set(true);
+                        Ok(())
+                    },
+                    std::future::pending(),
+                    |_| async || std::future::pending::<()>().await,
+                    |_| async || std::future::pending::<()>().await,
+                )
+                .await,
+                Ok(false)
+            );
+            assert!(connected.get());
+            let lines = lines.lock().unwrap();
+            assert_eq!(
+                lines.iter().any(|line| line
+                    == "shadow_state feature=welcome state=refused cause=config_invalid"),
+                refused
+            );
+            assert_eq!(
+                lines.iter().any(|line| line.starts_with("shadow_interval ")
+                    && line.contains("feature=welcome state=refused cause=config_invalid seen=0 ")
+                    && line.ends_with("coverage=gap")),
+                members && refused
+            );
+            assert!(!lines.iter().any(|line| line.contains("sentinel")));
+        }
     }
 
     type Trace = (Result<bool, &'static str>, Vec<String>);
@@ -1009,7 +1215,7 @@ mod tests {
         for (feature, line) in Feature::ALL.iter().zip(&lines[1..]) {
             let state = match feature {
                 Feature::VoiceRooms | Feature::VoiceControls => "off",
-                Feature::Bump => "refused code=config_invalid",
+                Feature::Bump | Feature::Welcome => "refused code=config_invalid",
                 _ => "unsupported",
             };
             let feature = feature.code();

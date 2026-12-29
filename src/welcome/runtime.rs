@@ -153,18 +153,10 @@ pub enum JoinDecision {
 /// skipped. A bot is skipped for the roles AND for the message: nothing is
 /// granted and nothing is posted.
 pub fn decide_join(facts: &JoinFacts, config: &WelcomeConfig) -> JoinDecision {
-    if config.mode == Mode::Off {
-        return JoinDecision::Skip(SkipReason::FeatureDisabled);
-    }
-    let Some(channel_id) = config.channel_id else {
-        return JoinDecision::Skip(SkipReason::NoChannel);
+    let channel_id = match join_target(config, facts.is_bot) {
+        Ok(id) => id,
+        Err(reason) => return JoinDecision::Skip(reason),
     };
-    if config.template_path.is_none() {
-        return JoinDecision::Skip(SkipReason::NoTemplate);
-    }
-    if facts.is_bot {
-        return JoinDecision::Skip(SkipReason::Bot);
-    }
     JoinDecision::Act(JoinActions {
         grant_role_ids: config.join_role_ids.clone(),
         send_message: true,
@@ -175,6 +167,20 @@ pub fn decide_join(facts: &JoinFacts, config: &WelcomeConfig) -> JoinDecision {
             everyone: false,
         },
     })
+}
+
+fn join_target(config: &WelcomeConfig, is_bot: bool) -> Result<u64, SkipReason> {
+    if config.mode == Mode::Off {
+        return Err(SkipReason::FeatureDisabled);
+    }
+    let channel_id = config.channel_id.ok_or(SkipReason::NoChannel)?;
+    if config.template_path.is_none() {
+        return Err(SkipReason::NoTemplate);
+    }
+    if is_bot {
+        return Err(SkipReason::Bot);
+    }
+    Ok(channel_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -291,7 +297,7 @@ struct RolePart {
 ///
 /// Every item keeps its own outcome: a later failure never overwrites an
 /// earlier one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct JoinOutcome {
     /// Why the join was skipped, when it was skipped.
     pub skipped: Option<SkipReason>,
@@ -373,6 +379,14 @@ pub struct JoinObservation {
 }
 
 impl JoinOutcome {
+    fn skipped(reason: SkipReason, shadow: bool) -> Self {
+        Self {
+            skipped: Some(reason),
+            would_do: shadow.then(WouldDo::default),
+            ..Self::default()
+        }
+    }
+
     /// The observation of a shadow run, or `None` when this was not one.
     pub fn observation(&self) -> Option<JoinObservation> {
         let would_do = self.would_do.as_ref()?;
@@ -590,20 +604,7 @@ where
                 JoinDecision::Skip(reason) => reason,
                 JoinDecision::Act(_) => unreachable!("the decision is one of two"),
             };
-            // A shadow run records what it would NOT do: nothing was sent and
-            // nothing was granted.
-            let would_do = if self.config.mode == Mode::Shadow {
-                Some(WouldDo::default())
-            } else {
-                None
-            };
-            return JoinOutcome {
-                skipped: Some(reason),
-                role_results: Vec::new(),
-                message: None,
-                alerts: Vec::new(),
-                would_do,
-            };
+            return JoinOutcome::skipped(reason, self.config.mode == Mode::Shadow);
         };
 
         if self.config.mode == Mode::Shadow {
@@ -759,35 +760,13 @@ where
             safeword_restricted_role_ids: &self.grant_policy.safeword_restricted_role_ids,
             staff: None,
         };
-        let mut refused: Vec<&'static str> = Vec::new();
-        let mut grantable = 0usize;
-        for role_id in &actions.grant_role_ids {
+        shadow_outcome(&actions.grant_role_ids, actions.send_message, |role_id| {
             if roles.is_none() {
-                refused.push(CODE_FACTS_UNAVAILABLE);
-                continue;
+                RuntimeDecision::Unavailable
+            } else {
+                decide_from_facts(role_facts(known, role_id), role_id, &inputs)
             }
-            let outcome = role_facts(known, *role_id);
-            match decide_from_facts(outcome, *role_id, &inputs) {
-                RuntimeDecision::Decided(crate::roles::eligibility::Decision::Allow) => {
-                    grantable += 1;
-                }
-                RuntimeDecision::Decided(crate::roles::eligibility::Decision::Deny(reason)) => {
-                    refused.push(reason.code());
-                }
-                RuntimeDecision::Unavailable => refused.push(CODE_FACTS_UNAVAILABLE),
-            }
-        }
-        JoinOutcome {
-            skipped: None,
-            role_results: Vec::new(),
-            message: None,
-            alerts: Vec::new(),
-            would_do: Some(WouldDo {
-                roles_to_grant: grantable,
-                roles_refused: refused,
-                message_would_be_sent: actions.send_message,
-            }),
-        }
+        })
     }
 
     /// Reports a failure to the staff alert channel, when one is configured.
@@ -799,6 +778,44 @@ where
             self.alerter.alert(channel_id, code);
         }
     }
+}
+
+fn shadow_outcome(
+    role_ids: &[u64],
+    send_message: bool,
+    mut decide_role: impl FnMut(u64) -> RuntimeDecision,
+) -> JoinOutcome {
+    use crate::roles::eligibility::Decision::{Allow, Deny};
+    let mut would_do = WouldDo {
+        message_would_be_sent: send_message,
+        ..WouldDo::default()
+    };
+    for &role_id in role_ids {
+        match decide_role(role_id) {
+            RuntimeDecision::Decided(Allow) => would_do.roles_to_grant += 1,
+            RuntimeDecision::Decided(Deny(reason)) => would_do.roles_refused.push(reason.code()),
+            RuntimeDecision::Unavailable => would_do.roles_refused.push(CODE_FACTS_UNAVAILABLE),
+        }
+    }
+    JoinOutcome {
+        would_do: Some(would_do),
+        ..JoinOutcome::default()
+    }
+}
+
+/// Dedicated entry: reuse the shadow policy without a template, member ID,
+/// writer or role fact source. Unknown role facts never imply a grant.
+pub(crate) fn observe_shadow_join(config: &WelcomeConfig, is_bot: bool) -> Option<JoinObservation> {
+    if config.mode != Mode::Shadow {
+        return None;
+    }
+    match join_target(config, is_bot) {
+        Err(reason) => JoinOutcome::skipped(reason, true),
+        Ok(_) => shadow_outcome(&config.join_role_ids, true, |_| {
+            RuntimeDecision::Unavailable
+        }),
+    }
+    .observation()
 }
 
 /// The restart policy of every job kind this feature uses.
