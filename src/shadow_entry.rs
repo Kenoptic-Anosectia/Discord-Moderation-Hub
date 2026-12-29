@@ -652,6 +652,7 @@ mod tests {
                 "SHADOW_REPORT_INTERVAL_SECS" => Some("61".into()),
                 "WELCOME_CHANNEL_ID" => Some("123".into()),
                 "WELCOME_TEMPLATE_PATH" => Some("synthetic-template".into()),
+                "FLASH_CHANNEL_IDS" => Some("456".into()),
                 _ => None,
             });
             let mut entry = std::pin::pin!(enter(
@@ -705,8 +706,15 @@ mod tests {
                         && line.contains("state=unsupported seen=0")
                         && line.ends_with("coverage=gap"))
                     .count(),
-                Feature::COUNT - 1
+                Feature::COUNT - 2
             );
+            assert!(lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("shadow_interval ")
+                    && line.contains("feature=flash state=observing seen=0 ")
+                    && line.ends_with("coverage=gap")));
             assert!(lines
                 .lock()
                 .unwrap()
@@ -1062,7 +1070,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pilot_gateway_builder_requests_members_only_for_resolved_welcome_shadow() {
+    async fn pilot_gateway_builder_requests_intents_only_for_resolved_shadow_modes() {
         for (mode, channel, members, refused) in [
             (Some("off"), Some("123"), false, false),
             (Some("invalid"), Some("123"), false, true),
@@ -1071,19 +1079,43 @@ mod tests {
             (Some("shadow"), None, true, true),
             (None, Some("unusable-channel-sentinel"), true, true),
         ] {
+            for flash in [
+                (Some("off"), Some("456"), false, false),
+                (Some("invalid"), Some("456"), false, true),
+                (Some("shadow"), Some("456"), true, false),
+                (None, Some("456"), true, false),
+                (Some("shadow"), None, true, true),
+                (None, Some("unusable-channel-sentinel"), true, true),
+            ] {
+                assert_pilot_intents((mode, channel, members, refused), flash).await;
+            }
+        }
+    }
+
+    type IntentFixture = (Option<&'static str>, Option<&'static str>, bool, bool);
+
+    async fn assert_pilot_intents(welcome: IntentFixture, flash: IntentFixture) {
+        let (mode, channel, members, refused) = welcome;
+        let (flash_mode, flash_channels, messages, flash_refused) = flash;
+        {
             let facts = read_facts(Dedicated, Valid, |key| match key {
                 "SHADOW_ALL" => Some("true".into()),
                 "GUILD_ID" => Some("7".into()),
                 "WELCOME_MODE" => mode.map(str::to_owned),
                 "WELCOME_CHANNEL_ID" => channel.map(str::to_owned),
                 "WELCOME_TEMPLATE_PATH" => Some("synthetic-template".into()),
+                "FLASH_MODE" => flash_mode.map(str::to_owned),
+                "FLASH_CHANNEL_IDS" => flash_channels.map(str::to_owned),
                 _ => None,
             });
-            let expected = if members {
+            let mut expected = if members {
                 GatewayIntents::GUILDS | GatewayIntents::GUILD_MEMBERS
             } else {
                 GatewayIntents::GUILDS
             };
+            if messages {
+                expected |= GatewayIntents::GUILD_MESSAGES | GatewayIntents::MESSAGE_CONTENT;
+            }
             let lines = Arc::new(Mutex::new(Vec::<String>::new()));
             let output = lines.clone();
             let connected = std::cell::Cell::new(false);
@@ -1104,7 +1136,12 @@ mod tests {
                         }
                         // Inspect the real builder without awaiting it (no HTTP or gateway).
                         let builder = gateway_builder("synthetic-fixture", lifecycle);
-                        assert_eq!(builder.get_intents(), expected, "mode={mode:?}");
+                        assert_eq!(
+                            builder.get_intents(),
+                            expected,
+                            "welcome={welcome:?}, flash={flash:?}"
+                        );
+                        assert_eq!(builder.get_cache_settings().max_messages, 0);
                         connected.set(true);
                         Ok(())
                     },
@@ -1126,7 +1163,18 @@ mod tests {
                 lines.iter().any(|line| line.starts_with("shadow_interval ")
                     && line.contains("feature=welcome state=refused cause=config_invalid seen=0 ")
                     && line.ends_with("coverage=gap")),
-                members && refused
+                refused && (members || (messages && flash_refused))
+            );
+            assert_eq!(
+                lines.iter().any(|line| line
+                    == "shadow_state feature=flash state=refused cause=config_invalid"),
+                flash_refused
+            );
+            assert_eq!(
+                lines.iter().any(|line| line.starts_with("shadow_interval ")
+                    && line.contains("feature=flash state=refused cause=config_invalid seen=0 ")
+                    && line.ends_with("coverage=gap")),
+                flash_refused && (messages || (members && refused))
             );
             assert!(!lines.iter().any(|line| line.contains("sentinel")));
         }
@@ -1215,7 +1263,7 @@ mod tests {
         for (feature, line) in Feature::ALL.iter().zip(&lines[1..]) {
             let state = match feature {
                 Feature::VoiceRooms | Feature::VoiceControls => "off",
-                Feature::Bump | Feature::Welcome => "refused code=config_invalid",
+                Feature::Bump | Feature::Flash | Feature::Welcome => "refused code=config_invalid",
                 _ => "unsupported",
             };
             let feature = feature.code();
