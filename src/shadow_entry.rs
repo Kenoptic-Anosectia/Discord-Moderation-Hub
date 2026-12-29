@@ -5,6 +5,7 @@
 
 use crate::app_config::startup::{self, ConfigValidity, Loaded, StartupError};
 use crate::features::StatdockObserver;
+use crate::flash::runtime as flash_runtime;
 use crate::privacy_scope::{observe_guard, ObserveDecision};
 use crate::settings::{parse_duration_secs, parse_id_list, Mode};
 use crate::shadow_report::{self, Feature, FeatureState, RefuseCause, ShadowReport};
@@ -12,7 +13,7 @@ use crate::statdocks::policy::{StatdockSettings, KEY_DOCKS, KEY_MODE};
 use crate::statdocks::runtime::{CacheSnapshot, SerenitySnapshotSource, SnapshotSource};
 use crate::welcome::config::{self as welcome_config, WelcomeConfig};
 use crate::welcome::runtime::{self as welcome_runtime, ObservedVerdict};
-use serenity::all::{Context, EventHandler, GatewayIntents, GuildId, Member, Ready, ResumedEvent};
+use serenity::all::{Context, EventHandler, GatewayIntents, GuildId, Member, Message, Ready, ResumedEvent};
 use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -350,6 +351,8 @@ impl Lifecycle {
         }
     }
 
+    fn message_create(&self, _: &Message, _: impl FnOnce() -> flash_runtime::ParentLookup) {}
+
     fn mark_welcome_gap(&self) {
         if matches!(self.welcome, WelcomeObserver::Refused) {
             self.report.mark_gap();
@@ -369,6 +372,10 @@ impl EventHandler for Lifecycle {
 
     async fn guild_member_addition(&self, _: Context, member: Member) {
         self.member_join(Some(member.guild_id.get()), || member.user.bot);
+    }
+
+    async fn message(&self, _: Context, message: Message) {
+        self.message_create(&message, || flash_runtime::ParentLookup::Unavailable);
     }
 }
 
@@ -886,6 +893,7 @@ mod tests {
                 "reply/defer/followup",
                 "mutate roles",
                 "post messages",
+                "delete messages",
                 "edit channels",
                 "start jobs/open stores",
             ]);
@@ -912,15 +920,14 @@ mod tests {
             );
             assert_eq!(finish_entry(attempt, ordinary_setup).await, expected);
             if matches!(entry, Ordinary) {
-                assert_eq!(writes.borrow().len(), 6, "positive control missed writes");
+                assert_eq!(writes.borrow().len(), 7, "positive control missed writes");
                 writes.borrow_mut().clear();
             } else {
                 assert!(writes.borrow().is_empty());
             }
         }
 
-        // Context-free boundary only: no Serenity EventHandler dispatch (including
-        // ignored interaction, reaction, message, ticket and DM events) or transport.
+        // Context-free event boundary only: no Serenity dispatch or transport.
         for start in [10_000, 20_000] {
             let time = Arc::new(Mutex::new((start, 0)));
             let lines = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -940,6 +947,7 @@ mod tests {
                     "WELCOME_CHANNEL_ID" => Some("994433".into()),
                     "WELCOME_TEMPLATE_PATH" => Some("synthetic-welcome-sentinel".into()),
                     "JOIN_ROLE_IDS" => Some("995544".into()),
+                "FLASH_CHANNEL_IDS" => Some("996655".into()),
                     _ => None,
                 }),
                 move || *clock.lock().unwrap(),
@@ -1003,6 +1011,33 @@ mod tests {
             member.user.id = serenity::all::UserId::new(87654321);
             member.user.name = "unlogged-member-sentinel".into();
             lifecycle.member_join(Some(member.guild_id.get()), || member.user.bot);
+            let mut message = serenity::all::Message::default();
+            message.id = serenity::all::MessageId::new(87654322);
+            message.author.id = member.user.id;
+            message.author.name = member.user.name.clone();
+            message.channel_id = serenity::all::ChannelId::new(996655);
+            message.content = "unlogged-caption-sentinel".into();
+            let attachment: serenity::all::Attachment = serde_json::from_value(serde_json::json!({
+                "id": "87654323",
+                "filename": "unlogged-filename-sentinel",
+                "url": "https://example.invalid/unlogged-url-sentinel",
+                "proxy_url": "https://example.invalid/unlogged-proxy-sentinel",
+                "size": 1
+            }))
+            .unwrap();
+            for guild in [None, Some(GuildId::new(888222))] {
+                message.guild_id = guild;
+                message.channel_id = serenity::all::ChannelId::new(996656);
+                message.attachments = vec![attachment.clone()];
+                lifecycle.message_create(&message, || panic!("ignored message read cache"));
+            }
+            message.guild_id = Some(member.guild_id);
+            lifecycle.message_create(&message, || flash_runtime::ParentLookup::Unavailable);
+            message.attachments.clear();
+            lifecycle.message_create(&message, || panic!("no attachment read cache"));
+            message.channel_id = serenity::all::ChannelId::new(996655);
+            message.attachments.push(attachment);
+            lifecycle.message_create(&message, || panic!("direct match read cache"));
             assert!(writes.borrow().is_empty());
             *time.lock().unwrap() = (start + 1200, 1_200_000);
             beat.send(()).unwrap();
@@ -1011,6 +1046,8 @@ mod tests {
             assert!(writes.borrow().is_empty());
 
             lifecycle.reconnect();
+            message.channel_id = serenity::all::ChannelId::new(996656);
+            lifecycle.message_create(&message, || flash_runtime::ParentLookup::Parent(996655));
             member.user.bot = true;
             lifecycle.member_join(Some(member.guild_id.get()), || member.user.bot);
             assert!(writes.borrow().is_empty());
@@ -1043,6 +1080,11 @@ mod tests {
             );
             assert!(lines.iter().any(|line| line.starts_with("shadow_daily ")
                 && line.contains(concat!(
+                    "feature=flash state=observing seen=4 would=2 skip=1 refuse=1 error=0 ",
+                    "reasons=facts_unknown:1,policy_skip:1,would_act:2 coverage=gap"
+                ))));
+            assert!(lines.iter().any(|line| line.starts_with("shadow_daily ")
+                && line.contains(concat!(
                     "feature=welcome state=observing seen=2 would=1 skip=1 refuse=0 error=0 ",
                     "reasons=policy_skip:1,would_post:1 coverage=gap"
                 ))));
@@ -1063,6 +1105,14 @@ mod tests {
                 "994433",
                 "synthetic-welcome-sentinel",
                 "995544",
+                "996655",
+                "996656",
+                "87654322",
+                "87654323",
+                "unlogged-caption-sentinel",
+                "unlogged-filename-sentinel",
+                "unlogged-url-sentinel",
+                "unlogged-proxy-sentinel",
             ] {
                 assert!(!lines.iter().any(|line| line.contains(sentinel)));
             }
