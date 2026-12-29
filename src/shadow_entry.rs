@@ -5,10 +5,10 @@
 
 use crate::app_config::startup::{self, ConfigValidity, Loaded, StartupError};
 use crate::features::StatdockObserver;
-use crate::privacy_scope::{observe_guard, ObserveDecision};
-use crate::settings::{parse_duration_secs, parse_id_list, Mode};
+use crate::privacy_scope::{ObserveDecision, observe_guard};
+use crate::settings::{Mode, parse_duration_secs, parse_id_list};
 use crate::shadow_report::{self, Feature, FeatureState, RefuseCause, ShadowReport};
-use crate::statdocks::policy::{StatdockSettings, KEY_DOCKS, KEY_MODE};
+use crate::statdocks::policy::{KEY_DOCKS, KEY_MODE, StatdockSettings};
 use crate::statdocks::runtime::{CacheSnapshot, SerenitySnapshotSource, SnapshotSource};
 use serenity::all::{Context, EventHandler, GatewayIntents, GuildId, Ready, ResumedEvent};
 use std::future::Future;
@@ -16,7 +16,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{Notify, oneshot};
 
 const FOREIGN_GUILD_LINE: &str = "shadow_health code=unexpected_guild";
 
@@ -472,7 +472,7 @@ pub async fn before_setup(entry: Entry, loaded: Result<Loaded, StartupError>) ->
 }
 
 fn make_timer(period: Duration) -> impl AsyncFnMut() {
-    use tokio::time::{interval_at, Instant, MissedTickBehavior};
+    use tokio::time::{Instant, MissedTickBehavior, interval_at};
     let mut timer = interval_at(Instant::now() + period, period);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     async move || {
@@ -623,8 +623,8 @@ mod tests {
     #[tokio::test]
     async fn dock_intervals_feed_the_entry_report_without_writes() {
         use crate::statdocks::runtime::{CacheSnapshot, CachedGuild};
-        use std::sync::atomic::AtomicUsize;
         use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
         use std::task::{Context, Poll, Waker};
 
         #[derive(Default)]
@@ -911,19 +911,93 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pilot_gateway_builder_requests_guilds_only() {
-        let lifecycle = Lifecycle {
-            home: GuildId::new(7),
-            ready: Arc::default(),
-            report: Arc::new(ShadowReport::new(|| (0, 0), |_, _| Ok(()), 900).unwrap()),
-            source: Arc::default(),
-            cache_enabled: true,
-            foreign: Arc::default(),
-        };
-        // Inspect the real builder without awaiting it (no HTTP or gateway).
-        let builder = gateway_builder("synthetic-fixture", lifecycle);
-        assert_eq!(builder.get_intents(), GatewayIntents::GUILDS);
+    #[tokio::test]
+    async fn pilot_gateway_builder_requests_members_only_for_resolved_welcome_shadow() {
+        for (mode, channel, members) in [
+            (Some("off"), Some("123"), false),
+            (Some("invalid"), Some("123"), false),
+            (Some("shadow"), Some("123"), true),
+            (None, Some("123"), true),
+            (Some("shadow"), None, true),
+        ] {
+            let facts = read_facts(Dedicated, Valid, |key| match key {
+                "SHADOW_ALL" => Some("true".into()),
+                "GUILD_ID" => Some("7".into()),
+                "WELCOME_MODE" => mode.map(str::to_owned),
+                "WELCOME_CHANNEL_ID" => channel.map(str::to_owned),
+                "WELCOME_TEMPLATE_PATH" => Some("synthetic-template".into()),
+                _ => None,
+            });
+            let expected = if members {
+                GatewayIntents::GUILDS | GatewayIntents::GUILD_MEMBERS
+            } else {
+                GatewayIntents::GUILDS
+            };
+            assert_eq!(
+                enter(
+                    facts,
+                    || (0, 0),
+                    |_, _| Ok(()),
+                    async move |_, lifecycle, _| {
+                        // Inspect the real builder without awaiting it (no HTTP or gateway).
+                        let builder = gateway_builder("synthetic-fixture", lifecycle);
+                        assert_eq!(builder.get_intents(), expected, "mode={mode:?}");
+                        Ok(())
+                    },
+                    std::future::pending(),
+                    |_| async || std::future::pending::<()>().await,
+                    |_| async || std::future::pending::<()>().await,
+                )
+                .await,
+                Ok(false)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pilot_refuses_bad_or_absent_welcome_settings_without_stopping() {
+        for channel in [None, Some("unusable-channel-sentinel")] {
+            let facts = read_facts(Dedicated, Valid, |key| match key {
+                "SHADOW_ALL" => Some("true".into()),
+                "GUILD_ID" => Some("7".into()),
+                "WELCOME_CHANNEL_ID" => channel.map(str::to_owned),
+                "WELCOME_TEMPLATE_PATH" => Some("synthetic-template".into()),
+                _ => None,
+            });
+            let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+            let output = lines.clone();
+            let connected = std::cell::Cell::new(false);
+            assert_eq!(
+                enter(
+                    facts,
+                    || (0, 0),
+                    move |err, line| {
+                        assert!(!err);
+                        output.lock().unwrap().push(line.into());
+                        Ok(())
+                    },
+                    async |_, _: Lifecycle, _| {
+                        connected.set(true);
+                        Ok(())
+                    },
+                    std::future::pending(),
+                    |_| async || std::future::pending::<()>().await,
+                    |_| async || std::future::pending::<()>().await,
+                )
+                .await,
+                Ok(false)
+            );
+            assert!(connected.get());
+            let lines = lines.lock().unwrap();
+            assert!(
+                lines.iter().any(|line| line
+                    == "shadow_state feature=welcome state=refused cause=config_invalid")
+            );
+            assert!(lines.iter().any(|line| line.starts_with("shadow_interval ")
+                && line.contains("feature=welcome state=refused cause=config_invalid seen=0 ")
+                && line.ends_with("coverage=gap")));
+            assert!(!lines.iter().any(|line| line.contains("sentinel")));
+        }
     }
 
     type Trace = (Result<bool, &'static str>, Vec<String>);
