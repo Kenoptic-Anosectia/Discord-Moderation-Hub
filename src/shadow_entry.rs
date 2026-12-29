@@ -814,6 +814,9 @@ mod tests {
                     "GUILD_ID" => Some("777111".into()),
                     "STATDOCK_INTERVAL_SECS" => Some("600".into()),
                     "STATDOCK_DOCKS" => Some("999333=channels:Sentinel {n}".into()),
+                    "WELCOME_CHANNEL_ID" => Some("994433".into()),
+                    "WELCOME_TEMPLATE_PATH" => Some("synthetic-welcome-sentinel".into()),
+                    "JOIN_ROLE_IDS" => Some("995544".into()),
                     _ => None,
                 }),
                 move || *clock.lock().unwrap(),
@@ -869,6 +872,15 @@ mod tests {
             lifecycle.ready_guilds([GuildId::new(777111), GuildId::new(888222)]);
             assert!(run.as_mut().poll(&mut cx).is_pending());
             assert!(writes.borrow().is_empty());
+            for guild in [None, Some(0), Some(888222)] {
+                lifecycle.member_join(guild, || panic!("ignored join inspected its member"));
+            }
+            let mut member = serenity::all::Member::default();
+            member.guild_id = GuildId::new(777111);
+            member.user.id = serenity::all::UserId::new(87654321);
+            member.user.name = "unlogged-member-sentinel".into();
+            lifecycle.member_join(Some(member.guild_id.get()), || member.user.bot);
+            assert!(writes.borrow().is_empty());
             *time.lock().unwrap() = (start + 1200, 1_200_000);
             beat.send(()).unwrap();
             assert!(run.as_mut().poll(&mut cx).is_pending());
@@ -876,6 +888,9 @@ mod tests {
             assert!(writes.borrow().is_empty());
 
             lifecycle.reconnect();
+            member.user.bot = true;
+            lifecycle.member_join(Some(member.guild_id.get()), || member.user.bot);
+            assert!(writes.borrow().is_empty());
             drop(lifecycle);
             assert!(run.as_mut().poll(&mut cx).is_pending());
             assert!(writes.borrow().is_empty());
@@ -903,8 +918,28 @@ mod tests {
                 dock_day.contains("would_rename:1 coverage=gap"),
                 "{dock_day}"
             );
+            assert!(lines.iter().any(|line| line.starts_with("shadow_daily ")
+                && line.contains(concat!(
+                    "feature=welcome state=observing seen=2 would=1 skip=1 refuse=0 error=0 ",
+                    "reasons=policy_skip:1,would_post:1 coverage=gap"
+                ))));
+            assert!(lines.iter().any(|line| line.starts_with("shadow_daily ")
+                && line.contains(concat!(
+                    "feature=join_roles state=observing seen=1 would=0 skip=0 refuse=1 error=0 ",
+                    "reasons=facts_unknown:1 coverage=gap"
+                ))));
             for sentinel in [
-                "777111", "888222", "888333", "999333", "4242424", "Sentinel",
+                "777111",
+                "888222",
+                "888333",
+                "999333",
+                "4242424",
+                "Sentinel",
+                "87654321",
+                "unlogged-member-sentinel",
+                "994433",
+                "synthetic-welcome-sentinel",
+                "995544",
             ] {
                 assert!(!lines.iter().any(|line| line.contains(sentinel)));
             }
