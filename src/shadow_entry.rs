@@ -5,6 +5,9 @@
 
 use crate::app_config::startup::{self, ConfigValidity, Loaded, StartupError};
 use crate::features::StatdockObserver;
+use crate::flash::config::{self as flash_config, FlashSettings};
+use crate::flash::policy::{self as flash_policy, MessageFacts};
+use crate::flash::runtime::{self as flash_runtime, Observation, ParentLookup};
 use crate::privacy_scope::{observe_guard, ObserveDecision};
 use crate::settings::{parse_duration_secs, parse_id_list, Mode};
 use crate::shadow_report::{self, Feature, FeatureState, RefuseCause, ShadowReport};
@@ -12,7 +15,9 @@ use crate::statdocks::policy::{StatdockSettings, KEY_DOCKS, KEY_MODE};
 use crate::statdocks::runtime::{CacheSnapshot, SerenitySnapshotSource, SnapshotSource};
 use crate::welcome::config::{self as welcome_config, WelcomeConfig};
 use crate::welcome::runtime::{self as welcome_runtime, ObservedVerdict};
-use serenity::all::{Context, EventHandler, GatewayIntents, GuildId, Member, Ready, ResumedEvent};
+use serenity::all::{
+    Cache, Context, EventHandler, GatewayIntents, GuildId, Member, Message, Ready, ResumedEvent,
+};
 use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -45,7 +50,7 @@ fn mode_key(feature: Feature) -> Option<&'static str> {
         LogRouting => "LOGROUTE_MODE",
         ExtendedLogs => "LOGEXT_MODE",
         RetryOutbox => "LOG_OUTBOX_MODE",
-        Flash => "FLASH_MODE",
+        Flash => flash_config::KEY_MODE,
         Safeword => "SAFEWORD_MODE",
         Welcome | JoinRoles => welcome_config::KEY_MODE,
         ManagedRules => "EMBED_MODE",
@@ -85,6 +90,7 @@ struct Facts {
     interval_secs: Option<u64>,
     statdocks: Option<StatdockSettings>,
     welcome: WelcomeObserver,
+    flash: FlashObserver,
 }
 
 #[derive(Clone)]
@@ -109,6 +115,37 @@ impl WelcomeObserver {
             && welcome_config::parse_id_map(|key| get(key).map(Into::into)).is_ok()
         {
             Self::Observing(Arc::new(config))
+        } else {
+            Self::Refused
+        }
+    }
+}
+
+#[derive(Clone)]
+enum FlashObserver {
+    Disabled,
+    Refused,
+    Observing(Arc<FlashSettings>),
+}
+
+impl FlashObserver {
+    fn from_lookup(
+        mode: Result<Mode, RefuseCause>,
+        home: Option<GuildId>,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        if mode != Ok(Mode::Shadow) {
+            return Self::Disabled;
+        }
+        let loaded = flash_config::load(
+            |key| match key {
+                flash_config::KEY_MODE => Some("shadow".into()),
+                _ => get(key),
+            },
+            home.map(GuildId::get),
+        );
+        if loaded.settings.is_active() {
+            Self::Observing(Arc::new(loaded.settings))
         } else {
             Self::Refused
         }
@@ -183,6 +220,7 @@ fn read_facts(
         None
     };
     let welcome = WelcomeObserver::from_lookup(modes[Feature::Welcome as usize], &get);
+    let flash = FlashObserver::from_lookup(modes[Feature::Flash as usize], home, &get);
     Facts {
         entry,
         validity,
@@ -192,6 +230,7 @@ fn read_facts(
         interval_secs,
         statdocks,
         welcome,
+        flash,
     }
 }
 
@@ -232,6 +271,11 @@ fn feature_state(facts: &Facts, feature: Feature) -> FeatureState {
             WelcomeObserver::Observing(_) => FeatureState::Observing,
             WelcomeObserver::Refused => FeatureState::Refused(RefuseCause::ConfigInvalid),
             WelcomeObserver::Disabled => FeatureState::Unsupported,
+        },
+        Ok(Mode::Shadow) if feature == Feature::Flash => match facts.flash {
+            FlashObserver::Observing(_) => FeatureState::Observing,
+            FlashObserver::Refused => FeatureState::Refused(RefuseCause::ConfigInvalid),
+            FlashObserver::Disabled => FeatureState::Unsupported,
         },
         Ok(Mode::Shadow)
             if feature == Feature::JoinRoles
@@ -286,6 +330,7 @@ struct Lifecycle {
     cache_enabled: bool,
     foreign: Arc<Notify>,
     welcome: WelcomeObserver,
+    flash: FlashObserver,
 }
 
 impl Lifecycle {
@@ -350,8 +395,53 @@ impl Lifecycle {
         }
     }
 
-    fn mark_welcome_gap(&self) {
-        if matches!(self.welcome, WelcomeObserver::Refused) {
+    fn message_create(&self, message: &Message, parent: impl FnOnce() -> ParentLookup) {
+        use shadow_report::{Outcome, Reason};
+        if observe_guard(message.guild_id.map(GuildId::get), Some(self.home.get()))
+            != ObserveDecision::Observe
+        {
+            return;
+        }
+        let FlashObserver::Observing(settings) = &self.flash else {
+            return;
+        };
+        let facts = MessageFacts {
+            guild_id: self.home.get(),
+            channel_id: message.channel_id.get(),
+            parent_channel_id: None,
+            author_id: message.author.id.get(),
+            author_is_bot: message.author.bot,
+            is_webhook: message.webhook_id.is_some(),
+            attachment_count: usize::from(!message.attachments.is_empty()),
+            message_id: message.id.get(),
+        };
+        let parent = if facts.attachment_count == 0
+            || settings.policy().channel_ids().contains(&facts.channel_id)
+        {
+            ParentLookup::Unavailable // The policy does not need a lookup.
+        } else {
+            parent()
+        };
+        let (outcome, reason) = match flash_runtime::observe_message(settings, &facts, parent) {
+            Observation::WouldExpire => (Outcome::Would, Reason::WouldAct),
+            Observation::Skip(_) => (Outcome::Skip, Reason::PolicySkip),
+            Observation::RefuseFactsUnknown => (Outcome::Refuse, Reason::FactsUnknown),
+            Observation::Off => return,
+        };
+        self.report.record(Feature::Flash, outcome, reason);
+    }
+
+    fn message_from_cache(&self, cache: &Cache, message: &Message) {
+        self.message_create(message, || {
+            flash_runtime::cached_thread_parent(cache, self.home, message.channel_id)
+                .unwrap_or(ParentLookup::Unavailable)
+        });
+    }
+
+    fn mark_settings_gap(&self) {
+        if matches!(self.welcome, WelcomeObserver::Refused)
+            || matches!(self.flash, FlashObserver::Refused)
+        {
             self.report.mark_gap();
         }
     }
@@ -370,18 +460,27 @@ impl EventHandler for Lifecycle {
     async fn guild_member_addition(&self, _: Context, member: Member) {
         self.member_join(Some(member.guild_id.get()), || member.user.bot);
     }
+
+    async fn message(&self, ctx: Context, message: Message) {
+        self.message_from_cache(&ctx.cache, &message);
+    }
 }
 
 // Keep builder configuration inspectable without starting Serenity's transport.
 fn gateway_builder(token: &str, lifecycle: Lifecycle) -> serenity::client::ClientBuilder {
     let mut cache = serenity::cache::Settings::default();
-    cache.cache_guilds = lifecycle.cache_enabled;
+    // Flash reads parent metadata from cached guilds, not a REST-capable port.
+    cache.cache_guilds =
+        lifecycle.cache_enabled || matches!(lifecycle.flash, FlashObserver::Observing(_));
     cache.cache_channels = false;
     cache.cache_users = false;
     cache.max_messages = 0;
     let mut intents = GatewayIntents::GUILDS;
     if !matches!(lifecycle.welcome, WelcomeObserver::Disabled) {
         intents |= GatewayIntents::GUILD_MEMBERS;
+    }
+    if !matches!(lifecycle.flash, FlashObserver::Disabled) {
+        intents |= GatewayIntents::GUILD_MESSAGES | GatewayIntents::MESSAGE_CONTENT;
     }
     // No independent channel/user/message caches, framework or REST writes.
     serenity::Client::builder(token, intents)
@@ -461,12 +560,13 @@ async fn enter<T: AsyncFnMut(), Ticks: AsyncFnMut()>(
         cache_enabled: facts.statdocks.is_some(),
         foreign: Arc::default(),
         welcome: facts.welcome,
+        flash: facts.flash,
     };
-    lifecycle.mark_welcome_gap();
+    lifecycle.mark_settings_gap();
     if !report.tick() {
         return Err("report_sink_failed");
     }
-    lifecycle.mark_welcome_gap();
+    lifecycle.mark_settings_gap();
     let period = Duration::from_secs(secs);
     let (cancel, cancelled) = oneshot::channel();
     let mut gateway = std::pin::pin!(connect(period, lifecycle.clone(), cancelled));
@@ -493,7 +593,7 @@ async fn enter<T: AsyncFnMut(), Ticks: AsyncFnMut()>(
             () = tick() => {
                 if !lifecycle.ready.load(Relaxed) { report.mark_gap(); }
                 if !report.tick() { break (Err("report_sink_failed"), false); }
-                lifecycle.mark_welcome_gap();
+                lifecycle.mark_settings_gap();
             }
             () = async {
                 match dock_tick.as_mut() {
@@ -509,7 +609,7 @@ async fn enter<T: AsyncFnMut(), Ticks: AsyncFnMut()>(
                     let now = i64::try_from(clock().0).unwrap_or(i64::MAX);
                     observer.observe(&snapshot, home.get(), now, &report);
                 }
-                lifecycle.mark_welcome_gap();
+                lifecycle.mark_settings_gap();
                 if failed.load(Relaxed) { break (Err("report_sink_failed"), false); }
             }
         }
@@ -552,11 +652,15 @@ pub async fn before_setup(entry: Entry, loaded: Result<Loaded, StartupError>) ->
         // is malformed, not absent; retain that distinction without its contents.
         resolved.or_else(|| {
             startup::raw_env(key).map(|_| match key {
-                // Blank optional lists are valid. Do not make a malformed
-                // environment value look like an intentionally empty list.
+                // Blank optional settings can be valid; malformed environment
+                // values must not be mistaken for intentionally blank input.
                 welcome_config::KEY_JOIN_ROLE_IDS
                 | welcome_config::KEY_CHANNEL_LINKS
-                | welcome_config::KEY_ROLE_LINKS => "\0".into(),
+                | welcome_config::KEY_ROLE_LINKS
+                | flash_policy::KEY_CHANNEL_IDS
+                | flash_policy::KEY_PING_ROLE_ID
+                | flash_policy::KEY_DELAY_SECS
+                | flash_policy::KEY_INCLUDE_THREADS => "\0".into(),
                 _ => String::new(),
             })
         })
@@ -652,6 +756,7 @@ mod tests {
                 "SHADOW_REPORT_INTERVAL_SECS" => Some("61".into()),
                 "WELCOME_CHANNEL_ID" => Some("123".into()),
                 "WELCOME_TEMPLATE_PATH" => Some("synthetic-template".into()),
+                "FLASH_CHANNEL_IDS" => Some("456".into()),
                 _ => None,
             });
             let mut entry = std::pin::pin!(enter(
@@ -705,8 +810,15 @@ mod tests {
                         && line.contains("state=unsupported seen=0")
                         && line.ends_with("coverage=gap"))
                     .count(),
-                Feature::COUNT - 1
+                Feature::COUNT - 2
             );
+            assert!(lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("shadow_interval ")
+                    && line.contains("feature=flash state=observing seen=0 ")
+                    && line.ends_with("coverage=gap")));
             assert!(lines
                 .lock()
                 .unwrap()
@@ -878,6 +990,7 @@ mod tests {
                 "reply/defer/followup",
                 "mutate roles",
                 "post messages",
+                "delete messages",
                 "edit channels",
                 "start jobs/open stores",
             ]);
@@ -904,15 +1017,14 @@ mod tests {
             );
             assert_eq!(finish_entry(attempt, ordinary_setup).await, expected);
             if matches!(entry, Ordinary) {
-                assert_eq!(writes.borrow().len(), 6, "positive control missed writes");
+                assert_eq!(writes.borrow().len(), 7, "positive control missed writes");
                 writes.borrow_mut().clear();
             } else {
                 assert!(writes.borrow().is_empty());
             }
         }
 
-        // Context-free boundary only: no Serenity EventHandler dispatch (including
-        // ignored interaction, reaction, message, ticket and DM events) or transport.
+        // Context-free event boundary only: no Serenity dispatch or transport.
         for start in [10_000, 20_000] {
             let time = Arc::new(Mutex::new((start, 0)));
             let lines = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -932,6 +1044,7 @@ mod tests {
                     "WELCOME_CHANNEL_ID" => Some("994433".into()),
                     "WELCOME_TEMPLATE_PATH" => Some("synthetic-welcome-sentinel".into()),
                     "JOIN_ROLE_IDS" => Some("995544".into()),
+                    "FLASH_CHANNEL_IDS" => Some("996655".into()),
                     _ => None,
                 }),
                 move || *clock.lock().unwrap(),
@@ -995,6 +1108,33 @@ mod tests {
             member.user.id = serenity::all::UserId::new(87654321);
             member.user.name = "unlogged-member-sentinel".into();
             lifecycle.member_join(Some(member.guild_id.get()), || member.user.bot);
+            let mut message = serenity::all::Message::default();
+            message.id = serenity::all::MessageId::new(87654322);
+            message.author.id = member.user.id;
+            message.author.name = member.user.name.clone();
+            message.content = "unlogged-caption-sentinel".into();
+            let attachment: serenity::all::Attachment = serde_json::from_value(serde_json::json!({
+                "id": "87654323",
+                "filename": "unlogged-filename-sentinel",
+                "url": "https://example.invalid/unlogged-url-sentinel",
+                "proxy_url": "https://example.invalid/unlogged-proxy-sentinel",
+                "size": 1
+            }))
+            .unwrap();
+            message.channel_id = serenity::all::ChannelId::new(996656);
+            message.attachments.push(attachment);
+            for guild in [None, Some(GuildId::new(888222))] {
+                message.guild_id = guild;
+                lifecycle.message_create(&message, || panic!("ignored message read cache"));
+            }
+            message.guild_id = Some(member.guild_id);
+            let thread_cache = Cache::default();
+            lifecycle.message_from_cache(&thread_cache, &message);
+            let attachments = std::mem::take(&mut message.attachments);
+            lifecycle.message_create(&message, || panic!("no attachment read cache"));
+            message.channel_id = serenity::all::ChannelId::new(996655);
+            message.attachments = attachments;
+            lifecycle.message_create(&message, || panic!("direct match read cache"));
             assert!(writes.borrow().is_empty());
             *time.lock().unwrap() = (start + 1200, 1_200_000);
             beat.send(()).unwrap();
@@ -1003,6 +1143,19 @@ mod tests {
             assert!(writes.borrow().is_empty());
 
             lifecycle.reconnect();
+            message.channel_id = serenity::all::ChannelId::new(996656);
+            let mut guild = serenity::all::Guild::default();
+            guild.id = member.guild_id;
+            let mut thread = serenity::all::GuildChannel::default();
+            thread.id = message.channel_id;
+            thread.guild_id = guild.id;
+            thread.kind = serenity::all::ChannelType::PublicThread;
+            thread.parent_id = Some(serenity::all::ChannelId::new(996655));
+            guild.threads.push(thread);
+            let mut created: serenity::all::GuildCreateEvent =
+                serde_json::from_value(serde_json::to_value(&guild).unwrap()).unwrap();
+            thread_cache.update(&mut created);
+            lifecycle.message_from_cache(&thread_cache, &message);
             member.user.bot = true;
             lifecycle.member_join(Some(member.guild_id.get()), || member.user.bot);
             assert!(writes.borrow().is_empty());
@@ -1035,6 +1188,11 @@ mod tests {
             );
             assert!(lines.iter().any(|line| line.starts_with("shadow_daily ")
                 && line.contains(concat!(
+                    "feature=flash state=observing seen=4 would=2 skip=1 refuse=1 error=0 ",
+                    "reasons=facts_unknown:1,policy_skip:1,would_act:2 coverage=gap"
+                ))));
+            assert!(lines.iter().any(|line| line.starts_with("shadow_daily ")
+                && line.contains(concat!(
                     "feature=welcome state=observing seen=2 would=1 skip=1 refuse=0 error=0 ",
                     "reasons=policy_skip:1,would_post:1 coverage=gap"
                 ))));
@@ -1055,6 +1213,14 @@ mod tests {
                 "994433",
                 "synthetic-welcome-sentinel",
                 "995544",
+                "996655",
+                "996656",
+                "87654322",
+                "87654323",
+                "unlogged-caption-sentinel",
+                "unlogged-filename-sentinel",
+                "unlogged-url-sentinel",
+                "unlogged-proxy-sentinel",
             ] {
                 assert!(!lines.iter().any(|line| line.contains(sentinel)));
             }
@@ -1062,7 +1228,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pilot_gateway_builder_requests_members_only_for_resolved_welcome_shadow() {
+    async fn pilot_gateway_builder_requests_intents_only_for_resolved_shadow_modes() {
         for (mode, channel, members, refused) in [
             (Some("off"), Some("123"), false, false),
             (Some("invalid"), Some("123"), false, true),
@@ -1071,19 +1237,43 @@ mod tests {
             (Some("shadow"), None, true, true),
             (None, Some("unusable-channel-sentinel"), true, true),
         ] {
+            for flash in [
+                (Some("off"), Some("456"), false, false),
+                (Some("invalid"), Some("456"), false, true),
+                (Some("shadow"), Some("456"), true, false),
+                (None, Some("456"), true, false),
+                (Some("shadow"), None, true, true),
+                (None, Some("unusable-channel-sentinel"), true, true),
+            ] {
+                assert_pilot_intents((mode, channel, members, refused), flash).await;
+            }
+        }
+    }
+
+    type IntentFixture = (Option<&'static str>, Option<&'static str>, bool, bool);
+
+    async fn assert_pilot_intents(welcome: IntentFixture, flash: IntentFixture) {
+        let (mode, channel, members, refused) = welcome;
+        let (flash_mode, flash_channels, messages, flash_refused) = flash;
+        {
             let facts = read_facts(Dedicated, Valid, |key| match key {
                 "SHADOW_ALL" => Some("true".into()),
                 "GUILD_ID" => Some("7".into()),
                 "WELCOME_MODE" => mode.map(str::to_owned),
                 "WELCOME_CHANNEL_ID" => channel.map(str::to_owned),
                 "WELCOME_TEMPLATE_PATH" => Some("synthetic-template".into()),
+                "FLASH_MODE" => flash_mode.map(str::to_owned),
+                "FLASH_CHANNEL_IDS" => flash_channels.map(str::to_owned),
                 _ => None,
             });
-            let expected = if members {
+            let mut expected = if members {
                 GatewayIntents::GUILDS | GatewayIntents::GUILD_MEMBERS
             } else {
                 GatewayIntents::GUILDS
             };
+            if messages {
+                expected |= GatewayIntents::GUILD_MESSAGES | GatewayIntents::MESSAGE_CONTENT;
+            }
             let lines = Arc::new(Mutex::new(Vec::<String>::new()));
             let output = lines.clone();
             let connected = std::cell::Cell::new(false);
@@ -1104,7 +1294,15 @@ mod tests {
                         }
                         // Inspect the real builder without awaiting it (no HTTP or gateway).
                         let builder = gateway_builder("synthetic-fixture", lifecycle);
-                        assert_eq!(builder.get_intents(), expected, "mode={mode:?}");
+                        assert_eq!(
+                            builder.get_intents(),
+                            expected,
+                            "welcome={welcome:?}, flash={flash:?}"
+                        );
+                        let cache = builder.get_cache_settings();
+                        assert_eq!(cache.max_messages, 0);
+                        assert_eq!(cache.cache_guilds, messages && !flash_refused);
+                        assert!(!cache.cache_channels && !cache.cache_users);
                         connected.set(true);
                         Ok(())
                     },
@@ -1126,7 +1324,20 @@ mod tests {
                 lines.iter().any(|line| line.starts_with("shadow_interval ")
                     && line.contains("feature=welcome state=refused cause=config_invalid seen=0 ")
                     && line.ends_with("coverage=gap")),
-                members && refused
+                refused && (members || (messages && flash_refused))
+            );
+            assert_eq!(
+                lines
+                    .iter()
+                    .any(|line| line
+                        == "shadow_state feature=flash state=refused cause=config_invalid"),
+                flash_refused
+            );
+            assert_eq!(
+                lines.iter().any(|line| line.starts_with("shadow_interval ")
+                    && line.contains("feature=flash state=refused cause=config_invalid seen=0 ")
+                    && line.ends_with("coverage=gap")),
+                flash_refused && (messages || (members && refused))
             );
             assert!(!lines.iter().any(|line| line.contains("sentinel")));
         }
@@ -1196,6 +1407,7 @@ mod tests {
         for (setting, code) in [
             (interval, "shadow_interval_invalid"),
             ("BUMP_MODE = 'live'", "live_conflict"),
+            ("FLASH_MODE = 'live'", "live_conflict"),
             ("STATDOCK_MODE = 'live'", "live_conflict"),
             ("TICKETS_ENABLED = true", "live_conflict"),
         ] {
@@ -1215,7 +1427,7 @@ mod tests {
         for (feature, line) in Feature::ALL.iter().zip(&lines[1..]) {
             let state = match feature {
                 Feature::VoiceRooms | Feature::VoiceControls => "off",
-                Feature::Bump | Feature::Welcome => "refused code=config_invalid",
+                Feature::Bump | Feature::Flash | Feature::Welcome => "refused code=config_invalid",
                 _ => "unsupported",
             };
             let feature = feature.code();
