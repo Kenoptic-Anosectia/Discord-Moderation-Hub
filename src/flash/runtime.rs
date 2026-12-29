@@ -799,7 +799,7 @@ pub fn port_error_from_serenity(error: &serenity::Error) -> PortError {
 
 /// The guild's cached answer for a thread parent, if the cache can tell. The guard on
 /// the cache is dropped before this returns, so nothing is held across an await.
-fn cached_thread_parent(
+pub(crate) fn cached_thread_parent(
     cache: &serenity::Cache,
     guild: serenity::GuildId,
     channel: serenity::ChannelId,
