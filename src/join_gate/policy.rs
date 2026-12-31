@@ -530,6 +530,90 @@ pub fn decide(settings: &JoinGateSettings, facts: &JoinFacts) -> Decision {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Shadow observation outcome
+// ---------------------------------------------------------------------------
+
+/// The one outcome of observing a join; never carries an id, a name or content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Observation {
+    /// The live policy would log the join.
+    WouldLog,
+    /// The live policy would hold the account in the pending state.
+    WouldPending,
+    /// The live policy would time the account out.
+    WouldTimeout,
+    /// The live policy would kick the account.
+    WouldKick,
+    /// No acting filter matched, so the live policy allows the join.
+    SkipAllowed,
+    /// A fact an acting filter needs is unknown, so nothing was decided (fail closed).
+    RefuseFactsUnknown,
+}
+
+impl Observation {
+    /// Every outcome, in report order.
+    pub const ALL: [Observation; 6] = [
+        Observation::WouldLog,
+        Observation::WouldPending,
+        Observation::WouldTimeout,
+        Observation::WouldKick,
+        Observation::SkipAllowed,
+        Observation::RefuseFactsUnknown,
+    ];
+
+    /// Stable machine-readable reason code for the shadow report.
+    pub fn code(self) -> &'static str {
+        match self {
+            Observation::WouldLog => "would_log",
+            Observation::WouldPending => "would_pending",
+            Observation::WouldTimeout => "would_timeout",
+            Observation::WouldKick => "would_kick",
+            Observation::SkipAllowed => "skip:allowed",
+            Observation::RefuseFactsUnknown => "refuse:facts_unknown",
+        }
+    }
+}
+
+/// True when an acting filter needs a fact this join does not carry.
+///
+/// Only the filters that can fire for this account are consulted: the four human filters
+/// need `has_avatar` and `account_created_at`, the two bot filters need `added_by` and
+/// `bot_verified`. The name filters read plain strings, which have no unknown state.
+fn needs_unknown_fact(settings: &JoinGateSettings, facts: &JoinFacts) -> bool {
+    if settings.mode == Mode::Off {
+        // `decide` consults no filter while the gate is off, so no fact is needed.
+        return false;
+    }
+    let acting = |code: FilterCode| settings.action_for(code) != FilterAction::Off;
+    if facts.is_bot {
+        (acting(FilterCode::BotAdded) && facts.added_by.is_none())
+            || (acting(FilterCode::UnverifiedBot) && facts.bot_verified == Tri::Unknown)
+    } else {
+        (acting(FilterCode::NoAvatar) && facts.has_avatar == Tri::Unknown)
+            || (acting(FilterCode::YoungAccount) && facts.account_created_at.is_none())
+    }
+}
+
+/// Observes one join and returns exactly one [`Observation`].
+///
+/// Reuses [`decide`], so the filters, the severity merge and the allow case are not
+/// restated. A fact that an acting filter needs and that is unknown is a refusal and never
+/// a proposed action, so it outranks a match on the known facts. The outcome carries no
+/// id, name or configured value, not even the timeout length.
+pub fn observe_join(settings: &JoinGateSettings, facts: &JoinFacts) -> Observation {
+    if needs_unknown_fact(settings, facts) {
+        return Observation::RefuseFactsUnknown;
+    }
+    match decide(settings, facts).action {
+        Action::Allow => Observation::SkipAllowed,
+        Action::Log => Observation::WouldLog,
+        Action::Pending => Observation::WouldPending,
+        Action::Timeout { .. } => Observation::WouldTimeout,
+        Action::Kick => Observation::WouldKick,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1269,6 +1353,150 @@ mod tests {
             f.has_avatar = Tri::No;
             let d = decide(&s, &f);
             assert!(d.matched.contains(&FilterCode::NoAvatar));
+        }
+    }
+
+    fn shadow(pairs: &[(&str, &str)]) -> JoinGateSettings {
+        let mut all = vec![(KEY_MODE, "shadow")];
+        all.extend_from_slice(pairs);
+        settings(&all).expect("valid settings")
+    }
+
+    #[test]
+    fn observation_maps_every_decided_action_and_allows_a_miss() {
+        let extra = [
+            (KEY_USERNAME_PATTERNS, "badword"),
+            (KEY_BOT_ADD_ALLOW_USER_IDS, "777"),
+        ];
+        for (key, _, hit, miss) in trigger_table() {
+            for (val, action, want) in [
+                ("log", Action::Log, Observation::WouldLog),
+                ("pending", Action::Pending, Observation::WouldPending),
+                (
+                    "timeout",
+                    Action::Timeout { secs: 3600 },
+                    Observation::WouldTimeout,
+                ),
+                ("kick", Action::Kick, Observation::WouldKick),
+            ] {
+                let mut pairs = vec![(key, val)];
+                pairs.extend_from_slice(&extra);
+                let s = shadow(&pairs);
+                assert_eq!(decide(&s, &hit).action, action, "{key}={val}");
+                assert_eq!(observe_join(&s, &hit), want, "{key}={val}");
+                assert_eq!(decide(&s, &miss).action, Action::Allow, "{key}={val}");
+                assert_eq!(
+                    observe_join(&s, &miss),
+                    Observation::SkipAllowed,
+                    "{key}={val}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn observation_refuses_an_unknown_fact_an_acting_filter_needs() {
+        let mut no_avatar = human();
+        no_avatar.has_avatar = Tri::Unknown;
+        let mut no_age = human();
+        no_age.account_created_at = None;
+        let mut no_adder = bot();
+        no_adder.added_by = None;
+        let mut unverified = bot();
+        unverified.bot_verified = Tri::Unknown;
+        for (key, facts) in [
+            (KEY_NO_AVATAR, no_avatar.clone()),
+            (KEY_YOUNG_ACCOUNT, no_age.clone()),
+            (KEY_BOT_ADDED, no_adder.clone()),
+            (KEY_UNVERIFIED_BOT, unverified),
+        ] {
+            for val in ["log", "pending", "timeout", "kick"] {
+                let got = observe_join(&shadow(&[(key, val)]), &facts);
+                assert_eq!(got, Observation::RefuseFactsUnknown, "{key}={val}");
+                assert_eq!(got.code(), "refuse:facts_unknown");
+            }
+        }
+        // `decide` alone would turn two of these unknown facts into a punishment.
+        let young = shadow(&[(KEY_YOUNG_ACCOUNT, "kick")]);
+        assert_eq!(decide(&young, &no_age).action, Action::Kick);
+        let added = shadow(&[(KEY_BOT_ADDED, "kick")]);
+        assert_eq!(decide(&added, &no_adder).action, Action::Kick);
+    }
+
+    #[test]
+    fn observation_ignores_an_unknown_fact_no_acting_filter_needs() {
+        let mut no_age = human();
+        no_age.account_created_at = None;
+        no_age.has_avatar = Tri::No;
+        let young_off = shadow(&[(KEY_NO_AVATAR, "kick"), (KEY_YOUNG_ACCOUNT, "off")]);
+        assert_eq!(observe_join(&young_off, &no_age), Observation::WouldKick);
+
+        let mut b = bot();
+        b.account_created_at = None;
+        b.has_avatar = Tri::Unknown;
+        let human_filters = shadow(&[(KEY_NO_AVATAR, "kick"), (KEY_YOUNG_ACCOUNT, "kick")]);
+        assert_eq!(observe_join(&human_filters, &b), Observation::SkipAllowed);
+
+        let h = human();
+        let bot_filters = shadow(&[(KEY_BOT_ADDED, "kick"), (KEY_UNVERIFIED_BOT, "kick")]);
+        assert_eq!(observe_join(&bot_filters, &h), Observation::SkipAllowed);
+
+        let off = settings(&[(KEY_MODE, "off"), (KEY_YOUNG_ACCOUNT, "kick")]).unwrap();
+        assert_eq!(observe_join(&off, &no_age), Observation::SkipAllowed);
+    }
+
+    #[test]
+    fn observation_refusal_outranks_a_known_match() {
+        let mut f = human();
+        f.has_avatar = Tri::No;
+        f.account_created_at = None;
+        f.username = "join discord.gg/abc".into();
+        let s = shadow(&[
+            (KEY_NO_AVATAR, "kick"),
+            (KEY_AD_NAME, "log"),
+            (KEY_YOUNG_ACCOUNT, "kick"),
+        ]);
+        assert_eq!(decide(&s, &f).action, Action::Kick);
+        assert_eq!(observe_join(&s, &f), Observation::RefuseFactsUnknown);
+    }
+
+    #[test]
+    fn observation_codes_are_stable_and_carry_no_id_name_or_value() {
+        let codes: Vec<&str> = Observation::ALL.iter().map(|o| o.code()).collect();
+        assert_eq!(
+            codes,
+            [
+                "would_log",
+                "would_pending",
+                "would_timeout",
+                "would_kick",
+                "skip:allowed",
+                "refuse:facts_unknown"
+            ]
+        );
+        let mut f = human();
+        f.guild = 424_242_424;
+        f.user = 515_151_515;
+        f.added_by = Some(636_363_636);
+        f.username = "SentinelUserName".into();
+        f.display_name = "SentinelDisplay".into();
+        let s = shadow(&[(KEY_AD_NAME, "kick"), (KEY_TIMEOUT_SECS, "7200")]);
+        let mut t = f.clone();
+        t.has_avatar = Tri::No;
+        let s2 = shadow(&[(KEY_NO_AVATAR, "timeout"), (KEY_TIMEOUT_SECS, "7200")]);
+        let got = observe_join(&s, &f);
+        let got2 = observe_join(&s2, &t);
+        assert_eq!(got2, Observation::WouldTimeout);
+        let shown = format!("{got:?} {got2:?} {} {}", got.code(), got2.code());
+        for secret in [
+            "424242424",
+            "515151515",
+            "636363636",
+            "Sentinel",
+            "sentinel",
+            "7200",
+        ] {
+            assert!(!shown.contains(secret), "leaked {secret}: {shown}");
         }
     }
 }
