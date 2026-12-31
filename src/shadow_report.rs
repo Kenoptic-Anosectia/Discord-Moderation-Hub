@@ -34,12 +34,15 @@ code_enum!(Feature;
     JobRunner => "job_runner", Honeypot => "honeypot",
 );
 code_enum!(Outcome; Would => "would", Skip => "skip", Refuse => "refuse", Error => "error");
-// Lexical order is also the serialization order.
+// Lexical order is also the serialization order. `PolicySkip` stays the catch-all.
 code_enum!(Reason;
+    AlreadySeen => "already_seen", BelowThreshold => "below_threshold", BotAuthor => "bot_author",
     BudgetCapped => "budget_capped", CacheIncomplete => "cache_incomplete", Excluded => "excluded",
-    FactsUnknown => "facts_unknown", ObserverFailed => "observer_failed", PolicySkip => "policy_skip",
-    Unchanged => "unchanged", WouldAct => "would_act", WouldCreate => "would_create",
-    WouldGrant => "would_grant", WouldPost => "would_post", WouldRename => "would_rename",
+    Exempt => "exempt", FactsUnknown => "facts_unknown", NoAttachments => "no_attachments",
+    NoMarker => "no_marker", NotListingBot => "not_listing_bot", ObserverFailed => "observer_failed",
+    OtherChannel => "other_channel", PolicySkip => "policy_skip", Unchanged => "unchanged",
+    WouldAct => "would_act", WouldCreate => "would_create", WouldGrant => "would_grant",
+    WouldPost => "would_post", WouldRename => "would_rename",
 );
 code_enum!(RefuseCause; ConfigInvalid => "config_invalid", PreflightFailed => "preflight_failed", PrivacyScopeMissing => "privacy_scope_missing");
 code_enum!(Coverage; Complete => "complete", Partial => "partial", Gap => "gap");
@@ -604,7 +607,7 @@ mod tests {
         let lines = h.lines();
         let widest = lines
             .iter()
-            .find(|x| x.contains("feature=honeypot "))
+            .find(|x| x.starts_with(IV) && x.contains("feature=honeypot "))
             .unwrap();
         assert!(
             !widest.contains('\n') && widest.len() <= 1024,
