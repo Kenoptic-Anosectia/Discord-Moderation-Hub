@@ -537,6 +537,86 @@ mod tests {
         }
     }
 
+    // The serialization order: every code, lexically sorted. Existing codes never change.
+    const REASON_CODES: [&str; 20] = [
+        "already_seen",
+        "below_threshold",
+        "bot_author",
+        "budget_capped",
+        "cache_incomplete",
+        "excluded",
+        "exempt",
+        "facts_unknown",
+        "no_attachments",
+        "no_marker",
+        "not_listing_bot",
+        "observer_failed",
+        "other_channel",
+        "policy_skip",
+        "unchanged",
+        "would_act",
+        "would_create",
+        "would_grant",
+        "would_post",
+        "would_rename",
+    ];
+    fn reason(code: &str) -> Reason {
+        let found = Reason::ALL.iter().find(|r| r.code() == code);
+        *found.unwrap_or_else(|| panic!("missing reason code {code}"))
+    }
+    #[test]
+    fn reason_codes_are_stable_unique_and_lexically_ordered() {
+        let codes: Vec<&str> = Reason::ALL.iter().map(|r| r.code()).collect();
+        let mut sorted = REASON_CODES;
+        sorted.sort_unstable();
+        assert_eq!(sorted, REASON_CODES, "the pinned list is lexical");
+        assert_eq!(codes, REASON_CODES);
+        assert_eq!(Reason::COUNT, REASON_CODES.len());
+        assert!(Reason::ALL.windows(2).all(|w| w[0] < w[1]));
+        for code in codes {
+            assert!(code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+        }
+    }
+
+    #[test]
+    fn finer_skip_reasons_serialize_in_order_on_one_bounded_line() {
+        let (r, h) = mk(0, 60);
+        r.set_state(LOGGER, FeatureState::Observing);
+        for code in REASON_CODES {
+            r.record(LOGGER, Outcome::Skip, reason(code));
+        }
+        h.advance(60);
+        r.tick();
+        let expected = REASON_CODES.map(|c| format!("{c}:1")).join(",");
+        let row = "feature=logger state=observing seen=20 would=0 skip=20 refuse=0 error=0";
+        chk(
+            &h,
+            IV,
+            &format!("{row} reasons={expected} coverage=complete"),
+        );
+        // The widest counters still give one bounded line.
+        let (r, h) = mk(0, 60);
+        let refused = FeatureState::Refused(RefuseCause::PrivacyScopeMissing);
+        r.set_state(Feature::Honeypot, refused);
+        r.0.lock().unwrap().counts[0][Feature::Honeypot as usize].2 = [u64::MAX; Reason::COUNT];
+        h.advance(60);
+        r.tick();
+        let lines = h.lines();
+        let widest = lines
+            .iter()
+            .find(|x| x.contains("feature=honeypot "))
+            .unwrap();
+        assert!(
+            !widest.contains('\n') && widest.len() <= 1024,
+            "{}",
+            widest.len()
+        );
+        assert_eq!(
+            widest.matches(":18446744073709551615").count(),
+            Reason::COUNT
+        );
+    }
+
     #[test]
     fn day_counter_at_u64_max_drops_decision_and_marks_partial() {
         let (r, h) = mk(0, 60);
