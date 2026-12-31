@@ -457,6 +457,11 @@ impl Lifecycle {
                 (ObservedVerdict::Would, welcome_runtime::OBSERVED_WOULD_GRANT) => {
                     (Outcome::Would, Reason::WouldGrant)
                 }
+                (ObservedVerdict::Skipped, reason)
+                    if reason == welcome_runtime::SkipReason::Bot.code() =>
+                {
+                    (Outcome::Skip, Reason::BotAuthor)
+                }
                 (ObservedVerdict::Skipped, _) => (Outcome::Skip, Reason::PolicySkip),
                 (ObservedVerdict::Refused, welcome_runtime::CODE_FACTS_UNAVAILABLE) => {
                     (Outcome::Refuse, Reason::FactsUnknown)
@@ -488,7 +493,17 @@ impl Lifecycle {
             );
             let (outcome, reason) = match decision {
                 bump_policy::Decision::Confirmed(_) => (Outcome::Would, Reason::WouldAct),
-                bump_policy::Decision::Ignored(_) => (Outcome::Skip, Reason::PolicySkip),
+                bump_policy::Decision::Ignored(reason) => {
+                    use bump_policy::IgnoreReason::*;
+                    let reason = match reason {
+                        Webhook => Reason::BotAuthor,
+                        NotListingBot | NotBotAccount => Reason::NotListingBot,
+                        NoSuccessMarker => Reason::NoMarker,
+                        AlreadySeen => Reason::AlreadySeen,
+                        WrongGuild | InvalidMessageId => Reason::PolicySkip,
+                    };
+                    (Outcome::Skip, reason)
+                }
             };
             *state = next;
             self.report.record(Feature::Bump, outcome, reason);
@@ -515,7 +530,18 @@ impl Lifecycle {
         };
         let (outcome, reason) = match flash_runtime::observe_message(settings, &facts, parent) {
             Observation::WouldExpire => (Outcome::Would, Reason::WouldAct),
-            Observation::Skip(_) => (Outcome::Skip, Reason::PolicySkip),
+            Observation::Skip(reason) => {
+                use flash_policy::IgnoreReason::*;
+                let reason = match reason {
+                    BotAuthor | WebhookAuthor => Reason::BotAuthor,
+                    NoAttachments => Reason::NoAttachments,
+                    ChannelNotConfigured | ThreadNotIncluded => Reason::OtherChannel,
+                    GuildMismatch | FeatureDisabled | InvalidAuthor | InvalidMessage => {
+                        Reason::PolicySkip
+                    }
+                };
+                (Outcome::Skip, reason)
+            }
             Observation::RefuseFactsUnknown => (Outcome::Refuse, Reason::FactsUnknown),
             Observation::Off => return,
         };
@@ -1278,6 +1304,12 @@ mod tests {
                 serde_json::from_value(serde_json::to_value(&guild).unwrap()).unwrap();
             thread_cache.update(&mut created);
             lifecycle.message_from_cache(&thread_cache, &message);
+            lifecycle.message_create(&message, || ParentLookup::NotThread);
+            message.author.bot = true;
+            lifecycle.message_create(&message, || ParentLookup::NotThread);
+            message.author.bot = false;
+            message.webhook_id = Some(serenity::all::WebhookId::new(87654324));
+            lifecycle.message_create(&message, || ParentLookup::NotThread);
             member.user.bot = true;
             lifecycle.member_join(Some(member.guild_id.get()), || member.user.bot);
             assert!(writes.borrow().is_empty());
@@ -1308,16 +1340,24 @@ mod tests {
                 dock_day.contains("would_rename:1 coverage=gap"),
                 "{dock_day}"
             );
-            assert!(lines.iter().any(|line| line.starts_with("shadow_daily ")
-                && line.contains(concat!(
-                    "feature=flash state=observing seen=4 would=2 skip=1 refuse=1 error=0 ",
-                    "reasons=facts_unknown:1,policy_skip:1,would_act:2 coverage=gap"
-                ))));
-            assert!(lines.iter().any(|line| line.starts_with("shadow_daily ")
-                && line.contains(concat!(
+            let missing: Vec<_> = [
+                concat!(
+                    "feature=flash state=observing seen=7 would=2 skip=4 refuse=1 error=0 ",
+                    "reasons=bot_author:2,facts_unknown:1,no_attachments:1,other_channel:1,would_act:2 coverage=gap"
+                ),
+                concat!(
                     "feature=welcome state=observing seen=2 would=1 skip=1 refuse=0 error=0 ",
-                    "reasons=policy_skip:1,would_post:1 coverage=gap"
-                ))));
+                    "reasons=bot_author:1,would_post:1 coverage=gap"
+                ),
+            ]
+            .into_iter()
+            .filter(|expected| {
+                !lines.iter().any(|line| {
+                    line.starts_with("shadow_daily ") && line.contains(*expected)
+                })
+            })
+            .collect();
+            assert!(missing.is_empty(), "missing {missing:?}");
             assert!(lines.iter().any(|line| line.starts_with("shadow_daily ")
                 && line.contains(concat!(
                     "feature=join_roles state=observing seen=1 would=0 skip=0 refuse=1 error=0 ",
@@ -1339,6 +1379,7 @@ mod tests {
                 "996656",
                 "87654322",
                 "87654323",
+                "87654324",
                 "unlogged-caption-sentinel",
                 "unlogged-filename-sentinel",
                 "unlogged-url-sentinel",
@@ -1431,6 +1472,18 @@ mod tests {
             }
             msg.guild_id = Some(GuildId::new(777111));
             if confirm {
+                let mut skipped = msg.clone();
+                skipped.webhook_id = Some(serenity::all::WebhookId::new(87654327));
+                lifecycle.message_from_cache(&cache, &skipped);
+                skipped.webhook_id = None;
+                skipped.author.id = serenity::all::UserId::new(87654328);
+                lifecycle.message_from_cache(&cache, &skipped);
+                skipped.author.id = msg.author.id;
+                skipped.author.bot = false;
+                lifecycle.message_from_cache(&cache, &skipped);
+                skipped.author.bot = true;
+                skipped.embeds.clear();
+                lifecycle.message_from_cache(&cache, &skipped);
                 lifecycle.message_from_cache(&cache, &msg);
                 lifecycle.message_from_cache(&cache, &msg);
                 msg.id = serenity::all::MessageId::new(87654320);
@@ -1468,9 +1521,10 @@ mod tests {
                 .collect();
             assert!(intervals[0].contains("state=observing"));
             if confirm {
-                assert!(intervals[0].contains(
-                    "seen=3 would=1 skip=2 refuse=0 error=0 reasons=policy_skip:2,would_act:1"
-                ));
+                assert!(intervals[0].contains(concat!(
+                    "seen=7 would=1 skip=6 refuse=0 error=0 ",
+                    "reasons=already_seen:2,bot_author:1,no_marker:1,not_listing_bot:2,would_act:1"
+                )));
                 assert!(intervals[1].contains("seen=0"));
                 assert!(intervals[1].ends_with("coverage=gap"));
                 assert!(intervals[2]
@@ -1484,13 +1538,84 @@ mod tests {
                     1
                 );
                 assert!(lines.iter().any(|line| line.starts_with("shadow_daily ")
-                    && line.contains("feature=bump state=observing seen=5 would=3 skip=2 refuse=0 error=0 reasons=policy_skip:2,would_act:2,would_post:1")));
+                    && line.contains(concat!(
+                        "feature=bump state=observing seen=9 would=3 skip=6 refuse=0 error=0 ",
+                        "reasons=already_seen:2,bot_author:1,no_marker:1,not_listing_bot:2,would_act:2,would_post:1"
+                    ))));
             } else {
                 assert!(intervals.iter().all(|line| line.contains("seen=0")));
             }
             for sentinel in ["synthetic-bump-", "8765432", "777111", "888222"] {
                 assert!(!lines.iter().any(|line| line.contains(sentinel)));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_discards_bump_cycle_before_the_next_start() {
+        let settings = |key: &str| {
+            Some(
+                match key {
+                    "SHADOW_ALL" => "true",
+                    "GUILD_ID" => "777111",
+                    "BUMP_INTERVAL_SECS" => "600",
+                    "BUMP_BOT_ID" => "87654321",
+                    "BUMP_CHANNEL_ID" => "87654322",
+                    "BUMP_ROLE_ID" => "87654323",
+                    "BUMP_SUCCESS_MARKER" => "synthetic-bump-marker",
+                    "FLASH_MODE" | "WELCOME_MODE" => "off",
+                    _ => return None,
+                }
+                .into(),
+            )
+        };
+        let mut msg = Message::default();
+        msg.guild_id = Some(GuildId::new(777111));
+        msg.id = serenity::all::MessageId::new(87654324);
+        msg.author.id = serenity::all::UserId::new(87654321);
+        msg.author.bot = true;
+        msg.content = "synthetic-bump-marker".into();
+
+        // The second run starts after the first run's pending reminder was due.
+        for start in [10_000, 20_000] {
+            let facts = read_facts(Dedicated, Valid, settings);
+            let retained = facts.bump.clone();
+            let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+            let output = lines.clone();
+            let (stop, stopped) = oneshot::channel();
+            assert_eq!(
+                enter(
+                    facts,
+                    move || (start, 0),
+                    move |err, line| {
+                        assert!(!err);
+                        output.lock().unwrap().push(line.into());
+                        Ok(())
+                    },
+                    async |_, lifecycle: Lifecycle, cancel: oneshot::Receiver<()>| {
+                        lifecycle.check_bump_reminder();
+                        // Replaying the same confirmation in a clean session is not a skip.
+                        lifecycle.message_create(&msg, || panic!("disabled flash read cache"));
+                        stop.send(()).unwrap();
+                        cancel.await.unwrap();
+                        Ok(())
+                    },
+                    async { stopped.await.map_err(|_| "fake_stop_closed") },
+                    |_| async || std::future::pending::<()>().await,
+                    |_| async || std::future::pending::<()>().await,
+                )
+                .await,
+                Ok(false)
+            );
+            assert!(lines.lock().unwrap().iter().any(|line| {
+                line.starts_with("shadow_daily ")
+                    && line.contains(concat!(
+                        "feature=bump state=observing seen=1 would=1 skip=0 refuse=0 error=0 ",
+                        "reasons=would_act:1 coverage="
+                    ))
+            }));
+            // Even a handle retained across shutdown cannot access the session state.
+            retained.with_cycle(|_, _| panic!("stopped session retained its bump state"));
         }
     }
 
