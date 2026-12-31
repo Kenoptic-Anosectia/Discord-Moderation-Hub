@@ -575,9 +575,43 @@ impl Observation {
     }
 }
 
-/// RED scaffold: the observation is not implemented yet.
-pub fn observe_join(_settings: &JoinGateSettings, _facts: &JoinFacts) -> Observation {
-    Observation::RefuseFactsUnknown
+/// True when an acting filter needs a fact this join does not carry.
+///
+/// Only the filters that can fire for this account are consulted: the four human filters
+/// need `has_avatar` and `account_created_at`, the two bot filters need `added_by` and
+/// `bot_verified`. The name filters read plain strings, which have no unknown state.
+fn needs_unknown_fact(settings: &JoinGateSettings, facts: &JoinFacts) -> bool {
+    if settings.mode == Mode::Off {
+        // `decide` consults no filter while the gate is off, so no fact is needed.
+        return false;
+    }
+    let acting = |code: FilterCode| settings.action_for(code) != FilterAction::Off;
+    if facts.is_bot {
+        (acting(FilterCode::BotAdded) && facts.added_by.is_none())
+            || (acting(FilterCode::UnverifiedBot) && facts.bot_verified == Tri::Unknown)
+    } else {
+        (acting(FilterCode::NoAvatar) && facts.has_avatar == Tri::Unknown)
+            || (acting(FilterCode::YoungAccount) && facts.account_created_at.is_none())
+    }
+}
+
+/// Observes one join and returns exactly one [`Observation`].
+///
+/// Reuses [`decide`], so the filters, the severity merge and the allow case are not
+/// restated. A fact that an acting filter needs and that is unknown is a refusal and never
+/// a proposed action, so it outranks a match on the known facts. The outcome carries no
+/// id, name or configured value, not even the timeout length.
+pub fn observe_join(settings: &JoinGateSettings, facts: &JoinFacts) -> Observation {
+    if needs_unknown_fact(settings, facts) {
+        return Observation::RefuseFactsUnknown;
+    }
+    match decide(settings, facts).action {
+        Action::Allow => Observation::SkipAllowed,
+        Action::Log => Observation::WouldLog,
+        Action::Pending => Observation::WouldPending,
+        Action::Timeout { .. } => Observation::WouldTimeout,
+        Action::Kick => Observation::WouldKick,
+    }
 }
 
 #[cfg(test)]
