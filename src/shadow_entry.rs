@@ -2,8 +2,15 @@
 //! inherited startup loader diagnostics (including unknown key names) are unchanged.
 //! Never on a worker token is an operator rule (SHADOW-PLAN §5); this selector
 //! neither reads tokens nor determines their provenance.
+//! Bump cycles begun before process start are unknown and never reported as due.
+//! A reminder due between report ticks is checked up to one interval late, then
+//! reported when the next window closes. A due reminder not checked by shutdown
+//! is not reported.
 
 use crate::app_config::startup::{self, ConfigValidity, Loaded, StartupError};
+use crate::bump::config::{self as bump_config, bump_settings};
+use crate::bump::discord::message_facts as bump_message_facts;
+use crate::bump::policy::{self as bump_policy, BumpConfig, State as BumpState};
 use crate::features::StatdockObserver;
 use crate::flash::config::{self as flash_config, FlashSettings};
 use crate::flash::policy::{self as flash_policy, MessageFacts};
@@ -54,7 +61,7 @@ fn mode_key(feature: Feature) -> Option<&'static str> {
         Safeword => "SAFEWORD_MODE",
         Welcome | JoinRoles => welcome_config::KEY_MODE,
         ManagedRules => "EMBED_MODE",
-        Bump => "BUMP_MODE",
+        Bump => bump_config::KEY_MODE,
         ReactionRoles => "REACTION_ROLES_MODE",
         RoleAdmin => "ROLE_ADMIN_MODE",
         StatDocks => "STATDOCK_MODE",
@@ -91,6 +98,7 @@ struct Facts {
     statdocks: Option<StatdockSettings>,
     welcome: WelcomeObserver,
     flash: FlashObserver,
+    bump: BumpObserver,
 }
 
 #[derive(Clone)]
@@ -148,6 +156,66 @@ impl FlashObserver {
             Self::Observing(Arc::new(loaded.settings))
         } else {
             Self::Refused
+        }
+    }
+}
+
+#[derive(Clone)]
+enum BumpObserver {
+    Disabled,
+    Refused,
+    Observing(Arc<BumpCycle>),
+}
+
+struct BumpCycle {
+    config: BumpConfig,
+    // Shared by gateway callbacks and the timer. None means the entry stopped.
+    state: Mutex<Option<BumpState>>,
+}
+
+impl BumpObserver {
+    fn from_lookup(
+        mode: Result<Mode, RefuseCause>,
+        home: Option<GuildId>,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        if mode != Ok(Mode::Shadow) {
+            return Self::Disabled;
+        }
+        let settings = bump_settings(
+            |key| match key {
+                bump_config::KEY_MODE => Some("shadow".into()),
+                _ => get(key),
+            },
+            home.map(GuildId::get),
+        );
+        if !settings.is_usable() {
+            return Self::Refused;
+        }
+        let Ok(config) = settings.policy_config() else {
+            return Self::Refused;
+        };
+        Self::Observing(Arc::new(BumpCycle {
+            config,
+            state: Mutex::new(Some(BumpState::default())),
+        }))
+    }
+
+    fn with_cycle(&self, apply: impl FnOnce(&BumpConfig, &mut BumpState)) {
+        let Self::Observing(cycle) = self else {
+            return;
+        };
+        let Ok(mut state) = cycle.state.lock() else {
+            return;
+        };
+        if let Some(state) = state.as_mut() {
+            apply(&cycle.config, state);
+        }
+    }
+
+    fn stop(&self) {
+        if let Self::Observing(cycle) = self {
+            *cycle.state.lock().unwrap_or_else(|err| err.into_inner()) = None;
         }
     }
 }
@@ -221,6 +289,7 @@ fn read_facts(
     };
     let welcome = WelcomeObserver::from_lookup(modes[Feature::Welcome as usize], &get);
     let flash = FlashObserver::from_lookup(modes[Feature::Flash as usize], home, &get);
+    let bump = BumpObserver::from_lookup(modes[Feature::Bump as usize], home, &get);
     Facts {
         entry,
         validity,
@@ -231,6 +300,7 @@ fn read_facts(
         statdocks,
         welcome,
         flash,
+        bump,
     }
 }
 
@@ -276,6 +346,11 @@ fn feature_state(facts: &Facts, feature: Feature) -> FeatureState {
             FlashObserver::Observing(_) => FeatureState::Observing,
             FlashObserver::Refused => FeatureState::Refused(RefuseCause::ConfigInvalid),
             FlashObserver::Disabled => FeatureState::Unsupported,
+        },
+        Ok(Mode::Shadow) if feature == Feature::Bump => match facts.bump {
+            BumpObserver::Observing(_) => FeatureState::Observing,
+            BumpObserver::Refused => FeatureState::Refused(RefuseCause::ConfigInvalid),
+            BumpObserver::Disabled => FeatureState::Unsupported,
         },
         Ok(Mode::Shadow)
             if feature == Feature::JoinRoles
@@ -331,6 +406,8 @@ struct Lifecycle {
     foreign: Arc<Notify>,
     welcome: WelcomeObserver,
     flash: FlashObserver,
+    bump: BumpObserver,
+    bump_clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl Lifecycle {
@@ -402,6 +479,20 @@ impl Lifecycle {
         {
             return;
         }
+        self.bump.with_cycle(|config, state| {
+            let (decision, next) = bump_policy::observe(
+                &bump_message_facts(message),
+                config,
+                state,
+                (self.bump_clock)(),
+            );
+            let (outcome, reason) = match decision {
+                bump_policy::Decision::Confirmed(_) => (Outcome::Would, Reason::WouldAct),
+                bump_policy::Decision::Ignored(_) => (Outcome::Skip, Reason::PolicySkip),
+            };
+            *state = next;
+            self.report.record(Feature::Bump, outcome, reason);
+        });
         let FlashObserver::Observing(settings) = &self.flash else {
             return;
         };
@@ -441,9 +532,21 @@ impl Lifecycle {
     fn mark_settings_gap(&self) {
         if matches!(self.welcome, WelcomeObserver::Refused)
             || matches!(self.flash, FlashObserver::Refused)
+            || matches!(self.bump, BumpObserver::Refused)
         {
             self.report.mark_gap();
         }
+    }
+
+    fn check_bump_reminder(&self) {
+        use shadow_report::{Outcome, Reason};
+        self.bump.with_cycle(|config, state| {
+            if bump_policy::due(state, config, (self.bump_clock)()) {
+                self.report
+                    .record(Feature::Bump, Outcome::Would, Reason::WouldPost);
+                *state = state.reminded();
+            }
+        });
     }
 }
 
@@ -479,7 +582,9 @@ fn gateway_builder(token: &str, lifecycle: Lifecycle) -> serenity::client::Clien
     if !matches!(lifecycle.welcome, WelcomeObserver::Disabled) {
         intents |= GatewayIntents::GUILD_MEMBERS;
     }
-    if !matches!(lifecycle.flash, FlashObserver::Disabled) {
+    if !matches!(lifecycle.flash, FlashObserver::Disabled)
+        || !matches!(lifecycle.bump, BumpObserver::Disabled)
+    {
         intents |= GatewayIntents::GUILD_MESSAGES | GatewayIntents::MESSAGE_CONTENT;
     }
     // No independent channel/user/message caches, framework or REST writes.
@@ -521,7 +626,7 @@ async fn gateway(
 
 async fn enter<T: AsyncFnMut(), Ticks: AsyncFnMut()>(
     facts: Facts,
-    clock: impl Fn() -> (u64, u64) + Clone + Send + 'static,
+    clock: impl Fn() -> (u64, u64) + Clone + Send + Sync + 'static,
     mut sink: impl FnMut(bool, &str) -> io::Result<()> + Send + 'static,
     connect: impl AsyncFnOnce(Duration, Lifecycle, oneshot::Receiver<()>) -> Result<(), &'static str>,
     stop: impl Future<Output = Result<(), &'static str>>,
@@ -552,6 +657,7 @@ async fn enter<T: AsyncFnMut(), Ticks: AsyncFnMut()>(
     for &feature in Feature::ALL {
         report.set_state(feature, feature_state(&facts, feature));
     }
+    let bump_clock = clock.clone();
     let lifecycle = Lifecycle {
         home,
         ready: Arc::default(),
@@ -561,6 +667,8 @@ async fn enter<T: AsyncFnMut(), Ticks: AsyncFnMut()>(
         foreign: Arc::default(),
         welcome: facts.welcome,
         flash: facts.flash,
+        bump: facts.bump,
+        bump_clock: Arc::new(move || i64::try_from(bump_clock().0).unwrap_or(i64::MAX)),
     };
     lifecycle.mark_settings_gap();
     if !report.tick() {
@@ -594,6 +702,8 @@ async fn enter<T: AsyncFnMut(), Ticks: AsyncFnMut()>(
                 if !lifecycle.ready.load(Relaxed) { report.mark_gap(); }
                 if !report.tick() { break (Err("report_sink_failed"), false); }
                 lifecycle.mark_settings_gap();
+                lifecycle.check_bump_reminder();
+                if failed.load(Relaxed) { break (Err("report_sink_failed"), false); }
             }
             () = async {
                 match dock_tick.as_mut() {
@@ -614,6 +724,7 @@ async fn enter<T: AsyncFnMut(), Ticks: AsyncFnMut()>(
             }
         }
     };
+    lifecycle.bump.stop();
     report.stop();
     let shutdown = if gateway_done {
         Ok(())
@@ -660,7 +771,11 @@ pub async fn before_setup(entry: Entry, loaded: Result<Loaded, StartupError>) ->
                 | flash_policy::KEY_CHANNEL_IDS
                 | flash_policy::KEY_PING_ROLE_ID
                 | flash_policy::KEY_DELAY_SECS
-                | flash_policy::KEY_INCLUDE_THREADS => "\0".into(),
+                | flash_policy::KEY_INCLUDE_THREADS
+                | bump_policy::KEY_BOT_ID
+                | bump_policy::KEY_INTERVAL_SECS
+                | bump_config::KEY_CHANNEL_ID
+                | bump_config::KEY_ROLE_ID => "\0".into(),
                 _ => String::new(),
             })
         })
@@ -810,8 +925,15 @@ mod tests {
                         && line.contains("state=unsupported seen=0")
                         && line.ends_with("coverage=gap"))
                     .count(),
-                Feature::COUNT - 2
+                Feature::COUNT - 3
             );
+            assert!(lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("shadow_interval ")
+                    && line.contains("feature=bump state=refused cause=config_invalid seen=0 ")
+                    && line.ends_with("coverage=gap")));
             assert!(lines
                 .lock()
                 .unwrap()
@@ -1228,6 +1350,151 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bump_confirmation_and_reminder_are_counted_once_per_session() {
+        use std::cell::RefCell;
+        use std::task::{Context, Poll, Waker};
+
+        let writes = RefCell::new(Vec::new());
+        let ordinary = || -> Result<(), &'static str> {
+            writes.borrow_mut().extend([
+                "register commands",
+                "send message or ping role",
+                "start job or alert",
+                "open store",
+            ]);
+            Ok(())
+        };
+        assert_eq!(ordinary(), Ok(()));
+        assert_eq!(writes.borrow().len(), 4);
+        writes.borrow_mut().clear();
+
+        for (start, confirm) in [(10_000, true), (20_000, false)] {
+            let time = Arc::new(Mutex::new((start, 0)));
+            let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+            let (clock, output) = (time.clone(), lines.clone());
+            let (stop, stopped) = oneshot::channel();
+            let (started, mut started_rx) = oneshot::channel();
+            let (beat, mut beats) = tokio::sync::mpsc::unbounded_channel();
+            let facts = read_facts(Dedicated, Valid, |key| match key {
+                "SHADOW_ALL" => Some("true".into()),
+                "GUILD_ID" => Some("777111".into()),
+                "SHADOW_REPORT_INTERVAL_SECS" | "BUMP_INTERVAL_SECS" => Some("600".into()),
+                "BUMP_BOT_ID" => Some("87654321".into()),
+                "BUMP_CHANNEL_ID" => Some("87654322".into()),
+                "BUMP_ROLE_ID" => Some("87654323".into()),
+                "BUMP_SUCCESS_MARKER" => Some("synthetic-bump-marker".into()),
+                "FLASH_MODE" | "WELCOME_MODE" => Some("off".into()),
+                _ => None,
+            });
+            let entry = enter(
+                facts,
+                move || *clock.lock().unwrap(),
+                move |err, line| {
+                    assert!(!err);
+                    output.lock().unwrap().push(line.into());
+                    Ok(())
+                },
+                async |_, lifecycle: Lifecycle, cancel: oneshot::Receiver<()>| {
+                    lifecycle.ready();
+                    assert!(started.send(lifecycle).is_ok());
+                    cancel.await.unwrap();
+                    Ok(())
+                },
+                async { stopped.await.map_err(|_| "fake_stop_closed") },
+                |_| async move || beats.recv().await.unwrap(),
+                |_| async || std::future::pending::<()>().await,
+            );
+            let mut run = std::pin::pin!(finish_entry(entry, ordinary));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(run.as_mut().poll(&mut cx).is_pending());
+            let lifecycle = started_rx.try_recv().unwrap();
+            assert!(writes.borrow().is_empty());
+
+            let mut msg = Message::default();
+            msg.id = serenity::all::MessageId::new(87654325);
+            msg.channel_id = serenity::all::ChannelId::new(87654324);
+            msg.author.id = serenity::all::UserId::new(87654321);
+            msg.author.name = "synthetic-bump-author".into();
+            msg.author.bot = true;
+            msg.content = "synthetic-bump-caption".into();
+            msg.embeds.push(
+                serde_json::from_value(serde_json::json!({
+                    "description": "synthetic-bump-marker"
+                }))
+                .unwrap(),
+            );
+            let cache = Cache::default();
+            *time.lock().unwrap() = (start + 1, 1000);
+            for guild in [None, Some(GuildId::new(888222))] {
+                msg.guild_id = guild;
+                lifecycle.message_from_cache(&cache, &msg);
+            }
+            msg.guild_id = Some(GuildId::new(777111));
+            if confirm {
+                lifecycle.message_from_cache(&cache, &msg);
+                lifecycle.message_from_cache(&cache, &msg);
+                msg.id = serenity::all::MessageId::new(87654320);
+                lifecycle.message_from_cache(&cache, &msg);
+            }
+            assert!(writes.borrow().is_empty());
+
+            for offset in [600, 1200, 1800, 2400] {
+                *time.lock().unwrap() = (start + offset, offset * 1000);
+                beat.send(()).unwrap();
+                assert!(run.as_mut().poll(&mut cx).is_pending());
+                assert!(writes.borrow().is_empty());
+                if offset == 600 {
+                    lifecycle.reconnect();
+                    assert!(writes.borrow().is_empty());
+                }
+            }
+            if confirm {
+                *time.lock().unwrap() = (start + 2401, 2_401_000);
+                msg.id = serenity::all::MessageId::new(87654326);
+                lifecycle.message_from_cache(&cache, &msg);
+            }
+            *time.lock().unwrap() = (start + 3001, 3_001_000);
+            beat.send(()).unwrap(); // Stop wins over a queued due check.
+            stop.send(()).unwrap();
+            assert_eq!(run.as_mut().poll(&mut cx), Poll::Ready(Ok(None)));
+            assert!(writes.borrow().is_empty());
+
+            let lines = lines.lock().unwrap();
+            let intervals: Vec<_> = lines
+                .iter()
+                .filter(|line| {
+                    line.starts_with("shadow_interval ") && line.contains(" feature=bump ")
+                })
+                .collect();
+            assert!(intervals[0].contains("state=observing"));
+            if confirm {
+                assert!(intervals[0].contains(
+                    "seen=3 would=1 skip=2 refuse=0 error=0 reasons=policy_skip:2,would_act:1"
+                ));
+                assert!(intervals[1].contains("seen=0"));
+                assert!(intervals[1].ends_with("coverage=gap"));
+                assert!(intervals[2]
+                    .contains("seen=1 would=1 skip=0 refuse=0 error=0 reasons=would_post:1"));
+                assert!(intervals[3].contains("seen=0"));
+                assert_eq!(
+                    intervals
+                        .iter()
+                        .filter(|line| line.contains("would_post:"))
+                        .count(),
+                    1
+                );
+                assert!(lines.iter().any(|line| line.starts_with("shadow_daily ")
+                    && line.contains("feature=bump state=observing seen=5 would=3 skip=2 refuse=0 error=0 reasons=policy_skip:2,would_act:2,would_post:1")));
+            } else {
+                assert!(intervals.iter().all(|line| line.contains("seen=0")));
+            }
+            for sentinel in ["synthetic-bump-", "8765432", "777111", "888222"] {
+                assert!(!lines.iter().any(|line| line.contains(sentinel)));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn pilot_gateway_builder_requests_intents_only_for_resolved_shadow_modes() {
         for (mode, channel, members, refused) in [
             (Some("off"), Some("123"), false, false),
@@ -1245,16 +1512,32 @@ mod tests {
                 (Some("shadow"), None, true, true),
                 (None, Some("unusable-channel-sentinel"), true, true),
             ] {
-                assert_pilot_intents((mode, channel, members, refused), flash).await;
+                for bump in [
+                    (Some("off"), Some("654"), false, false),
+                    (Some("invalid"), Some("654"), false, true),
+                    (Some("shadow"), Some("654"), true, false),
+                    (None, Some("654"), true, false),
+                    (Some("shadow"), None, true, true),
+                    (None, Some("invalid-bot-sentinel"), true, true),
+                ] {
+                    assert_pilot_intents((mode, channel, members, refused), flash, bump).await;
+                }
             }
         }
     }
 
     type IntentFixture = (Option<&'static str>, Option<&'static str>, bool, bool);
 
-    async fn assert_pilot_intents(welcome: IntentFixture, flash: IntentFixture) {
+    async fn assert_pilot_intents(
+        welcome: IntentFixture,
+        flash: IntentFixture,
+        bump: IntentFixture,
+    ) {
         let (mode, channel, members, refused) = welcome;
         let (flash_mode, flash_channels, messages, flash_refused) = flash;
+        let (bump_mode, bump_bot, bump_messages, bump_refused) = bump;
+        let settings_gap =
+            (members && refused) || (messages && flash_refused) || (bump_messages && bump_refused);
         {
             let facts = read_facts(Dedicated, Valid, |key| match key {
                 "SHADOW_ALL" => Some("true".into()),
@@ -1264,6 +1547,10 @@ mod tests {
                 "WELCOME_TEMPLATE_PATH" => Some("synthetic-template".into()),
                 "FLASH_MODE" => flash_mode.map(str::to_owned),
                 "FLASH_CHANNEL_IDS" => flash_channels.map(str::to_owned),
+                "BUMP_MODE" => bump_mode.map(str::to_owned),
+                "BUMP_BOT_ID" => bump_bot.map(str::to_owned),
+                "BUMP_CHANNEL_ID" => Some("655".into()),
+                "BUMP_ROLE_ID" => Some("656".into()),
                 _ => None,
             });
             let mut expected = if members {
@@ -1271,7 +1558,7 @@ mod tests {
             } else {
                 GatewayIntents::GUILDS
             };
-            if messages {
+            if messages || bump_messages {
                 expected |= GatewayIntents::GUILD_MESSAGES | GatewayIntents::MESSAGE_CONTENT;
             }
             let lines = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1297,7 +1584,7 @@ mod tests {
                         assert_eq!(
                             builder.get_intents(),
                             expected,
-                            "welcome={welcome:?}, flash={flash:?}"
+                            "welcome={welcome:?}, flash={flash:?}, bump={bump:?}"
                         );
                         let cache = builder.get_cache_settings();
                         assert_eq!(cache.max_messages, 0);
@@ -1324,7 +1611,7 @@ mod tests {
                 lines.iter().any(|line| line.starts_with("shadow_interval ")
                     && line.contains("feature=welcome state=refused cause=config_invalid seen=0 ")
                     && line.ends_with("coverage=gap")),
-                refused && (members || (messages && flash_refused))
+                refused && settings_gap
             );
             assert_eq!(
                 lines
@@ -1337,7 +1624,20 @@ mod tests {
                 lines.iter().any(|line| line.starts_with("shadow_interval ")
                     && line.contains("feature=flash state=refused cause=config_invalid seen=0 ")
                     && line.ends_with("coverage=gap")),
-                flash_refused && (messages || (members && refused))
+                flash_refused && settings_gap
+            );
+            assert_eq!(
+                lines
+                    .iter()
+                    .any(|line| line
+                        == "shadow_state feature=bump state=refused cause=config_invalid"),
+                bump_refused
+            );
+            assert_eq!(
+                lines.iter().any(|line| line.starts_with("shadow_interval ")
+                    && line.contains("feature=bump state=refused cause=config_invalid seen=0 ")
+                    && line.ends_with("coverage=gap")),
+                bump_refused && settings_gap
             );
             assert!(!lines.iter().any(|line| line.contains("sentinel")));
         }
