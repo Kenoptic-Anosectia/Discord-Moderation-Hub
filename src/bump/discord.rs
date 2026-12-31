@@ -821,7 +821,7 @@ enum Action {
     Rearm,
 }
 
-fn message_facts(msg: &s::Message) -> MessageFacts {
+pub(crate) fn message_facts(msg: &s::Message) -> MessageFacts {
     let mut parts = Vec::new();
     for embed in &msg.embeds {
         parts.extend(embed.title.as_deref());
