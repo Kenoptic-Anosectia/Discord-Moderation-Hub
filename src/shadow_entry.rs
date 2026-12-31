@@ -457,6 +457,11 @@ impl Lifecycle {
                 (ObservedVerdict::Would, welcome_runtime::OBSERVED_WOULD_GRANT) => {
                     (Outcome::Would, Reason::WouldGrant)
                 }
+                (ObservedVerdict::Skipped, reason)
+                    if reason == welcome_runtime::SkipReason::Bot.code() =>
+                {
+                    (Outcome::Skip, Reason::BotAuthor)
+                }
                 (ObservedVerdict::Skipped, _) => (Outcome::Skip, Reason::PolicySkip),
                 (ObservedVerdict::Refused, welcome_runtime::CODE_FACTS_UNAVAILABLE) => {
                     (Outcome::Refuse, Reason::FactsUnknown)
@@ -488,7 +493,17 @@ impl Lifecycle {
             );
             let (outcome, reason) = match decision {
                 bump_policy::Decision::Confirmed(_) => (Outcome::Would, Reason::WouldAct),
-                bump_policy::Decision::Ignored(_) => (Outcome::Skip, Reason::PolicySkip),
+                bump_policy::Decision::Ignored(reason) => {
+                    use bump_policy::IgnoreReason::*;
+                    let reason = match reason {
+                        Webhook => Reason::BotAuthor,
+                        NotListingBot | NotBotAccount => Reason::NotListingBot,
+                        NoSuccessMarker => Reason::NoMarker,
+                        AlreadySeen => Reason::AlreadySeen,
+                        WrongGuild | InvalidMessageId => Reason::PolicySkip,
+                    };
+                    (Outcome::Skip, reason)
+                }
             };
             *state = next;
             self.report.record(Feature::Bump, outcome, reason);
@@ -515,7 +530,18 @@ impl Lifecycle {
         };
         let (outcome, reason) = match flash_runtime::observe_message(settings, &facts, parent) {
             Observation::WouldExpire => (Outcome::Would, Reason::WouldAct),
-            Observation::Skip(_) => (Outcome::Skip, Reason::PolicySkip),
+            Observation::Skip(reason) => {
+                use flash_policy::IgnoreReason::*;
+                let reason = match reason {
+                    BotAuthor | WebhookAuthor => Reason::BotAuthor,
+                    NoAttachments => Reason::NoAttachments,
+                    ChannelNotConfigured | ThreadNotIncluded => Reason::OtherChannel,
+                    GuildMismatch | FeatureDisabled | InvalidAuthor | InvalidMessage => {
+                        Reason::PolicySkip
+                    }
+                };
+                (Outcome::Skip, reason)
+            }
             Observation::RefuseFactsUnknown => (Outcome::Refuse, Reason::FactsUnknown),
             Observation::Off => return,
         };
