@@ -831,13 +831,20 @@ pub(crate) fn message_facts(msg: &s::Message) -> MessageFacts {
         }
         parts.extend(embed.footer.as_ref().map(|footer| footer.text.as_str()));
     }
+    // Discord interaction replies may carry a webhook id. Keep ordinary webhooks blocked.
+    #[allow(
+        deprecated,
+        reason = "Discord may send only the legacy interaction field"
+    )]
+    let is_webhook =
+        msg.webhook_id.is_some() && msg.interaction_metadata.is_none() && msg.interaction.is_none();
     MessageFacts {
         message_id: msg.id.get(),
         guild_id: msg.guild_id.map(|id| id.get()),
         channel_id: msg.channel_id.get(),
         author_id: msg.author.id.get(),
         author_is_bot: msg.author.bot,
-        is_webhook: msg.webhook_id.is_some(),
+        is_webhook,
         content: msg.content.clone(),
         embeds_text: parts.join("\n"),
         interaction_name: None,
