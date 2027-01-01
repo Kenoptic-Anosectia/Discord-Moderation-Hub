@@ -3,6 +3,9 @@
 //! Never on a worker token is an operator rule (SHADOW-PLAN §5); this selector
 //! neither reads tokens nor determines their provenance.
 //! Bump cycles begun before process start are unknown and never reported as due.
+//! Bump `seen` counts only messages in `BUMP_CHANNEL_ID`; flash `seen` counts only
+//! messages in a configured `FLASH_CHANNEL_IDS` channel or in a thread whose cached
+//! parent is one. Any other home-guild message is not seen by those two features.
 //! A reminder due between report ticks is checked up to one interval late, then
 //! reported when the next window closes. A due reminder not checked by shutdown
 //! is not reported.
@@ -169,6 +172,8 @@ enum BumpObserver {
 
 struct BumpCycle {
     config: BumpConfig,
+    // The only channel bump observes; `None` when no channel is configured.
+    channel_id: Option<u64>,
     // Shared by gateway callbacks and the timer. None means the entry stopped.
     state: Mutex<Option<BumpState>>,
 }
@@ -197,8 +202,18 @@ impl BumpObserver {
         };
         Self::Observing(Arc::new(BumpCycle {
             config,
+            channel_id: settings.channel_id,
             state: Mutex::new(Some(BumpState::default())),
         }))
+    }
+
+    /// Observes a message only when it is in the configured bump channel: an
+    /// out-of-scope message is neither recorded nor turned into facts (which copy
+    /// the message text).
+    fn observe_in(&self, channel: u64, apply: impl FnOnce(&BumpConfig, &mut BumpState)) {
+        if matches!(self, Self::Observing(cycle) if cycle.channel_id == Some(channel)) {
+            self.with_cycle(apply);
+        }
     }
 
     fn with_cycle(&self, apply: impl FnOnce(&BumpConfig, &mut BumpState)) {
@@ -484,7 +499,8 @@ impl Lifecycle {
         {
             return;
         }
-        self.bump.with_cycle(|config, state| {
+        let channel = message.channel_id.get();
+        self.bump.observe_in(channel, |config, state| {
             let (decision, next) = bump_policy::observe(
                 &bump_message_facts(message),
                 config,
@@ -521,13 +537,25 @@ impl Lifecycle {
             attachment_count: usize::from(!message.attachments.is_empty()),
             message_id: message.id.get(),
         };
-        let parent = if facts.attachment_count == 0
-            || settings.policy().channel_ids().contains(&facts.channel_id)
-        {
+        let cfg = settings.policy();
+        let in_set = cfg.channel_ids().contains(&facts.channel_id);
+        // A message outside the configured set is in scope only as a thread of one,
+        // so the cached parent is read first: it decides the scope and the decision.
+        let parent = if in_set {
             ParentLookup::Unavailable // The policy does not need a lookup.
         } else {
             parent()
         };
+        let in_scope = in_set
+            || match parent {
+                ParentLookup::Parent(id) => cfg.channel_ids().contains(&id),
+                ParentLookup::NotThread => false,
+                // An unresolved parent keeps the refusal only for an attachment.
+                ParentLookup::Unavailable => facts.attachment_count != 0,
+            };
+        if !in_scope {
+            return; // Not seen and not skipped.
+        }
         let (outcome, reason) = match flash_runtime::observe_message(settings, &facts, parent) {
             Observation::WouldExpire => (Outcome::Would, Reason::WouldAct),
             Observation::Skip(reason) => {
@@ -1279,7 +1307,7 @@ mod tests {
             let thread_cache = Cache::default();
             lifecycle.message_from_cache(&thread_cache, &message);
             let attachments = std::mem::take(&mut message.attachments);
-            lifecycle.message_create(&message, || panic!("no attachment read cache"));
+            lifecycle.message_create(&message, || ParentLookup::NotThread);
             message.channel_id = serenity::all::ChannelId::new(996655);
             message.attachments = attachments;
             lifecycle.message_create(&message, || panic!("direct match read cache"));
@@ -1342,8 +1370,8 @@ mod tests {
             );
             let missing: Vec<_> = [
                 concat!(
-                    "feature=flash state=observing seen=7 would=2 skip=4 refuse=1 error=0 ",
-                    "reasons=bot_author:2,facts_unknown:1,no_attachments:1,other_channel:1,would_act:2 coverage=gap"
+                    "feature=flash state=observing seen=3 would=2 skip=0 refuse=1 error=0 ",
+                    "reasons=facts_unknown:1,would_act:2 coverage=gap"
                 ),
                 concat!(
                     "feature=welcome state=observing seen=2 would=1 skip=1 refuse=0 error=0 ",
@@ -1352,9 +1380,9 @@ mod tests {
             ]
             .into_iter()
             .filter(|expected| {
-                !lines.iter().any(|line| {
-                    line.starts_with("shadow_daily ") && line.contains(*expected)
-                })
+                !lines
+                    .iter()
+                    .any(|line| line.starts_with("shadow_daily ") && line.contains(*expected))
             })
             .collect();
             assert!(missing.is_empty(), "missing {missing:?}");
@@ -1453,7 +1481,7 @@ mod tests {
 
             let mut msg = Message::default();
             msg.id = serenity::all::MessageId::new(87654325);
-            msg.channel_id = serenity::all::ChannelId::new(87654324);
+            msg.channel_id = serenity::all::ChannelId::new(87654322);
             msg.author.id = serenity::all::UserId::new(87654321);
             msg.author.name = "synthetic-bump-author".into();
             msg.author.bot = true;
@@ -1571,6 +1599,7 @@ mod tests {
         };
         let mut msg = Message::default();
         msg.guild_id = Some(GuildId::new(777111));
+        msg.channel_id = serenity::all::ChannelId::new(87654322);
         msg.id = serenity::all::MessageId::new(87654324);
         msg.author.id = serenity::all::UserId::new(87654321);
         msg.author.bot = true;
@@ -1942,5 +1971,198 @@ mod tests {
                 &format!("shadow_status feature={feature} state={state}")
             );
         }
+    }
+}
+
+// SCOPE-CH: flash and bump watch only their configured channels.
+#[cfg(test)]
+mod scope_ch_tests {
+    use super::*;
+
+    const HOME: u64 = 777_111;
+    const FOREIGN: u64 = 888_222;
+    const FLASH_CH: u64 = 996_655;
+    const OTHER_CH: u64 = 996_656;
+    const THREAD_FLASH: u64 = 996_657;
+    const THREAD_OTHER: u64 = 996_658;
+    const BUMP_CH: u64 = 87_654_322;
+    const BUMP_BOT: u64 = 87_654_321;
+    const WOULD: &str = "seen=1 would=1 skip=0 refuse=0 error=0 reasons=would_act:1";
+    const SILENT: &str = "seen=0 would=0 skip=0 refuse=0 error=0 reasons=none";
+    const UNKNOWN: &str = "seen=1 would=0 skip=0 refuse=1 error=0 reasons=facts_unknown:1";
+    const SKIP: &str = "seen=1 would=0 skip=1 refuse=0 error=0 reasons=other_channel:1";
+    const NONE: &[(&str, &str)] = &[];
+    const THREADS_OFF: &[(&str, &str)] = &[("FLASH_INCLUDE_THREADS", "false")];
+    const BASE: [(&str, &str); 3] = [
+        ("SHADOW_ALL", "true"),
+        ("GUILD_ID", "777111"),
+        ("FLASH_CHANNEL_IDS", "996655"),
+    ];
+    const BUMP: [(&str, &str); 4] = [
+        ("BUMP_BOT_ID", "87654321"),
+        ("BUMP_CHANNEL_ID", "87654322"),
+        ("BUMP_ROLE_ID", "87654323"),
+        ("BUMP_SUCCESS_MARKER", "synthetic-bump-marker"),
+    ];
+
+    fn observer(extra: &[(&str, &str)]) -> (Lifecycle, Arc<Mutex<Vec<String>>>) {
+        let facts = read_facts(Entry::Dedicated, ConfigValidity::Valid, |key| {
+            BASE.iter()
+                .chain(extra)
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_string())
+        });
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let output = lines.clone();
+        let report = Arc::new(
+            ShadowReport::new(
+                || (10_000, 0),
+                move |err, line| {
+                    assert!(!err);
+                    output.lock().unwrap().push(line.to_string());
+                    Ok(())
+                },
+                900,
+            )
+            .unwrap(),
+        );
+        for &feature in Feature::ALL {
+            report.set_state(feature, feature_state(&facts, feature));
+        }
+        let lifecycle = Lifecycle {
+            home: GuildId::new(HOME),
+            ready: Arc::default(),
+            report,
+            source: Arc::default(),
+            cache_enabled: false,
+            foreign: Arc::default(),
+            welcome: facts.welcome,
+            flash: facts.flash,
+            bump: facts.bump,
+            bump_clock: Arc::new(|| 10_000),
+        };
+        (lifecycle, lines)
+    }
+
+    fn message(channel: u64, guild: Option<u64>, attachment: bool) -> Message {
+        let mut m = Message::default();
+        m.id = serenity::all::MessageId::new(5_000_001);
+        m.channel_id = serenity::all::ChannelId::new(channel);
+        m.guild_id = guild.map(GuildId::new);
+        m.author.id = serenity::all::UserId::new(5_000_002);
+        if attachment {
+            let raw = serde_json::json!({"id": "5000003", "size": 1, "filename": "a.png",
+                "url": "https://example.invalid/a", "proxy_url": "https://example.invalid/a"});
+            let attachment: serenity::all::Attachment = serde_json::from_value(raw).unwrap();
+            m.attachments.push(attachment);
+        }
+        m
+    }
+
+    fn bump_message(channel: u64, guild: Option<u64>, id: u64) -> Message {
+        let mut m = message(channel, guild, false);
+        m.id = serenity::all::MessageId::new(id);
+        m.author.id = serenity::all::UserId::new(BUMP_BOT);
+        m.author.bot = true;
+        m.content = "synthetic-bump-marker".into();
+        m
+    }
+
+    fn row(lines: &[String], feature: &str) -> String {
+        lines
+            .iter()
+            .find(|line| {
+                line.starts_with("shadow_daily ") && line.contains(&format!(" feature={feature} "))
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("no daily row for {feature}"))
+    }
+
+    #[test]
+    fn flash_counts_only_a_configured_channel_or_a_thread_of_one() {
+        let plain = ParentLookup::NotThread;
+        let unresolved = ParentLookup::Unavailable;
+        let flash_thread = ParentLookup::Parent(FLASH_CH);
+        let elsewhere = ParentLookup::Parent(OTHER_CH);
+        for (channel, lookup, attachment, extra, expected) in [
+            (OTHER_CH, plain, true, NONE, SILENT),
+            (THREAD_OTHER, elsewhere, true, NONE, SILENT),
+            (OTHER_CH, unresolved, false, NONE, SILENT),
+            (FLASH_CH, plain, true, NONE, WOULD),
+            (THREAD_FLASH, flash_thread, true, NONE, WOULD),
+            (THREAD_FLASH, flash_thread, true, THREADS_OFF, SKIP),
+            (OTHER_CH, unresolved, true, NONE, UNKNOWN),
+        ] {
+            let (lifecycle, lines) = observer(extra);
+            let message = message(channel, Some(HOME), attachment);
+            lifecycle.message_create(&message, || lookup);
+            lifecycle.report.stop();
+            let lines = lines.lock().unwrap();
+            let row = row(&lines, "flash");
+            assert!(row.contains(expected), "{row}");
+        }
+    }
+
+    #[test]
+    fn bump_and_flash_watch_their_own_channels_independently() {
+        let in_bump = bump_message(BUMP_CH, Some(HOME), 5_000_010);
+        let in_flash = message(FLASH_CH, Some(HOME), true);
+        let in_other = message(OTHER_CH, Some(HOME), true);
+        for (message, bump_row, flash_row) in [
+            (in_bump, WOULD, SILENT),
+            (in_flash, SILENT, WOULD),
+            (in_other, SILENT, SILENT),
+        ] {
+            let (lifecycle, lines) = observer(&BUMP);
+            lifecycle.message_create(&message, || ParentLookup::NotThread);
+            lifecycle.report.stop();
+            let lines = lines.lock().unwrap();
+            let bump = row(&lines, "bump");
+            let flash = row(&lines, "flash");
+            assert!(bump.contains(bump_row), "{bump}");
+            assert!(flash.contains(flash_row), "{flash}");
+        }
+    }
+
+    #[test]
+    fn a_foreign_guild_and_a_dm_never_reach_a_channel_check() {
+        let (lifecycle, lines) = observer(&BUMP);
+        for guild in [None, Some(FOREIGN)] {
+            let flash = message(FLASH_CH, guild, true);
+            let bump = bump_message(BUMP_CH, guild, 5_000_020);
+            lifecycle.message_create(&flash, || panic!("read the parent"));
+            lifecycle.message_create(&bump, || panic!("read the parent"));
+        }
+        lifecycle.report.stop();
+        let lines = lines.lock().unwrap();
+        let flash = row(&lines, "flash");
+        let bump = row(&lines, "bump");
+        assert!(flash.contains(SILENT), "{flash}");
+        assert!(bump.contains(SILENT), "{bump}");
+    }
+
+    #[test]
+    fn the_thread_parent_is_read_from_the_cache_and_never_from_rest() {
+        let (lifecycle, lines) = observer(NONE);
+        let cache = Cache::default();
+        let mut guild = serenity::all::Guild::default();
+        guild.id = GuildId::new(HOME);
+        let mut thread = serenity::all::GuildChannel::default();
+        thread.id = serenity::all::ChannelId::new(THREAD_FLASH);
+        thread.guild_id = guild.id;
+        thread.kind = serenity::all::ChannelType::PublicThread;
+        thread.parent_id = Some(serenity::all::ChannelId::new(FLASH_CH));
+        guild.threads.push(thread);
+        let mut created: serenity::all::GuildCreateEvent =
+            serde_json::from_value(serde_json::to_value(&guild).unwrap()).unwrap();
+        cache.update(&mut created);
+        lifecycle.message_from_cache(&cache, &message(THREAD_FLASH, Some(HOME), true));
+        lifecycle.message_from_cache(&Cache::default(), &message(OTHER_CH, Some(HOME), true));
+        lifecycle.message_from_cache(&Cache::default(), &message(OTHER_CH, Some(HOME), false));
+        lifecycle.report.stop();
+        let lines = lines.lock().unwrap();
+        let row = row(&lines, "flash");
+        let expected = "seen=2 would=1 skip=0 refuse=1 error=0 reasons=facts_unknown:1,would_act:1";
+        assert!(row.contains(expected), "{row}");
     }
 }
