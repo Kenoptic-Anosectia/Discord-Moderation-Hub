@@ -831,13 +831,20 @@ pub(crate) fn message_facts(msg: &s::Message) -> MessageFacts {
         }
         parts.extend(embed.footer.as_ref().map(|footer| footer.text.as_str()));
     }
+    // Discord interaction replies may carry a webhook id. Keep ordinary webhooks blocked.
+    #[allow(
+        deprecated,
+        reason = "Discord may send only the legacy interaction field"
+    )]
+    let is_webhook =
+        msg.webhook_id.is_some() && msg.interaction_metadata.is_none() && msg.interaction.is_none();
     MessageFacts {
         message_id: msg.id.get(),
         guild_id: msg.guild_id.map(|id| id.get()),
         channel_id: msg.channel_id.get(),
         author_id: msg.author.id.get(),
         author_is_bot: msg.author.bot,
-        is_webhook: msg.webhook_id.is_some(),
+        is_webhook,
         content: msg.content.clone(),
         embeds_text: parts.join("\n"),
         interaction_name: None,
@@ -1082,7 +1089,7 @@ async fn reset(ctx: Context<'_>) -> Result<(), Error> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::features::{
         Features, GuildFilter, JobStarter, Settings, StartRequest, StartedJobs, TokioJobStarter,
@@ -1323,6 +1330,87 @@ mod tests {
 
     fn home_event() -> s::FullEvent {
         event(GUILD, CHANNEL, BOT, false)
+    }
+
+    pub(crate) fn slash_response_json() -> serde_json::Value {
+        serde_json::json!({
+            "id": MESSAGE.to_string(),
+            "guild_id": GUILD.to_string(),
+            "channel_id": CHANNEL.to_string(),
+            "author": {"id": BOT.to_string(), "username": "synthetic-listing-bot", "bot": true},
+            "content": "",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "tts": false,
+            "mention_everyone": false,
+            "mentions": [],
+            "mention_roles": [],
+            "attachments": [],
+            "embeds": [{"type": "rich", "description": MARKER}],
+            "pinned": false,
+            "type": 20,
+            "webhook_id": BOT.to_string(),
+            "application_id": BOT.to_string(),
+            "interaction_metadata": {
+                "id": "910109", "type": 2,
+                "user": {"id": "910110", "username": "synthetic-invoker"},
+                "authorizing_integration_owners": {"0": GUILD.to_string()}
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn slash_response_confirms_through_live_hook() {
+        for legacy in [false, true] {
+            let rig = Rig::new();
+            let runtime = rig.runtime("live", None);
+            let registry = rig.start(&runtime, &Parked).await;
+            let mut payload = slash_response_json();
+            if legacy {
+                let mut interaction = payload
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("interaction_metadata")
+                    .unwrap();
+                interaction
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("authorizing_integration_owners");
+                interaction["name"] = "bump".into();
+                payload["interaction"] = interaction;
+            }
+            let input = s::FullEvent::Message {
+                new_message: serde_json::from_value(payload)
+                    .expect("synthetic slash response parses"),
+            };
+            assert_eq!(registry.dispatch(&(), &input, &()).await, 1);
+            let jobs = rig.job_count();
+            registry.stop().await;
+            assert_eq!(
+                jobs, 1,
+                "slash confirmation must schedule a job (legacy={legacy})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn slash_response_exception_does_not_admit_ordinary_webhook_through_live_hook() {
+        let rig = Rig::new();
+        let runtime = rig.runtime("live", None);
+        let registry = rig.start(&runtime, &Parked).await;
+        let mut payload = slash_response_json();
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("interaction_metadata");
+        payload["type"] = 0.into();
+        let input = s::FullEvent::Message {
+            new_message: serde_json::from_value(payload)
+                .expect("synthetic ordinary webhook parses"),
+        };
+        assert_eq!(registry.dispatch(&(), &input, &()).await, 1);
+        let jobs = rig.job_count();
+        registry.stop().await;
+        assert_eq!(jobs, 0);
     }
 
     fn redact(text: &str, status: bool) {

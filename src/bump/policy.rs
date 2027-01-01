@@ -8,10 +8,11 @@
 //! Everything here is a pure function of plain data. There is no serenity type, no I/O, no
 //! clock read and no randomness: `now` (unix seconds) and every id are passed in.
 //!
-//! A message is a bump confirmation only when ALL of these hold ([`decide`]): it is not a
-//! webhook message, it is in the configured guild, its author id equals the configured
-//! listing-bot id, the author is a bot account, its id is a real id newer than the last
-//! confirmed message, and its text or embed text contains the configured success marker.
+//! A message is a bump confirmation only when ALL of these hold ([`decide`]): it is not an
+//! ordinary webhook message (interaction responses are screened normally), it is in the
+//! configured guild, its author id equals the configured listing-bot id, the author is a bot
+//! account, its id is a real id newer than the last confirmed message, and its text or embed
+//! text contains the configured success marker.
 //!
 //! Errors and ignore reasons are stable enum codes. They never carry message text, names or
 //! user ids, so nothing private can leak through an error path.
@@ -106,6 +107,7 @@ pub struct MessageFacts {
     pub channel_id: u64,
     pub author_id: u64,
     pub author_is_bot: bool,
+    /// True for ordinary webhook messages: a webhook id without either interaction field.
     pub is_webhook: bool,
     pub content: String,
     /// All embed text (title, description, fields, footer) joined by the caller.
@@ -129,7 +131,7 @@ pub struct State {
 /// Why a message was not counted. Stable codes, no message data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IgnoreReason {
-    /// The message came from a webhook.
+    /// The message came from an ordinary webhook, not an interaction response.
     Webhook,
     /// The message was outside the configured guild (or in no guild).
     WrongGuild,

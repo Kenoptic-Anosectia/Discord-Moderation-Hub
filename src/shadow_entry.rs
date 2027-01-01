@@ -1620,6 +1620,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slash_response_is_classified_through_shadow_entry() {
+        use crate::bump::discord::tests::slash_response_json;
+
+        let response = slash_response_json();
+        let facts = read_facts(Dedicated, Valid, |key| {
+            Some(
+                match key {
+                    "SHADOW_ALL" => "true",
+                    "GUILD_ID" => response["guild_id"].as_str().unwrap(),
+                    "BUMP_BOT_ID" => response["author"]["id"].as_str().unwrap(),
+                    "BUMP_CHANNEL_ID" => response["channel_id"].as_str().unwrap(),
+                    "BUMP_ROLE_ID" => "910103",
+                    "BUMP_SUCCESS_MARKER" => response["embeds"][0]["description"].as_str().unwrap(),
+                    "FLASH_MODE" | "WELCOME_MODE" => "off",
+                    _ => return None,
+                }
+                .into(),
+            )
+        });
+        let mut ordinary = response.clone();
+        ordinary
+            .as_object_mut()
+            .unwrap()
+            .remove("interaction_metadata");
+        ordinary["type"] = 0.into();
+        let mut other_bot = response.clone();
+        for field in ["webhook_id", "application_id"] {
+            other_bot[field] = "910111".into();
+        }
+        other_bot["author"]["id"] = "910111".into();
+        let mut no_marker = response.clone();
+        no_marker["embeds"] = serde_json::json!([]);
+
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let output = lines.clone();
+        let (stop, stopped) = oneshot::channel();
+        assert_eq!(
+            enter(
+                facts,
+                || (10_000, 0),
+                move |err, line| {
+                    assert!(!err);
+                    output.lock().unwrap().push(line.into());
+                    Ok(())
+                },
+                async |_, lifecycle: Lifecycle, cancel: oneshot::Receiver<()>| {
+                    let cache = Cache::default();
+                    for payload in [ordinary, other_bot, no_marker, response.clone(), response] {
+                        let message =
+                            serde_json::from_value(payload).expect("synthetic message parses");
+                        lifecycle.message_from_cache(&cache, &message);
+                    }
+                    stop.send(()).unwrap();
+                    cancel.await.unwrap();
+                    Ok(())
+                },
+                async { stopped.await.map_err(|_| "fake_stop_closed") },
+                |_| async || std::future::pending::<()>().await,
+                |_| async || std::future::pending::<()>().await,
+            )
+            .await,
+            Ok(false)
+        );
+        let lines = lines.lock().unwrap();
+        let bump = lines
+            .iter()
+            .find(|line| line.starts_with("shadow_daily ") && line.contains(" feature=bump "))
+            .expect("bump daily report");
+        assert!(
+            bump.contains(concat!(
+                "seen=5 would=1 skip=4 refuse=0 error=0 ",
+                "reasons=already_seen:1,bot_author:1,no_marker:1,not_listing_bot:1,would_act:1 "
+            )),
+            "unexpected bump counters: {bump}"
+        );
+        assert!(lines
+            .iter()
+            .all(|line| !line.contains("9101") && !line.contains("synthetic-")));
+    }
+
+    #[tokio::test]
     async fn pilot_gateway_builder_requests_intents_only_for_resolved_shadow_modes() {
         for (mode, channel, members, refused) in [
             (Some("off"), Some("123"), false, false),
