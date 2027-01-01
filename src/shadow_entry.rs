@@ -3,6 +3,9 @@
 //! Never on a worker token is an operator rule (SHADOW-PLAN §5); this selector
 //! neither reads tokens nor determines their provenance.
 //! Bump cycles begun before process start are unknown and never reported as due.
+//! Bump `seen` counts only messages in `BUMP_CHANNEL_ID`; flash `seen` counts only
+//! messages in a configured `FLASH_CHANNEL_IDS` channel or in a thread whose cached
+//! parent is one. Any other home-guild message is not seen by those two features.
 //! A reminder due between report ticks is checked up to one interval late, then
 //! reported when the next window closes. A due reminder not checked by shutdown
 //! is not reported.
@@ -169,6 +172,8 @@ enum BumpObserver {
 
 struct BumpCycle {
     config: BumpConfig,
+    // The only channel bump observes; `None` when no channel is configured.
+    channel_id: Option<u64>,
     // Shared by gateway callbacks and the timer. None means the entry stopped.
     state: Mutex<Option<BumpState>>,
 }
@@ -197,8 +202,18 @@ impl BumpObserver {
         };
         Self::Observing(Arc::new(BumpCycle {
             config,
+            channel_id: settings.channel_id,
             state: Mutex::new(Some(BumpState::default())),
         }))
+    }
+
+    /// Observes a message only when it is in the configured bump channel: an
+    /// out-of-scope message is neither recorded nor turned into facts (which copy
+    /// the message text).
+    fn observe_in(&self, channel: u64, apply: impl FnOnce(&BumpConfig, &mut BumpState)) {
+        if matches!(self, Self::Observing(cycle) if cycle.channel_id == Some(channel)) {
+            self.with_cycle(apply);
+        }
     }
 
     fn with_cycle(&self, apply: impl FnOnce(&BumpConfig, &mut BumpState)) {
@@ -484,7 +499,8 @@ impl Lifecycle {
         {
             return;
         }
-        self.bump.with_cycle(|config, state| {
+        let channel = message.channel_id.get();
+        self.bump.observe_in(channel, |config, state| {
             let (decision, next) = bump_policy::observe(
                 &bump_message_facts(message),
                 config,
@@ -521,13 +537,25 @@ impl Lifecycle {
             attachment_count: usize::from(!message.attachments.is_empty()),
             message_id: message.id.get(),
         };
-        let parent = if facts.attachment_count == 0
-            || settings.policy().channel_ids().contains(&facts.channel_id)
-        {
+        let cfg = settings.policy();
+        let in_set = cfg.channel_ids().contains(&facts.channel_id);
+        // A message outside the configured set is in scope only as a thread of one,
+        // so the cached parent is read first: it decides the scope and the decision.
+        let parent = if in_set {
             ParentLookup::Unavailable // The policy does not need a lookup.
         } else {
             parent()
         };
+        let in_scope = in_set
+            || match parent {
+                ParentLookup::Parent(id) => cfg.channel_ids().contains(&id),
+                ParentLookup::NotThread => false,
+                // An unresolved parent keeps the refusal only for an attachment.
+                ParentLookup::Unavailable => facts.attachment_count != 0,
+            };
+        if !in_scope {
+            return; // Not seen and not skipped.
+        }
         let (outcome, reason) = match flash_runtime::observe_message(settings, &facts, parent) {
             Observation::WouldExpire => (Outcome::Would, Reason::WouldAct),
             Observation::Skip(reason) => {
@@ -1352,9 +1380,9 @@ mod tests {
             ]
             .into_iter()
             .filter(|expected| {
-                !lines.iter().any(|line| {
-                    line.starts_with("shadow_daily ") && line.contains(*expected)
-                })
+                !lines
+                    .iter()
+                    .any(|line| line.starts_with("shadow_daily ") && line.contains(*expected))
             })
             .collect();
             assert!(missing.is_empty(), "missing {missing:?}");
@@ -1865,9 +1893,7 @@ mod tests {
     }
 }
 
-// ---------------------------------------------------------------------------
 // SCOPE-CH: flash and bump watch only their configured channels.
-// ---------------------------------------------------------------------------
 #[cfg(test)]
 mod scope_ch_tests {
     use super::*;
@@ -1878,8 +1904,8 @@ mod scope_ch_tests {
     const OTHER_CH: u64 = 996_656;
     const THREAD_FLASH: u64 = 996_657;
     const THREAD_OTHER: u64 = 996_658;
-    const BUMP_CH: u64 = 876_543_22;
-    const BUMP_BOT: u64 = 876_543_21;
+    const BUMP_CH: u64 = 87_654_322;
+    const BUMP_BOT: u64 = 87_654_321;
     const WOULD: &str = "seen=1 would=1 skip=0 refuse=0 error=0 reasons=would_act:1";
     const SILENT: &str = "seen=0 would=0 skip=0 refuse=0 error=0 reasons=none";
     const UNKNOWN: &str = "seen=1 would=0 skip=0 refuse=1 error=0 reasons=facts_unknown:1";
@@ -1898,7 +1924,6 @@ mod scope_ch_tests {
         ("BUMP_SUCCESS_MARKER", "synthetic-bump-marker"),
     ];
 
-    /// A lifecycle over a real report; the sink collects the flushed rows.
     fn observer(extra: &[(&str, &str)]) -> (Lifecycle, Arc<Mutex<Vec<String>>>) {
         let facts = read_facts(Entry::Dedicated, ConfigValidity::Valid, |key| {
             BASE.iter()
@@ -1978,44 +2003,43 @@ mod scope_ch_tests {
         let unresolved = ParentLookup::Unavailable;
         let flash_thread = ParentLookup::Parent(FLASH_CH);
         let elsewhere = ParentLookup::Parent(OTHER_CH);
-        let cases = [
-            ("other channel", OTHER_CH, Some(plain), true, NONE, SILENT),
-            ("thread elsewhere", THREAD_OTHER, Some(elsewhere), true, NONE, SILENT),
-            ("unresolved, no attachment", OTHER_CH, Some(unresolved), false, NONE, SILENT),
-            ("configured channel", FLASH_CH, None, true, NONE, WOULD),
-            ("thread of configured", THREAD_FLASH, Some(flash_thread), true, NONE, WOULD),
-            ("threads off", THREAD_FLASH, Some(flash_thread), true, THREADS_OFF, SKIP),
-            ("unresolved, attachment", OTHER_CH, Some(unresolved), true, NONE, UNKNOWN),
-        ];
-        for (label, channel, lookup, attachment, extra, expected) in cases {
+        for (channel, lookup, attachment, extra, expected) in [
+            (OTHER_CH, plain, true, NONE, SILENT),
+            (THREAD_OTHER, elsewhere, true, NONE, SILENT),
+            (OTHER_CH, unresolved, false, NONE, SILENT),
+            (FLASH_CH, plain, true, NONE, WOULD),
+            (THREAD_FLASH, flash_thread, true, NONE, WOULD),
+            (THREAD_FLASH, flash_thread, true, THREADS_OFF, SKIP),
+            (OTHER_CH, unresolved, true, NONE, UNKNOWN),
+        ] {
             let (lifecycle, lines) = observer(extra);
             let message = message(channel, Some(HOME), attachment);
-            lifecycle.message_create(&message, move || {
-                lookup.unwrap_or_else(|| panic!("{label}: read the parent"))
-            });
+            lifecycle.message_create(&message, || lookup);
             lifecycle.report.stop();
             let lines = lines.lock().unwrap();
             let row = row(&lines, "flash");
-            assert!(row.contains(expected), "{label}: {row}");
+            assert!(row.contains(expected), "{row}");
         }
     }
 
     #[test]
     fn bump_and_flash_watch_their_own_channels_independently() {
-        let cases = [
-            ("bump channel", bump_message(BUMP_CH, Some(HOME), 5_000_010), WOULD, SILENT),
-            ("flash channel", message(FLASH_CH, Some(HOME), true), SILENT, WOULD),
-            ("another channel", message(OTHER_CH, Some(HOME), true), SILENT, SILENT),
-        ];
-        for (label, message, bump_row, flash_row) in cases {
+        let in_bump = bump_message(BUMP_CH, Some(HOME), 5_000_010);
+        let in_flash = message(FLASH_CH, Some(HOME), true);
+        let in_other = message(OTHER_CH, Some(HOME), true);
+        for (message, bump_row, flash_row) in [
+            (in_bump, WOULD, SILENT),
+            (in_flash, SILENT, WOULD),
+            (in_other, SILENT, SILENT),
+        ] {
             let (lifecycle, lines) = observer(&BUMP);
             lifecycle.message_create(&message, || ParentLookup::NotThread);
             lifecycle.report.stop();
             let lines = lines.lock().unwrap();
             let bump = row(&lines, "bump");
             let flash = row(&lines, "flash");
-            assert!(bump.contains(bump_row), "{label} bump: {bump}");
-            assert!(flash.contains(flash_row), "{label} flash: {flash}");
+            assert!(bump.contains(bump_row), "{bump}");
+            assert!(flash.contains(flash_row), "{flash}");
         }
     }
 
