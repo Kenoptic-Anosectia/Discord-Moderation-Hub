@@ -541,7 +541,8 @@ mod tests {
     }
 
     // The serialization order: every code, lexically sorted. Existing codes never change.
-    const REASON_CODES: [&str; 20] = [
+    const REASON_CODES: [&str; 25] = [
+        "allowed",
         "already_seen",
         "below_threshold",
         "bot_author",
@@ -560,8 +561,12 @@ mod tests {
         "would_act",
         "would_create",
         "would_grant",
+        "would_kick",
+        "would_log",
+        "would_pending",
         "would_post",
         "would_rename",
+        "would_timeout",
     ];
     fn reason(code: &str) -> Reason {
         let found = Reason::ALL.iter().find(|r| r.code() == code);
@@ -591,7 +596,7 @@ mod tests {
         h.advance(60);
         r.tick();
         let expected = REASON_CODES.map(|c| format!("{c}:1")).join(",");
-        let row = "feature=logger state=observing seen=20 would=0 skip=20 refuse=0 error=0";
+        let row = "feature=logger state=observing seen=25 would=0 skip=25 refuse=0 error=0";
         chk(
             &h,
             IV,
