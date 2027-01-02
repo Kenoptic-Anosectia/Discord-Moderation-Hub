@@ -36,13 +36,15 @@ code_enum!(Feature;
 code_enum!(Outcome; Would => "would", Skip => "skip", Refuse => "refuse", Error => "error");
 // Lexical order is also the serialization order. `PolicySkip` stays the catch-all.
 code_enum!(Reason;
-    AlreadySeen => "already_seen", BelowThreshold => "below_threshold", BotAuthor => "bot_author",
+    Allowed => "allowed", AlreadySeen => "already_seen", BelowThreshold => "below_threshold",
+    BotAuthor => "bot_author",
     BudgetCapped => "budget_capped", CacheIncomplete => "cache_incomplete", Excluded => "excluded",
     Exempt => "exempt", FactsUnknown => "facts_unknown", NoAttachments => "no_attachments",
     NoMarker => "no_marker", NotListingBot => "not_listing_bot", ObserverFailed => "observer_failed",
     OtherChannel => "other_channel", PolicySkip => "policy_skip", Unchanged => "unchanged",
     WouldAct => "would_act", WouldCreate => "would_create", WouldGrant => "would_grant",
-    WouldPost => "would_post", WouldRename => "would_rename",
+    WouldKick => "would_kick", WouldLog => "would_log", WouldPending => "would_pending",
+    WouldPost => "would_post", WouldRename => "would_rename", WouldTimeout => "would_timeout",
 );
 code_enum!(RefuseCause; ConfigInvalid => "config_invalid", PreflightFailed => "preflight_failed", PrivacyScopeMissing => "privacy_scope_missing");
 code_enum!(Coverage; Complete => "complete", Partial => "partial", Gap => "gap");
@@ -541,7 +543,8 @@ mod tests {
     }
 
     // The serialization order: every code, lexically sorted. Existing codes never change.
-    const REASON_CODES: [&str; 20] = [
+    const REASON_CODES: [&str; 25] = [
+        "allowed",
         "already_seen",
         "below_threshold",
         "bot_author",
@@ -560,8 +563,12 @@ mod tests {
         "would_act",
         "would_create",
         "would_grant",
+        "would_kick",
+        "would_log",
+        "would_pending",
         "would_post",
         "would_rename",
+        "would_timeout",
     ];
     fn reason(code: &str) -> Reason {
         let found = Reason::ALL.iter().find(|r| r.code() == code);
@@ -591,7 +598,7 @@ mod tests {
         h.advance(60);
         r.tick();
         let expected = REASON_CODES.map(|c| format!("{c}:1")).join(",");
-        let row = "feature=logger state=observing seen=20 would=0 skip=20 refuse=0 error=0";
+        let row = "feature=logger state=observing seen=25 would=0 skip=25 refuse=0 error=0";
         chk(
             &h,
             IV,

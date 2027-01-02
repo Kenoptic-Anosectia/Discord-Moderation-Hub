@@ -9,6 +9,7 @@
 //! A reminder due between report ticks is checked up to one interval late, then
 //! reported when the next window closes. A due reminder not checked by shutdown
 //! is not reported.
+//! Join gate observes join-event facts only; `PERM_EXEMPT_JOIN_GATE_IDS` exemptions are not applied.
 
 use crate::app_config::startup::{self, ConfigValidity, Loaded, StartupError};
 use crate::bump::config::{self as bump_config, bump_settings};
@@ -18,6 +19,7 @@ use crate::features::StatdockObserver;
 use crate::flash::config::{self as flash_config, FlashSettings};
 use crate::flash::policy::{self as flash_policy, MessageFacts};
 use crate::flash::runtime::{self as flash_runtime, Observation, ParentLookup};
+use crate::join_gate::policy::{self as join_gate_policy, JoinFacts, JoinGateSettings, Tri};
 use crate::privacy_scope::{observe_guard, ObserveDecision};
 use crate::settings::{parse_duration_secs, parse_id_list, Mode};
 use crate::shadow_report::{self, Feature, FeatureState, RefuseCause, ShadowReport};
@@ -27,6 +29,7 @@ use crate::welcome::config::{self as welcome_config, WelcomeConfig};
 use crate::welcome::runtime::{self as welcome_runtime, ObservedVerdict};
 use serenity::all::{
     Cache, Context, EventHandler, GatewayIntents, GuildId, Member, Message, Ready, ResumedEvent,
+    UserPublicFlags,
 };
 use std::future::Future;
 use std::io;
@@ -79,7 +82,7 @@ fn mode_key(feature: Feature) -> Option<&'static str> {
         Moderation | ModTools => "MODERATION_MODE",
         WarnEscalation => "MODESC_MODE",
         Raid => "RAID_MODE",
-        JoinGate => "JOINGATE_MODE",
+        JoinGate => join_gate_policy::KEY_MODE,
         Lockdown => "LOCKDOWN_MODE",
         RoleMemory => "ROLE_MEMORY_MODE",
         Verification => "VERIFY_MODE",
@@ -100,6 +103,7 @@ struct Facts {
     interval_secs: Option<u64>,
     statdocks: Option<StatdockSettings>,
     welcome: WelcomeObserver,
+    join_gate: JoinGateObserver,
     flash: FlashObserver,
     bump: BumpObserver,
 }
@@ -129,6 +133,76 @@ impl WelcomeObserver {
         } else {
             Self::Refused
         }
+    }
+}
+
+#[derive(Clone)]
+enum JoinGateObserver {
+    Disabled,
+    Refused { resolved_shadow: bool },
+    Observing(Arc<JoinGateSettings>),
+}
+
+impl JoinGateObserver {
+    fn from_lookup(mode: Result<Mode, RefuseCause>, get: impl Fn(&str) -> Option<String>) -> Self {
+        match mode {
+            Ok(Mode::Off | Mode::Live) => return Self::Disabled,
+            Err(_) => {
+                return Self::Refused {
+                    resolved_shadow: false,
+                }
+            }
+            Ok(Mode::Shadow) => (),
+        }
+        // The entry already resolved the mode. The policy's unset default is off,
+        // which bypasses every filter even when SHADOW_ALL wants observation.
+        match JoinGateSettings::from_lookup(|key| match key {
+            join_gate_policy::KEY_MODE => Some("shadow".into()),
+            _ => get(key),
+        }) {
+            Ok(settings) => Self::Observing(Arc::new(settings)),
+            Err(_) => Self::Refused {
+                resolved_shadow: true,
+            },
+        }
+    }
+
+    fn observe(&self, member: &Member, clock: impl FnOnce() -> i64, report: &ShadowReport) {
+        use join_gate_policy::Observation::*;
+        use shadow_report::{Outcome, Reason};
+        let Self::Observing(settings) = self else {
+            return;
+        };
+        let user = &member.user;
+        let facts = JoinFacts {
+            guild: member.guild_id.get(),
+            user: user.id.get(),
+            at: clock(),
+            account_created_at: Some(user.id.created_at().unix_timestamp()),
+            has_avatar: if user.avatar.is_some() {
+                Tri::Yes
+            } else {
+                Tri::No
+            },
+            username: user.name.clone(),
+            display_name: member.display_name().to_owned(),
+            is_bot: user.bot,
+            bot_verified: match user.public_flags {
+                Some(flags) if flags.contains(UserPublicFlags::VERIFIED_BOT) => Tri::Yes,
+                Some(_) => Tri::No,
+                None => Tri::Unknown,
+            },
+            added_by: None, // Not in the event; never look it up.
+        };
+        let (outcome, reason) = match join_gate_policy::observe_join(settings, &facts) {
+            WouldLog => (Outcome::Would, Reason::WouldLog),
+            WouldPending => (Outcome::Would, Reason::WouldPending),
+            WouldTimeout => (Outcome::Would, Reason::WouldTimeout),
+            WouldKick => (Outcome::Would, Reason::WouldKick),
+            SkipAllowed => (Outcome::Skip, Reason::Allowed),
+            RefuseFactsUnknown => (Outcome::Refuse, Reason::FactsUnknown),
+        };
+        report.record(Feature::JoinGate, outcome, reason);
     }
 }
 
@@ -303,6 +377,7 @@ fn read_facts(
         None
     };
     let welcome = WelcomeObserver::from_lookup(modes[Feature::Welcome as usize], &get);
+    let join_gate = JoinGateObserver::from_lookup(modes[Feature::JoinGate as usize], &get);
     let flash = FlashObserver::from_lookup(modes[Feature::Flash as usize], home, &get);
     let bump = BumpObserver::from_lookup(modes[Feature::Bump as usize], home, &get);
     Facts {
@@ -314,6 +389,7 @@ fn read_facts(
         interval_secs,
         statdocks,
         welcome,
+        join_gate,
         flash,
         bump,
     }
@@ -356,6 +432,11 @@ fn feature_state(facts: &Facts, feature: Feature) -> FeatureState {
             WelcomeObserver::Observing(_) => FeatureState::Observing,
             WelcomeObserver::Refused => FeatureState::Refused(RefuseCause::ConfigInvalid),
             WelcomeObserver::Disabled => FeatureState::Unsupported,
+        },
+        Ok(Mode::Shadow) if feature == Feature::JoinGate => match facts.join_gate {
+            JoinGateObserver::Observing(_) => FeatureState::Observing,
+            JoinGateObserver::Refused { .. } => FeatureState::Refused(RefuseCause::ConfigInvalid),
+            JoinGateObserver::Disabled => FeatureState::Unsupported,
         },
         Ok(Mode::Shadow) if feature == Feature::Flash => match facts.flash {
             FlashObserver::Observing(_) => FeatureState::Observing,
@@ -420,9 +501,10 @@ struct Lifecycle {
     cache_enabled: bool,
     foreign: Arc<Notify>,
     welcome: WelcomeObserver,
+    join_gate: JoinGateObserver,
     flash: FlashObserver,
     bump: BumpObserver,
-    bump_clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    event_clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl Lifecycle {
@@ -453,15 +535,27 @@ impl Lifecycle {
         self.report.mark_gap();
     }
 
-    fn member_join(&self, guild: Option<u64>, is_bot: impl FnOnce() -> bool) {
-        use shadow_report::{Outcome, Reason};
+    fn member_join<'a>(&self, guild: Option<u64>, member: impl FnOnce() -> &'a Member) {
         if observe_guard(guild, Some(self.home.get())) != ObserveDecision::Observe {
             return;
         }
+        if !matches!(self.welcome, WelcomeObserver::Observing(_))
+            && !matches!(self.join_gate, JoinGateObserver::Observing(_))
+        {
+            return;
+        }
+        let member = member();
+        self.join_gate
+            .observe(member, &*self.event_clock, &self.report);
+        self.observe_welcome(member.user.bot);
+    }
+
+    fn observe_welcome(&self, is_bot: bool) {
+        use shadow_report::{Outcome, Reason};
         let WelcomeObserver::Observing(config) = &self.welcome else {
             return;
         };
-        let Some(seen) = welcome_runtime::observe_shadow_join(config, is_bot()) else {
+        let Some(seen) = welcome_runtime::observe_shadow_join(config, is_bot) else {
             return;
         };
         let record = |feature, decision: welcome_runtime::ObservedDecision| {
@@ -505,7 +599,7 @@ impl Lifecycle {
                 &bump_message_facts(message),
                 config,
                 state,
-                (self.bump_clock)(),
+                (self.event_clock)(),
             );
             let (outcome, reason) = match decision {
                 bump_policy::Decision::Confirmed(_) => (Outcome::Would, Reason::WouldAct),
@@ -585,6 +679,7 @@ impl Lifecycle {
 
     fn mark_settings_gap(&self) {
         if matches!(self.welcome, WelcomeObserver::Refused)
+            || matches!(self.join_gate, JoinGateObserver::Refused { .. })
             || matches!(self.flash, FlashObserver::Refused)
             || matches!(self.bump, BumpObserver::Refused)
         {
@@ -595,7 +690,7 @@ impl Lifecycle {
     fn check_bump_reminder(&self) {
         use shadow_report::{Outcome, Reason};
         self.bump.with_cycle(|config, state| {
-            if bump_policy::due(state, config, (self.bump_clock)()) {
+            if bump_policy::due(state, config, (self.event_clock)()) {
                 self.report
                     .record(Feature::Bump, Outcome::Would, Reason::WouldPost);
                 *state = state.reminded();
@@ -615,7 +710,7 @@ impl EventHandler for Lifecycle {
     }
 
     async fn guild_member_addition(&self, _: Context, member: Member) {
-        self.member_join(Some(member.guild_id.get()), || member.user.bot);
+        self.member_join(Some(member.guild_id.get()), || &member);
     }
 
     async fn message(&self, ctx: Context, message: Message) {
@@ -633,7 +728,15 @@ fn gateway_builder(token: &str, lifecycle: Lifecycle) -> serenity::client::Clien
     cache.cache_users = false;
     cache.max_messages = 0;
     let mut intents = GatewayIntents::GUILDS;
-    if !matches!(lifecycle.welcome, WelcomeObserver::Disabled) {
+    if !matches!(lifecycle.welcome, WelcomeObserver::Disabled)
+        || matches!(
+            lifecycle.join_gate,
+            JoinGateObserver::Observing(_)
+                | JoinGateObserver::Refused {
+                    resolved_shadow: true
+                }
+        )
+    {
         intents |= GatewayIntents::GUILD_MEMBERS;
     }
     if !matches!(lifecycle.flash, FlashObserver::Disabled)
@@ -711,7 +814,7 @@ async fn enter<T: AsyncFnMut(), Ticks: AsyncFnMut()>(
     for &feature in Feature::ALL {
         report.set_state(feature, feature_state(&facts, feature));
     }
-    let bump_clock = clock.clone();
+    let event_clock = clock.clone();
     let lifecycle = Lifecycle {
         home,
         ready: Arc::default(),
@@ -720,9 +823,10 @@ async fn enter<T: AsyncFnMut(), Ticks: AsyncFnMut()>(
         cache_enabled: facts.statdocks.is_some(),
         foreign: Arc::default(),
         welcome: facts.welcome,
+        join_gate: facts.join_gate,
         flash: facts.flash,
         bump: facts.bump,
-        bump_clock: Arc::new(move || i64::try_from(bump_clock().0).unwrap_or(i64::MAX)),
+        event_clock: Arc::new(move || i64::try_from(event_clock().0).unwrap_or(i64::MAX)),
     };
     lifecycle.mark_settings_gap();
     if !report.tick() {
@@ -830,6 +934,7 @@ pub async fn before_setup(entry: Entry, loaded: Result<Loaded, StartupError>) ->
                 | bump_policy::KEY_INTERVAL_SECS
                 | bump_config::KEY_CHANNEL_ID
                 | bump_config::KEY_ROLE_ID => "\0".into(),
+                key if key.starts_with("JOINGATE_") => "\0".into(),
                 _ => String::new(),
             })
         })
@@ -979,7 +1084,13 @@ mod tests {
                         && line.contains("state=unsupported seen=0")
                         && line.ends_with("coverage=gap"))
                     .count(),
-                Feature::COUNT - 3
+                Feature::COUNT - 4 // Bump, flash, welcome and join gate have a shadow state.
+            );
+            assert_join_row(
+                &lines.lock().unwrap(),
+                "join_gate",
+                "observing seen=0 would=0 skip=0 refuse=0 error=0 reasons=none",
+                "gap",
             );
             assert!(lines
                 .lock()
@@ -1283,7 +1394,7 @@ mod tests {
             member.guild_id = GuildId::new(777111);
             member.user.id = serenity::all::UserId::new(87654321);
             member.user.name = "unlogged-member-sentinel".into();
-            lifecycle.member_join(Some(member.guild_id.get()), || member.user.bot);
+            lifecycle.member_join(Some(member.guild_id.get()), || &member);
             let mut message = serenity::all::Message::default();
             message.id = serenity::all::MessageId::new(87654322);
             message.author.id = member.user.id;
@@ -1339,7 +1450,7 @@ mod tests {
             message.webhook_id = Some(serenity::all::WebhookId::new(87654324));
             lifecycle.message_create(&message, || ParentLookup::NotThread);
             member.user.bot = true;
-            lifecycle.member_join(Some(member.guild_id.get()), || member.user.bot);
+            lifecycle.member_join(Some(member.guild_id.get()), || &member);
             assert!(writes.borrow().is_empty());
             drop(lifecycle);
             assert!(run.as_mut().poll(&mut cx).is_pending());
@@ -1729,6 +1840,177 @@ mod tests {
             .all(|line| !line.contains("9101") && !line.contains("synthetic-")));
     }
 
+    const JOIN_NOW: u64 = 1_800_000_000;
+    const ALLOWED: &str = "observing seen=1 would=0 skip=1 refuse=0 error=0 reasons=allowed:1";
+    const UNKNOWN: &str =
+        "observing seen=1 would=0 skip=0 refuse=1 error=0 reasons=facts_unknown:1";
+    const WOULD: &str = "observing seen=1 would=1 skip=0 refuse=0 error=0 reasons=";
+    const WELCOME: &str = "observing seen=1 would=1 skip=0 refuse=0 error=0 reasons=would_post:1";
+    const OFF: &str = "off seen=0 would=0 skip=0 refuse=0 error=0 reasons=none";
+    const INVALID: &str =
+        "refused cause=config_invalid seen=0 would=0 skip=0 refuse=0 error=0 reasons=none";
+
+    fn join_member(days_old: u64) -> Member {
+        // Synthetic snowflake: timestamp since the Discord epoch, plus one sequence bit.
+        let created = ((JOIN_NOW - days_old * 86_400) * 1000 - 1_420_070_400_000) << 22;
+        let mut member = Member::default();
+        member.guild_id = GuildId::new(7);
+        member.user.id = serenity::all::UserId::new(created | 1);
+        member.user.name = "synthetic-username".into();
+        member.nick = Some("synthetic-display-name".into());
+        member
+    }
+
+    async fn report_join(member: Member, pairs: &[(&str, &str)]) -> Vec<String> {
+        let facts = read_facts(Dedicated, Valid, |key| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| *value)
+                .or(match key {
+                    "SHADOW_ALL" => Some("true"),
+                    "GUILD_ID" => Some("7"),
+                    "FLASH_MODE" | "BUMP_MODE" => Some("off"),
+                    "WELCOME_CHANNEL_ID" => Some("123"),
+                    "WELCOME_TEMPLATE_PATH" => Some("synthetic-template"),
+                    _ => None,
+                })
+                .map(str::to_owned)
+        });
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let user_id = member.user.id.to_string();
+        assert_eq!(
+            enter(
+                facts,
+                || (JOIN_NOW, 0),
+                move |err, line| {
+                    assert!(!err);
+                    sink.lock().unwrap().push(line.to_owned());
+                    Ok(())
+                },
+                async |_, lifecycle: Lifecycle, _| {
+                    lifecycle.member_join(Some(8), || panic!("foreign join read member"));
+                    lifecycle.member_join(Some(member.guild_id.get()), || &member);
+                    Ok(())
+                },
+                std::future::pending(),
+                |_| async || std::future::pending::<()>().await,
+                |_| async || std::future::pending::<()>().await,
+            )
+            .await,
+            Ok(false)
+        );
+        let lines = Arc::try_unwrap(lines).unwrap().into_inner().unwrap();
+        assert!(lines
+            .iter()
+            .all(|line| !line.contains("synthetic-") && !line.contains(&user_id)));
+        lines
+    }
+
+    fn assert_join_row(lines: &[String], feature: &str, expected: &str, coverage: &str) {
+        let marker = format!(" feature={feature} state=");
+        let rows: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("shadow_interval "))
+            .filter_map(|line| line.split_once(&marker).map(|(_, suffix)| suffix))
+            .collect();
+        assert_eq!(rows, [format!("{expected} coverage={coverage}")]);
+    }
+
+    #[tokio::test]
+    async fn join_gate_inherits_shadow_and_uses_snowflake_age_against_the_clock() {
+        let settings = &[("JOINGATE_YOUNG_ACCOUNT", "kick"), ("WELCOME_MODE", "off")];
+        for (days, expected) in [(1, format!("{WOULD}would_kick:1")), (30, ALLOWED.into())] {
+            let lines = report_join(join_member(days), settings).await;
+            assert_join_row(&lines, "join_gate", &expected, "partial");
+            assert_join_row(&lines, "welcome", OFF, "partial");
+        }
+    }
+
+    #[tokio::test]
+    async fn join_gate_maps_each_event_decision_once() {
+        use serenity::all::UserPublicFlags;
+        let mut bot = join_member(30);
+        bot.user.bot = true;
+        let mut unverified = bot.clone();
+        unverified.user.public_flags = Some(UserPublicFlags::empty());
+        let mut verified = bot.clone();
+        verified.user.public_flags = Some(UserPublicFlags::VERIFIED_BOT);
+        let mut avatar = join_member(30);
+        avatar.user.avatar = Some("0123456789abcdef0123456789abcdef".parse().unwrap());
+        let login = &[
+            ("JOINGATE_USERNAME_LIST_ACTION", "timeout"),
+            ("JOINGATE_USERNAME_LIST", "=synthetic-username"),
+        ];
+        let display = &[
+            ("JOINGATE_USERNAME_LIST_ACTION", "timeout"),
+            ("JOINGATE_USERNAME_LIST", "=synthetic-display-name"),
+        ];
+        let no_avatar = &[("JOINGATE_NO_AVATAR", "log")][..];
+        let unverified_filter = &[("JOINGATE_UNVERIFIED_BOT", "pending")][..];
+        for (member, settings, expected) in [
+            (join_member(30), no_avatar, format!("{WOULD}would_log:1")),
+            (avatar, no_avatar, ALLOWED.into()),
+            (
+                join_member(30),
+                &login[..],
+                format!("{WOULD}would_timeout:1"),
+            ),
+            (
+                join_member(30),
+                &display[..],
+                format!("{WOULD}would_timeout:1"),
+            ),
+            (join_member(30), &[][..], ALLOWED.into()),
+            (
+                bot.clone(),
+                &[("JOINGATE_BOT_ADDED", "kick")][..],
+                UNKNOWN.into(),
+            ),
+            (bot, unverified_filter, UNKNOWN.into()),
+            (
+                unverified,
+                unverified_filter,
+                format!("{WOULD}would_pending:1"),
+            ),
+            (verified, unverified_filter, ALLOWED.into()),
+        ] {
+            let lines = report_join(member, settings).await;
+            assert_join_row(&lines, "join_gate", &expected, "partial");
+        }
+    }
+
+    #[tokio::test]
+    async fn join_gate_and_welcome_are_independent() {
+        for (setting, join_gate, welcome, coverage) in [
+            (("JOINGATE_MODE", "off"), OFF, WELCOME, "partial"),
+            (
+                ("JOINGATE_NO_AVATAR", "synthetic-invalid-action"),
+                INVALID,
+                WELCOME,
+                "gap",
+            ),
+            (("JOINGATE_MODE", "invalid"), INVALID, WELCOME, "gap"),
+            (
+                ("WELCOME_CHANNEL_ID", "synthetic-invalid-channel"),
+                ALLOWED,
+                INVALID,
+                "gap",
+            ),
+            (("WELCOME_MODE", "off"), ALLOWED, OFF, "partial"),
+        ] {
+            let lines = report_join(join_member(30), &[setting]).await;
+            assert_join_row(&lines, "join_gate", join_gate, coverage);
+            assert_join_row(&lines, "welcome", welcome, coverage);
+            assert_eq!(
+                lines.iter().any(|line| line
+                    == "shadow_state feature=join_gate state=refused cause=config_invalid"),
+                join_gate == INVALID
+            );
+        }
+    }
+
     #[tokio::test]
     async fn pilot_gateway_builder_requests_intents_only_for_resolved_shadow_modes() {
         for (mode, channel, members, refused) in [
@@ -1755,7 +2037,21 @@ mod tests {
                     (Some("shadow"), None, true, true),
                     (None, Some("invalid-bot-sentinel"), true, true),
                 ] {
-                    assert_pilot_intents((mode, channel, members, refused), flash, bump).await;
+                    for join_gate in [
+                        (Some("off"), None, false, false),
+                        (Some("invalid"), None, false, true),
+                        (Some("shadow"), None, true, false),
+                        (None, None, true, false),
+                        (None, Some("synthetic-invalid-action"), true, true),
+                    ] {
+                        assert_pilot_intents(
+                            (mode, channel, members, refused),
+                            flash,
+                            bump,
+                            join_gate,
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -1767,12 +2063,16 @@ mod tests {
         welcome: IntentFixture,
         flash: IntentFixture,
         bump: IntentFixture,
+        join_gate: IntentFixture,
     ) {
         let (mode, channel, members, refused) = welcome;
         let (flash_mode, flash_channels, messages, flash_refused) = flash;
         let (bump_mode, bump_bot, bump_messages, bump_refused) = bump;
-        let settings_gap =
-            (members && refused) || (messages && flash_refused) || (bump_messages && bump_refused);
+        let (gate_mode, gate_filter, gate_members, gate_refused) = join_gate;
+        let settings_gap = (members && refused)
+            || (messages && flash_refused)
+            || (bump_messages && bump_refused)
+            || gate_refused;
         {
             let facts = read_facts(Dedicated, Valid, |key| match key {
                 "SHADOW_ALL" => Some("true".into()),
@@ -1786,9 +2086,11 @@ mod tests {
                 "BUMP_BOT_ID" => bump_bot.map(str::to_owned),
                 "BUMP_CHANNEL_ID" => Some("655".into()),
                 "BUMP_ROLE_ID" => Some("656".into()),
+                "JOINGATE_MODE" => gate_mode.map(str::to_owned),
+                "JOINGATE_NO_AVATAR" => gate_filter.map(str::to_owned),
                 _ => None,
             });
-            let mut expected = if members {
+            let mut expected = if members || gate_members {
                 GatewayIntents::GUILDS | GatewayIntents::GUILD_MEMBERS
             } else {
                 GatewayIntents::GUILDS
@@ -1809,7 +2111,7 @@ mod tests {
                         Ok(())
                     },
                     async |_, lifecycle: Lifecycle, _| {
-                        if refused || !members {
+                        if (refused || !members) && (gate_refused || !gate_members) {
                             lifecycle.member_join(Some(7), || {
                                 panic!("unavailable observer read member")
                             });
@@ -1963,6 +2265,7 @@ mod tests {
             let state = match feature {
                 Feature::VoiceRooms | Feature::VoiceControls => "off",
                 Feature::Bump | Feature::Flash | Feature::Welcome => "refused code=config_invalid",
+                Feature::JoinGate => "observing",
                 _ => "unsupported",
             };
             let feature = feature.code();
@@ -2037,9 +2340,10 @@ mod scope_ch_tests {
             cache_enabled: false,
             foreign: Arc::default(),
             welcome: facts.welcome,
+            join_gate: facts.join_gate,
             flash: facts.flash,
             bump: facts.bump,
-            bump_clock: Arc::new(|| 10_000),
+            event_clock: Arc::new(|| 10_000),
         };
         (lifecycle, lines)
     }
