@@ -36,13 +36,15 @@ code_enum!(Feature;
 code_enum!(Outcome; Would => "would", Skip => "skip", Refuse => "refuse", Error => "error");
 // Lexical order is also the serialization order. `PolicySkip` stays the catch-all.
 code_enum!(Reason;
-    AlreadySeen => "already_seen", BelowThreshold => "below_threshold", BotAuthor => "bot_author",
+    Allowed => "allowed", AlreadySeen => "already_seen", BelowThreshold => "below_threshold",
+    BotAuthor => "bot_author",
     BudgetCapped => "budget_capped", CacheIncomplete => "cache_incomplete", Excluded => "excluded",
     Exempt => "exempt", FactsUnknown => "facts_unknown", NoAttachments => "no_attachments",
     NoMarker => "no_marker", NotListingBot => "not_listing_bot", ObserverFailed => "observer_failed",
     OtherChannel => "other_channel", PolicySkip => "policy_skip", Unchanged => "unchanged",
     WouldAct => "would_act", WouldCreate => "would_create", WouldGrant => "would_grant",
-    WouldPost => "would_post", WouldRename => "would_rename",
+    WouldKick => "would_kick", WouldLog => "would_log", WouldPending => "would_pending",
+    WouldPost => "would_post", WouldRename => "would_rename", WouldTimeout => "would_timeout",
 );
 code_enum!(RefuseCause; ConfigInvalid => "config_invalid", PreflightFailed => "preflight_failed", PrivacyScopeMissing => "privacy_scope_missing");
 code_enum!(Coverage; Complete => "complete", Partial => "partial", Gap => "gap");
